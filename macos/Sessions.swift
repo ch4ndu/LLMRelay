@@ -758,9 +758,28 @@ private struct SessionBrowser: View {
     }
 
     private var sessionList: some View {
-        let filtered = agents.filter { search.isEmpty || ($0.name + " " + $0.id + " " + $0.project["display_name"].text)
-            .localizedCaseInsensitiveContains(search) }
+        let filtered = agents.filter {
+            search.isEmpty || [$0.name, $0.id, $0.watchRole, $0.project["display_name"].text]
+                .joined(separator: " ").localizedCaseInsensitiveContains(search)
+        }
+        let decisions = Dictionary(grouping: scope.state["decisions"].items) { $0["subject"]["task_id"].text }
+        let permissions = Dictionary(grouping: scope.state["permission_requests"].items) { $0["session_id"].text }
+        let primary = scope.current ? QueueEntry.nextRequests(model.queueRequests, in: scope.state, identity: scope.identity) : [:]
+        var nextRequests = [String: QueueEntry]()
+        var progress = [String: QueueProgress]()
+        for agent in filtered where !agent.isSetup && agent.currentTask && progress[agent.task.id] == nil {
+            progress[agent.task.id] = QueueProgress(task: agent.task, decisions: decisions[agent.task.id] ?? [])
+            if var request = primary[agent.task.id], request.ticket?.task == agent.task, request.project == agent.project {
+                request.progress = progress[agent.task.id]
+                nextRequests[agent.task.id] = request
+            }
+        }
         return VStack(alignment: .leading, spacing: studio.gap) {
+            if scope.sessionID.isEmpty, scope.target.isNull, let ticket = model.selectedTask,
+               !ticket.task["archived"].flag, !scope.state.agentCheckTaskIDs.contains(ticket.id) {
+                Text(verbatim: ticket.task["title"].text).font(.headline).accessibilityAddTraits(.isHeader)
+                TaskOwner(context: DecisionContext(model, page: .sessions))
+            }
             Text("Follow an agent, read saved output or respond to a request.").foregroundColor(studio.muted)
             TextField("Filter by agent, task, project or session", text: $search).desktopFind()
                 .textFieldStyle(.roundedBorder)
@@ -785,7 +804,8 @@ private struct SessionBrowser: View {
                         Divider()
                         HStack(spacing: studio.gap) {
                             Button { scope.selectAgent(item.id) } label: {
-                                sessionRow(item, active: active)
+                                sessionRow(item, active: active, progress: progress[item.task.id],
+                                           next: nextRequests[item.task.id], permissions: permissions[item.id] ?? [])
                             }.buttonStyle(.plain)
                             if item.live, let run = model.preparationWatch(item.session, projectID: item.project.id) {
                                 Button("Watch") { watch(item, run: run) }
@@ -806,25 +826,61 @@ private struct SessionBrowser: View {
         }
     }
 
-    private func sessionRow(_ item: AgentSession, active: Bool) -> some View {
-        HStack(spacing: studio.gap) {
+    private func sessionRow(_ item: AgentSession, active: Bool, progress: QueueProgress?,
+                            next: QueueEntry?, permissions: [J]) -> some View {
+        let title = item.isSetup ? "Project setup" : item.task["title"].text
+        let current = active && !item.isSetup && item.currentTask && item.session["attempt_id"].present &&
+            item.session["has_newer_generation"].recordedFalse
+        let requests = permissions.filter {
+            $0.belongsTo(item.session) && ($0["actionable"].flag || $0.permissionDeliveryPending)
+        }
+        return HStack(spacing: studio.gap) {
             let role = item.session.roleKey
             Image(systemName: RunRole.symbol(role)).foregroundColor(studio.colors.accent)
                 .frame(width: studio.row, height: studio.row)
                 .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
             VStack(alignment: .leading, spacing: studio.rowGap) {
-                Text(verbatim: role.roleTitle + " · " + item.providerName).font(studio.body.bold())
-                Text(verbatim: item.project["display_name"].text + " · " +
-                     (item.isSetup ? "Project setup" : item.task["title"].text))
-                Text(verbatim: "\(item.session["launch"]["model"].text) · \(item.session["updated_at"].localTime) · \(item.id.prefix(8))")
+                Text(verbatim: title.isEmpty ? "Task unavailable" : title).font(studio.body.bold())
+                Text(verbatim: item.watchRole + " · " + item.providerName + " · " + item.session["launch"]["model"].text)
+                Text(verbatim: item.project["display_name"].text)
                     .font(studio.secondary).foregroundColor(studio.muted)
-                if item.live, let permission = scope.state.terminalPermission(for: item.session) {
-                    Text(permission["actionable"].flag ? "Needs you · Review request" : "Delivery unconfirmed · Don’t answer again")
-                        .foregroundColor(studio.colors.warning)
+                if current, let progress {
+                    Text(verbatim: progress.lastStep).font(studio.secondary)
+                } else {
+                    let updated = item.session["updated_at"].timestampDate.map { $0.formatted() } ?? "Time unavailable"
+                    Text(verbatim: (item.isSetup ? "Setup session · " : "Session updated · ") + updated).font(studio.secondary)
+                }
+                if current, let next {
+                    PermissionDeadline(deadline: next.deadline) { now in
+                        let step = next.step(at: now)
+                        Text(verbatim: ["Task · Next · " + step.owner.rawValue, step.reason, step.next]
+                            .compactMap { $0 }.joined(separator: " · ")).font(studio.secondary)
+                    }
+                }
+                if item.live, !requests.isEmpty {
+                    if requests.contains(where: { !$0["actionable"].flag || $0["delivery_state"] != "not_reserved" }) {
+                        Text("Delivery unconfirmed · Don’t answer again").foregroundColor(studio.colors.warning)
+                    } else if !current || next?.item["target"]["kind"] != "permission_request" ||
+                                next?.item["target"]["session_id"] != item.session["id"] {
+                        let deadlines = requests.compactMap { $0["deadline_at"].timestampDate }
+                        let deadline = deadlines.count == requests.count ? deadlines.min() : nil
+                        PermissionDeadline(deadline: deadline) { now in
+                            if let deadline, deadline > now {
+                                Text("Needs you · Review request").foregroundColor(studio.colors.warning)
+                            } else {
+                                Text("Check permission status before answering").foregroundColor(studio.colors.warning)
+                            }
+                        }
+                    }
                 } else if item.live, let prompt = item.session.promptTitle {
                     Text(verbatim: "Needs you · " + prompt).foregroundColor(studio.colors.warning)
+                } else if current, next == nil, let progress {
+                    let owner = progress.ownerWithoutRequest(for: item.task)
+                    Text(verbatim: ["Next · " + owner.rawValue, progress.reason, progress.next]
+                        .compactMap { $0 }.joined(separator: " · ")).font(studio.secondary)
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
             Spacer()
             StudioBadge(item.live ? "Live" : item.session["status"].label.capitalized,
                         item.live ? .success : active ? .pending : .neutral)

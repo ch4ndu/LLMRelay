@@ -39,14 +39,14 @@ on macOS. It skips the macOS terminal screen replay, release compilation,
 live service installation and the full Rust suite. It cannot issue a release
 receipt.
 
-### Mac background reads and alerts
+### Mac task status, role selection, background reads and alerts
 
-Run these offline checks from the repository root on macOS when changing
-background reads, installation checks or Slack alerts. They run separately
-from quick and full verification. The block compiles once, runs each Swift
-fixture in its own process and then runs the Rust companion test. It stops
-at the first failure. The fixtures use a disposable local connection and
-simulated delivery.
+Run these offline checks from the repository root on macOS after changing
+Queue, Watch, Sessions, TRIP role selection, background reads, installation
+checks or Slack alerts. They run separately from quick and full verification.
+The block compiles once, runs each Swift fixture in its own process and then
+runs the Rust companion test. It stops at the first failure. The fixtures use
+a disposable local connection and simulated delivery.
 
 ```sh
 mkdir -p .local &&
@@ -56,6 +56,8 @@ mkdir -p .local &&
     scripts/check-macos-background.swift scripts/check-macos-installation.swift \
     scripts/check-macos-slack.swift scripts/check-macos-fixtures.swift \
     -o .local/check-macos-fixtures &&
+.local/check-macos-fixtures queue &&
+.local/check-macos-fixtures trip-roles &&
 .local/check-macos-fixtures background &&
 .local/check-macos-fixtures slack tests/support/slack_waits.json &&
 cargo test --locked --lib -- desktop_workspace_admits_only_an_unattached_human

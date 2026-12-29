@@ -9,11 +9,41 @@ enum TaskListSection: String {
 }
 
 @MainActor
+struct QueueFindRequest {
+    let id = UUID()
+    let identity: DesktopIdentity
+    let route: DesktopBinding
+    let scope: String
+    let window: ObjectIdentifier
+    let targetReview: Binding<DesktopBinding?>
+    weak var workspace: WorkspaceModel?
+
+    static func editingOrPending(_ model: DesktopModel) -> Bool {
+        model.pending != nil || model.hasOpenWork || model.composingTask || model.addProjectRequest != nil || model.folderReview != nil
+    }
+
+    static func allowed(_ model: DesktopModel, workspace: WorkspaceModel, window: NSWindow) -> Bool {
+        window === NSApp.keyWindow && window.isVisible && window.attachedSheet == nil && window.sheetParent == nil &&
+            NSApp.modalWindow == nil && workspace.observed == .running && !workspace.busy && workspace.shutdown == nil &&
+            workspace.folderReview == nil && workspace.pendingDeletionReview == nil && !model.state.isNull &&
+            !model.busy && !model.readOnly && !editingOrPending(model) && model.confirmation == nil &&
+            model.terminalOwner.isEmpty && ChangesWindow.editing == nil
+    }
+
+    func current(_ model: DesktopModel, in active: NSWindow) -> Bool {
+        guard let workspace, window == ObjectIdentifier(active), model.identity == identity, targetReview.wrappedValue != route,
+              model.preparationRoute == route, model.workspaceProjectID == scope, model.queueFind?.id == id else { return false }
+        return Self.allowed(model, workspace: workspace, window: active)
+    }
+}
+
+@MainActor
 struct FocusNavigation: View {
     @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     @ObservedObject var workspace: WorkspaceModel
     let offline: Bool
+    @Binding var targetReview: DesktopBinding?
     let showSettings: () -> Void
     let refresh: () -> Void
     @Binding var sidebar: Bool
@@ -64,10 +94,14 @@ struct FocusNavigation: View {
                 Text("Argus Prime").font(.title3.bold()).lineLimit(1)
             }
             if model.returnPage != nil && !offline {
-                Button { model.goBack() } label: {
+                Button {
+                    guard !navigationBlocked, !offline, let window = NSApp.keyWindow,
+                          QueueFindRequest.allowed(model, workspace: workspace, window: window) else { return }
+                    model.goBack()
+                } label: {
                     Image(systemName: "chevron.left").frame(minWidth: studio.row, minHeight: studio.row).contentShape(Rectangle())
                 }.buttonStyle(.plain).desktopIcon(model.backLabel).keyboardShortcut("[")
-                    .disabled(navigationBlocked)
+                    .disabled(navigationBlocked || QueueFindRequest.editingOrPending(model))
             }
             DesktopHelp("Keyboard shortcuts", "Press ⌘N for a new task, ⌘F to find, ⌘R to refresh and ⌘[ to go back. ⌘, opens Settings. ⌘W closes the window. ⌘1 reopens it. Quit stops the app and service.", explainTrip: true)
             actions
@@ -141,7 +175,13 @@ struct FocusNavigation: View {
             .disabled(navigationBlocked)
     }
 
+    private var findBlocked: Bool {
+        offline || navigationBlocked || targetReview == model.preparationRoute || QueueFindRequest.editingOrPending(model)
+    }
+
     private var projects: some View {
+        let origin = model.preparationRoute
+        let scope = model.visibleProjectID
         let selected = model.state.row("projects", model.visibleProjectID)
         let name = selected.isNull ? "All projects" : selected["display_name"].text
         return Menu {
@@ -152,6 +192,8 @@ struct FocusNavigation: View {
                 Button(title) { changeScope(project.id) }
             }
             Divider()
+            Button("Find in Queue…") { findInQueue(origin, scope: scope) }
+                .disabled(findBlocked)
             Button("Manage projects") { model.filterWorkspace("") }
             Button("Add project…") { model.addProject() }.disabled(model.addProjectRequest != nil)
             if !selected.isNull {
@@ -165,7 +207,29 @@ struct FocusNavigation: View {
         }
         .frame(minWidth: 120, maxWidth: 188)
         .accessibilityLabel("Project").accessibilityValue(Text(verbatim: name)).help(name)
+        .background {
+            // Keep the window's Find command available when the Queue sidebar is hidden.
+            if current == .queue {
+                DesktopFindField(priority: -1) { findInQueue(origin, scope: scope) }
+                    .disabled(findBlocked)
+            }
+        }
         .disabled(offline || navigationBlocked)
+        .onChange(of: findBlocked) { blocked in
+            if blocked, model.queueFind != nil { model.queueFind = nil }
+        }
+    }
+
+    private func findInQueue(_ origin: DesktopBinding, scope: String) {
+        guard !findBlocked, origin == model.preparationRoute, scope == model.visibleProjectID,
+              let identity = model.identity, let window = NSApp.keyWindow,
+              QueueFindRequest.allowed(model, workspace: workspace, window: window) else { return }
+        if model.queueFocus == nil { model.openQueue(project: scope) }
+        guard !findBlocked, model.page == .inbox, model.queueFocus != nil, model.workspaceProjectID == scope, model.identity == identity,
+              QueueFindRequest.allowed(model, workspace: workspace, window: window) else { return }
+        model.selectInitialRequest = false
+        model.queueFind = QueueFindRequest(identity: identity, route: model.preparationRoute, scope: scope,
+                                           window: ObjectIdentifier(window), targetReview: $targetReview, workspace: workspace)
     }
 
     private var navigationBlocked: Bool {

@@ -141,7 +141,9 @@ struct LiveStages: View {
     }
 
     private var current: Stage? {
-        if progression["explorer"].present { return .explore }
+        if progression["explorer"].present, !exploration.contains(where: {
+            $0["id"] == progression["explorer"] && $0["activated"] == false
+        }) { return .explore }
         if progression.isNull, context.sessions.contains(where: {
             $0["role"] == "explorer" && $0["setup_operation_id"].isNull && SessionScope(context.model).agent($0).live
         }) { return .explore }
@@ -196,8 +198,7 @@ struct LiveStages: View {
         }) { return .waived }
         guard let review = context.currentReview(verifying ? "final" : "code"),
               review["attempt_id"] == attempt["id"], review["delivery_state"] == "finished" else { return .unknown }
-        if let published = attempt["candidate_publication"]["completed_at"].timestampDate,
-           (review["created_at"].timestampDate ?? .distantPast) < published { return .unknown }
+        guard context.reviewFollowsPublication(review) else { return .unknown }
         if review["verdict"] == "needs_rework" { return .changes }
         guard review["verdict"] == "approved", context.exactSnapshot else { return .unknown }
         if verifying {
@@ -225,11 +226,7 @@ struct LiveStages: View {
     }
 
     var body: some View {
-        if context.single {
-            let stage = context.currentRun && context.run["stage"].present ? desktopWords(context.run["stage"].text) : "Stage unavailable"
-            Label("Single agent · " + stage, systemImage: "person")
-                .font(studio.secondary.weight(.semibold))
-        } else if context.task["workflow"]["family"] == "trip", !attempt.id.isEmpty {
+        if context.task["workflow"]["family"] == "trip", !attempt.id.isEmpty {
             HStack(alignment: .top, spacing: studio.rowGap) {
                 ForEach(Stage.allCases, id: \.self) { stage in
                     let state = status(stage)
@@ -249,5 +246,202 @@ struct LiveStages: View {
                 }
             }
         }
+        TaskOwner(context: context)
+    }
+}
+
+private extension DecisionContext {
+    func reviewFollowsPublication(_ review: J) -> Bool {
+        guard let published = attempt["candidate_publication"]["completed_at"].timestampDate,
+              let created = review["created_at"].timestampDate else { return false }
+        return created >= published
+    }
+
+    var ownerCurrent: Bool {
+        current && targetMatches && identity?.incarnation == state["incarnation"].text &&
+            task["project_id"].matchesIdentifier(project["id"]) && task["id"].present &&
+            !model.readOnly && !model.watchInvalidated
+    }
+
+    var ownerBlocked: Bool {
+        !ownerCurrent || !model.terminalOwner.isEmpty || model.busy || model.pending != nil ||
+            model.confirmation != nil || model.hasOpenWork || ChangesWindow.editing != nil
+    }
+
+    func ownerRequest(_ progress: QueueProgress) -> QueueEntry? {
+        guard current, let identity else { return nil }
+        let next = task["progress"]["next_target"]
+        let unstarted = task.fields["active_attempt"] == .null && task.fields["progress"] == .null
+        if unstarted {
+            guard page == .sessions, model.sessionID.isEmpty, target.isNull, attentionID == nil,
+                  attention.filter({ $0["target"]["kind"] == "task" }).count == 1 else { return nil }
+        } else {
+            guard QueueEntry.matchesNextTarget(next, task: task), target.isNull || target == next else { return nil }
+        }
+        guard var row = QueueEntry.nextRequests(model.queueRequests, in: state, identity: identity)[task.id],
+              row.ticket?.task == task, row.project == project, state.resolves(row.item["target"]),
+              attentionID == nil || attentionID == row.item.id else { return nil }
+        if row.requestOwner == .you, !ownerCurrent { return nil }
+        row.progress = progress
+        return row
+    }
+
+    func ownerReport(_ progress: QueueProgress, request: QueueEntry?) -> TaskReport? {
+        guard ownerCurrent, let identity, attempt["id"].present else { return nil }
+        let destination = task["progress"].fields["next_target"]
+        let action = request?.item["action"]["kind"] ?? .null
+        if let request {
+            guard case .request(let id, let selected) = request.focus, request.requestVerified,
+                  request.identity == identity, request.ticket?.task == task, request.project == project,
+                  selected == request.item["target"], state.row("attention", id) == request.item, state.resolves(selected),
+                  destination == selected, target.isNull || target == selected,
+                  (action == "review_plan" && selected["kind"] == "attempt") ||
+                    (action == "review_result" && selected["kind"].oneOf("attempt", "task")) else { return nil }
+        } else if !target.isNull || (destination != .null && !(terminal && task["progress"].isNull)) { return nil }
+
+        let kind: String
+        let source: ReportSource.Kind
+        let id: String
+        let revision: String
+        if single {
+            guard boundResult, !retired, run["probe_admission_id"].isNull,
+                  request == nil || action == "review_result",
+                  progress.owner == .single || progress.owner == .you || (acceptedResult && task["progress"].isNull) else { return nil }
+            kind = "single"
+            source = .single
+            id = run["result"].id
+            revision = attempt["candidate_hash"].text
+        } else if progress.owner == .you {
+            guard live, task.automaticTaskStep == nil, task["task_access"]["state"] != "blocked",
+                  request == nil || action == "review_plan",
+                  attempt["phase"].oneOf("awaiting_plan_approval", "awaiting_implementation_authorization"),
+                  !actions.contains(where: { $0["kind"] == "migrate_attempt" }) else { return nil }
+            kind = "plan"
+            source = .plan
+            id = attempt["plan_hash"].text
+            revision = id
+        } else {
+            guard request == nil, let reviewKind = progress.reviewKind,
+                  let review = currentReview(reviewKind), progress.matchesReviewer(review, task: task),
+                  review.has("id", "verdict"), review["delivery_state"] == "finished",
+                  reviewKind == "plan" || reviewFollowsPublication(review) else { return nil }
+            let reviewers = state["active_sessions"].items.filter { $0["id"] == review["session_id"] }
+            guard reviewers.count == 1, reviewers.first?["role"] == task["progress"]["responsible_role"] else { return nil }
+            kind = reviewKind == "plan" ? "plan-review" : reviewKind
+            source = .review
+            id = review.id
+            revision = attempt[reviewKind == "plan" ? "plan_hash" : "candidate_hash"].text
+        }
+        let scope = ReportScope(identity: identity, projectID: project.id, taskID: task.id)
+        let key = ReportSource(scope: scope, attemptID: attempt.id, kind: source, id: id)
+        let reports = TaskReport.current(self).filter { $0.sourceKey == key && $0.kind == kind && $0.revision == revision }
+        return reports.count == 1 ? reports.first : nil
+    }
+}
+
+@MainActor
+struct ReviewReplacementLink: View {
+    let context: DecisionContext
+    let binding: J
+    let revision: J
+
+    private func matches(_ current: DecisionContext) -> Bool {
+        current.ownerCurrent && current.attempt["progression"]["revision"] == revision &&
+            ReviewReplacement(task: current.task, in: current.state)?.binding == binding
+    }
+
+    var body: some View {
+        Button("Review in Decisions") {
+            let model = context.model
+            let current = DecisionContext(model, page: model.page)
+            guard context.current, !current.ownerBlocked, matches(current) else {
+                model.showError(DesktopError.stale.localizedDescription)
+                return
+            }
+            model.openOverview(.decisions, revision: current.state["revision"].text, project: current.project.id, task: current.task.id)
+        }.desktopAction(.primary).disabled(context.ownerBlocked || !matches(context))
+    }
+}
+
+@MainActor
+struct PermissionDeadline<Content: View>: View {
+    let deadline: Date?
+    @ViewBuilder let content: (Date) -> Content
+
+    var body: some View {
+        if let deadline {
+            TimelineView(.explicit([Date.distantPast, deadline])) { _ in content(Date()) }
+        } else {
+            content(Date())
+        }
+    }
+}
+
+@MainActor
+struct TaskOwner: View {
+    let context: DecisionContext
+    var row: QueueEntry?
+    @Environment(\.studio) private var studio
+    @State private var opened: TaskReport?
+
+    private func request(_ current: DecisionContext, progress: QueueProgress) -> QueueEntry? {
+        if let row { return row.isRequest ? row : nil }
+        return current.ownerRequest(progress)
+    }
+
+    private var stage: String {
+        guard context.single else { return "" }
+        let run = context.currentRun && context.run["stage"].present ? desktopWords(context.run["stage"].text) : "Stage unavailable"
+        return "Single agent · " + run + " · "
+    }
+
+    var body: some View {
+        let progress = QueueProgress(task: context.task, decisions: context.decisions)
+        let pending = request(context, progress: progress)
+        let fallbackOwner = progress.ownerWithoutRequest(for: context.task)
+        let taskNotice = pending?.item["target"]["kind"] == "task" &&
+            pending?.item["action"]["kind"].oneOf("open_task", "resolve_issue") == true
+        let replacement = row == nil && (pending == nil || taskNotice) ? ReviewReplacement(task: context.task, in: context.state) : nil
+        let report = replacement == nil ? context.ownerReport(progress, request: pending) : nil
+        let expectsReport = pending == nil || pending?.item["action"]["kind"].oneOf("review_plan", "review_result") == true
+        let missing = expectsReport && report == nil && replacement == nil
+        VStack(alignment: .leading, spacing: studio.rowGap) {
+            PermissionDeadline(deadline: pending?.deadline) { now in
+                let step = (row ?? pending)?.step(at: now)
+                let owner = replacement == nil ? step?.owner ?? fallbackOwner : .you
+                let reason = replacement?.failure ?? step?.reason ?? (pending == nil ? progress.reason : nil)
+                let next = replacement == nil ? step?.next ?? progress.nextOperation(for: context.model.selectedTask) : nil
+                let parts: [String?] = [stage + "Next · " + owner.rawValue, reason, next, context.single ? progress.lastStep : nil,
+                                        context.single && missing ? "Report unavailable" : nil]
+                Text(verbatim: parts.compactMap { $0 }.joined(separator: " · ")).fixedSize(horizontal: false, vertical: true)
+            }
+            if !context.single { Text(verbatim: progress.lastStep).foregroundColor(studio.muted) }
+            if let replacement {
+                ReviewReplacementLink(context: context, binding: replacement.binding,
+                                      revision: context.attempt["progression"]["revision"])
+            } else if let report {
+                Button("Open " + report.title) { open(report) }
+                    .desktopAction(.navigation).disabled(context.ownerBlocked)
+            } else if missing && !context.single {
+                Text("Report unavailable").foregroundColor(studio.muted)
+            }
+        }
+        .font(studio.secondary)
+        .onChange(of: report) { current in
+            if opened != nil && opened != current { opened = nil }
+        }
+        .sheet(item: $opened) { report in ReportReader(model: context.model, report: report) }
+    }
+
+    private func open(_ report: TaskReport) {
+        let model = context.model
+        let current = DecisionContext(model, page: model.page)
+        let progress = QueueProgress(task: current.task, decisions: current.decisions)
+        guard context.current, !current.ownerBlocked,
+              current.ownerReport(progress, request: request(current, progress: progress)) == report else {
+            model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        opened = report
     }
 }

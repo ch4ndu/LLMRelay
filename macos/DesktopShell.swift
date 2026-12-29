@@ -255,7 +255,7 @@ private struct StudioWorkspace: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            FocusNavigation(model: model, workspace: workspace, offline: offline, showSettings: showSettings,
+            FocusNavigation(model: model, workspace: workspace, offline: offline, targetReview: $targetReview, showSettings: showSettings,
                             refresh: { send(.refresh) }, sidebar: $sidebar)
                 .disabled(model.workspaceSetup != nil && !offline)
             Divider()

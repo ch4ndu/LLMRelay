@@ -4132,6 +4132,7 @@ private struct DesktopReturn {
     let identity: DesktopIdentity?
     let binding: DesktopBinding
     let workspaceProject, repository: String
+    let queueRepository, queueAttempt: J?
     let session: J
     let providerTab: DesktopProviderTab
     let history: HistorySelection
@@ -4206,6 +4207,7 @@ final class DesktopModel: ObservableObject {
     }
     @Published var terminalOwner = "" {
         didSet {
+            if !terminalOwner.isEmpty { queueFind = nil }
             if terminalOwner.isEmpty && message == keyboardWarning { message = "" }
         }
     }
@@ -4249,7 +4251,14 @@ final class DesktopModel: ObservableObject {
         didSet { if oldValue != providerTab { clearReceipt() } }
     }
     @Published private var returnRoutes: [DesktopReturn] = []
-    @Published private(set) var queueFocus: QueueFocus?
+    @Published private(set) var queueFocus: QueueFocus? {
+        didSet {
+            queueFind = nil
+            selectInitialRequest = false
+        }
+    }
+    @Published var queueFind: QueueFindRequest?
+    var selectInitialRequest = false
     @Published private(set) var settingsSection = FocusSettingsSection.service
     var returnPage: DesktopPage? { returnRoutes.last?.binding.page }
     var watchingTask: Bool {
@@ -5288,6 +5297,7 @@ final class DesktopModel: ObservableObject {
             if page != .diagnostics {
                 page = .inbox
                 queueFocus = .list
+                selectInitialRequest = selectInitial && activation == nil
             }
             if selectInitial && activation == nil && message.isEmpty {
                 if let key = identity?.instanceKey, let saved = UserDefaults.standard.string(forKey: "workspaceProject." + key),
@@ -5618,6 +5628,8 @@ final class DesktopModel: ObservableObject {
         let route = DesktopReturn(filters: ticketFilters, settings: settingsSection,
                                   identity: identity, binding: binding, workspaceProject: workspaceProjectID,
                                   repository: project["repository_identity"].text,
+                                  queueRepository: queueFocus == nil ? nil : state.row("projects", workspaceProjectID).fields["repository_identity"],
+                                  queueAttempt: queueAttempt,
                                   session: state.row("active_sessions", sessionID), providerTab: providerTab,
                                   history: history, diagnostics: diagnosticSection, sessionTab: sessionTab,
                                   projectPanel: currentProjectPanel)
@@ -5628,11 +5640,13 @@ final class DesktopModel: ObservableObject {
         let prior = route.binding
         let oldProject = state.row("projects", prior.project)
         let oldTask = state.row("tasks", prior.task)
+        let workspace = state.row("projects", route.workspaceProject)
         let session = state.row("active_sessions", prior.session)
         guard route.identity == identity,
               prior.page != .chat || state["chat"].showsChat,
               prior.project.isEmpty || (!oldProject.isNull && oldProject["repository_identity"].text == route.repository),
-              route.workspaceProject.isEmpty || !state.row("projects", route.workspaceProject).isNull,
+              route.workspaceProject.isEmpty || (!workspace.isNull &&
+                  (prior.queue == nil || workspace.fields["repository_identity"] == route.queueRepository)),
               prior.task.isEmpty || (!oldTask.isNull && oldTask["project_id"].text == prior.project)
                 || (!prior.target.isNull && state.resolves(prior.target)),
               prior.session.isEmpty || (!session.isNull && session.matches(route.session, "role_generation_id", "transcript_epoch"))
@@ -5672,11 +5686,14 @@ final class DesktopModel: ObservableObject {
         ticketFilters = route.filters
         queueFocus = prior.queue
         settingsSection = route.settings
-        if case .live? = queueFocus, queueWatchTaskID == nil { leaveLiveQueue() }
         providerTab = route.providerTab
         history = route.history
         diagnosticSection = route.diagnostics
         sessionTab = route.sessionTab
+        if let focus = prior.queue {
+            if !canRestoreQueue(route, focus: focus) { showQueueList() }
+            else if case .live = focus, queueWatchTaskID == nil { leaveLiveQueue() }
+        }
         if page == .projects { projectSetupPanel = route.projectPanel }
     }
 
@@ -5745,7 +5762,32 @@ final class DesktopModel: ObservableObject {
 
     private func leaveLiveQueue() {
         guard case .live? = queueFocus else { return }
+        showQueueList()
+    }
+
+    private var queueAttempt: J? {
+        guard queueFocus != nil, !taskID.isEmpty else { return nil }
+        return task.fields["active_attempt"] == .null ? J.null : task["active_attempt"].fields["id"]
+    }
+
+    // Pruning a resolved request earlier would lose its scope during stale-target recovery.
+    private func canRestoreQueue(_ route: DesktopReturn, focus: QueueFocus) -> Bool {
+        guard focus != .list, route.queueAttempt == queueAttempt else { return false }
+        if case .request(let id, let destination) = focus, !destination.isNull {
+            guard state.offers(destination, attentionID: id), state.resolves(destination) else { return false }
+        }
+        return queueEntries.contains {
+            $0.identity == identity && $0.focus == focus && $0.taskID == route.binding.task && $0.projectID == route.binding.project &&
+                $0.belongs(to: route.workspaceProject) && route.filters.queue.matches($0)
+        }
+    }
+
+    private func showQueueList() {
         queueFocus = .list
+        projectID = workspaceProjectID
+        taskID = ""
+        sessionID = ""
+        clearTarget()
     }
 
     func clearQueueSelection() {
@@ -5754,10 +5796,12 @@ final class DesktopModel: ObservableObject {
     }
 
     func openQueue(project: String) {
+        let entering = queueFocus == nil
         guard project.isEmpty || !state.row("projects", project).isNull,
               select(.inbox, project: project, task: "", session: "", focus: .list) else { return }
         if workspaceProjectID != project { ticketFilters = TicketFilters() }
         workspaceProjectID = project
+        selectInitialRequest = entering
         rememberProject(project)
     }
 
@@ -6031,11 +6075,12 @@ final class DesktopModel: ObservableObject {
             showError(ticketWarning)
             return false
         }
-        if page != self.page || projectID != project || self.target != target || taskID != task || sessionID != session ||
+        let changingScope = page == .inbox && queueFocus != nil && focus == .list && workspaceProjectID != project
+        if changingScope || page != self.page || projectID != project || self.target != target || taskID != task || sessionID != session ||
             focus != queueFocus || attentionID != targetAttentionID {
             guard canDiscardEdits() else { return false }
         }
-        let changingTask = self.page == page && ((page == .history && taskID != task) ||
+        let changingTask = self.page == page && (changingScope || (page == .history && taskID != task) ||
             (page == .inbox && ((focus == nil) != (queueFocus == nil) || (focus == nil && taskID != task))))
         rememberReturn(to: page, changingTask: changingTask)
         if page == .providers { providerTab = .overview }

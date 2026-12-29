@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum QueueGroup: String, CaseIterable {
-    case needsYou = "Needs you", running = "Running", waiting = "Waiting", done = "Just done"
+    case running = "Running", needsYou = "Needs you", waiting = "Waiting", done = "Just done"
 }
 
 struct QueueRun: Equatable {
@@ -35,6 +35,10 @@ struct QueueEntry: Identifiable {
     var requestNumber: Int?
     var deadline: Date?
     var waitReason: String?
+    var progress: QueueProgress?
+    var requestVerified = false
+    var requestOwner: QueueProgress.Owner?
+    var coversPrompt = false
 
     var id: String {
         switch focus {
@@ -67,18 +71,197 @@ struct QueueEntry: Identifiable {
         scope.isEmpty || projectID.isEmpty || projectID == scope
     }
 
-    static func permissionStatus(target: J, request: J, task: J, session: J) -> (deadline: Date?, coversPrompt: Bool) {
-        guard target["kind"] == "permission_request", request["revision"] == target["request_revision"],
-              request.matches(target, "project_id", "task_id", "attempt_id", "session_id") else { return (nil, false) }
+    var isRequest: Bool {
+        switch focus {
+        case .request, .prompt, .serviceCheck, .reviewer: return true
+        default: return false
+        }
+    }
+
+    var waitDate: Date? {
+        switch focus {
+        case .task, .live: return progress?.waitingSince
+        case .request(_, let target) where requestVerified && target["kind"].oneOf("task", "attempt"):
+            guard let task = ticket?.task, !task["permission_waiting"].flag, task["progress"]["next_target"] == target else { return nil }
+            return progress?.waitingSince
+        default: return nil
+        }
+    }
+
+    var changeDate: Date? {
+        if case .providerCheck = focus { return item["updated_at"].timestampDate }
+        return [progress?.date, requestDate, waitDate].compactMap { $0 }.max()
+    }
+
+    static func matchesNextTarget(_ target: J, task: J) -> Bool {
+        let attempt = task["active_attempt"]["id"]
+        return attempt.present && target["task_id"].matchesIdentifier(task["id"]) &&
+            target["project_id"].matchesIdentifier(task["project_id"]) &&
+            (target["attempt_id"].isNull || target["attempt_id"].matchesIdentifier(attempt)) &&
+            target == task["progress"]["next_target"]
+    }
+
+    static func nextRequests(_ entries: [Self], in state: J, identity: DesktopIdentity?) -> [String: Self] {
+        guard let identity, identity.incarnation == state["incarnation"].text else { return [:] }
+        let primary = QueueRequestEvidence.primaryItems(in: state)
+        let matches = entries.filter { row in
+            guard case .request(let id, let target) = row.focus, row.identity == identity,
+                  let ticket = row.ticket, ticket.project == row.project, primary[ticket.id] == row.item,
+                  id == row.item.id, target == row.item["target"], target["project_id"].matchesIdentifier(row.project["id"])
+            else { return false }
+            let task = ticket.task
+            if task.fields["active_attempt"] == .null, task.fields["progress"] == .null {
+                return target["kind"] == "task" && target.fields["session_id"] == nil && row.requestOwner == .you
+            }
+            guard matchesNextTarget(target, task: task) else { return false }
+            if target["kind"] == "attempt" {
+                guard row.requestVerified, row.requestOwner != .unknown, target.fields["session_id"] == nil,
+                      task["progress"]["next_operation"] == row.item["action"]["label"] else { return false }
+            }
+            return true
+        }
+        return Dictionary(grouping: matches, by: \.taskID).compactMapValues { $0.count == 1 ? $0.first : nil }
+    }
+
+    func ownerRow(_ requests: [String: Self]) -> Self {
+        guard case .live(let run) = focus, let request = requests[run.task], request.identity == run.identity,
+              request.projectID == run.project, request.ticket?.task["active_attempt"].id == run.attempt,
+              request.ticket?.task == ticket?.task, request.project == project else { return self }
+        return request
+    }
+
+    var requestAction: String {
+        let target = item["target"]
+        if target["kind"] == "permission_request" { return "Review permission" }
+        switch item["action"]["kind"].text {
+        case "answer_question": return "Review and reply"
+        case "review_plan":
+            return target["phase"] == "awaiting_implementation_authorization" ? "Review file access" : "Review plan"
+        case "review_result": return target["phase"] == "awaiting_checks" ? "Review checks" : "Review result"
+        default: return item["action"]["label"].text
+        }
+    }
+
+    func step(at now: Date) -> (owner: QueueProgress.Owner, reason: String?, next: String) {
+        var owner = progress?.owner ?? .unknown
+        let reason = item["reason"].present ? item["reason"].text : nil
+        switch focus {
+        case .request(_, let target):
+            if target["kind"] == "permission_request" {
+                if let waitReason { return (.unknown, waitReason, "Check request status") }
+                if let deadline, deadline <= now {
+                    return (.unknown, "Permission expired", "Check for a new request")
+                }
+                if !requestVerified || deadline == nil {
+                    return (.unknown, "Permission status unconfirmed", "Check request status before answering")
+                }
+            }
+            if target.isNull { return (.unknown, reason, "Open Diagnostics") }
+            if !requestVerified { return (.unknown, reason, "Check request details") }
+            if target["kind"] == "task", item.id == "coordinator_deferred:" + taskID {
+                return (.service, reason, "Retrying automatically")
+            }
+            if let requestOwner { return (requestOwner, reason, requestAction) }
+            if item["action"]["kind"] == "review_plan", target["phase"] == "awaiting_plan_approval" {
+                return (.you, reason, summary)
+            }
+            let decision = target["kind"] == "permission_request" || item.id.hasPrefix("native_prompt:") ||
+                item["action"]["kind"].oneOf("review_plan", "review_result", "answer_question", "open_agent_settings")
+            return (decision ? .you : owner, reason, requestAction)
+        case .reviewer: return (.you, summary, "Review in Decisions")
+        case .serviceCheck:
+            let attempt = ticket?.task["active_attempt"] ?? .null
+            guard attempt["id"].matchesIdentifier(item["attempt_id"]), attempt["phase"] == "checks",
+                  item["selected_revision"].number != nil, attempt["selected_checks_revision"] == item["selected_revision"],
+                  item["candidate_hash"].present, attempt["candidate_hash"] == item["candidate_hash"],
+                  item["authorization"]["state"] == "pending" else {
+                return (.unknown, "Check status unconfirmed", "Review service check")
+            }
+            return (.you, "A check needs permission", "Review service check")
+        case .prompt: return (.you, summary, "Open waiting session")
+        case .folder: return (.you, summary, "Review project folder")
+        case .providerCheck:
+            if item["state"] == "delivery_unknown" { return (.unknown, "Delivery unconfirmed", "Open Agent checks") }
+            return (group == .needsYou ? .you : .service, reason, "Open Agent checks")
+        case .live, .task, .list:
+            let fallback = group == .needsYou ? "Open Decisions" : group == .running ? "Open Sessions" : "Open task"
+            if case .live = focus, let ticket, let progress { owner = progress.ownerWithoutRequest(for: ticket.task) }
+            return (owner, waitReason ?? progress?.reason, progress?.nextOperation(for: ticket) ?? fallback)
+        }
+    }
+
+    static func request(_ item: J, identity: DesktopIdentity, project: J, ticket: WorkspaceTicket?,
+                        session: J, permission: J, recovery: J = .null,
+                        evidence: QueueRequestEvidence = QueueRequestEvidence(.null)) -> Self {
+        let target = item["target"]
+        let task = ticket?.task ?? .null
+        let attempt = task["active_attempt"]
+        var summary = ticket == nil ? item["action"]["label"].text : item["title"].text
+        if let ticket, item["action"]["kind"] == "review_plan", target["phase"] == "awaiting_plan_approval" {
+            summary = task.targetPlanLabel(ticket.targetNotice)
+        }
+        var row = Self(identity: identity, group: .needsYou, focus: .request(item.id, target),
+                       project: project, ticket: ticket, item: item, summary: summary)
+        let current = task["id"].matchesIdentifier(target["task_id"]) && task["project_id"].matchesIdentifier(target["project_id"])
+        switch target["kind"].text {
+        case "permission_request":
+            let status = permissionStatus(target: target, request: permission, task: task, session: session)
+            row.deadline = status.deadline
+            row.coversPrompt = status.coversPrompt
+            row.requestDate = status.created
+            if permission["id"].matchesIdentifier(target["request_id"]), permission["revision"] == target["request_revision"],
+               permission["delivery_state"].oneOf("unknown", "reserved", "deny_required") {
+                row.waitReason = "Delivery unconfirmed · Don’t answer again"
+            }
+            row.requestVerified = status.coversPrompt && session["status"] == "running" && permission["role_generation_id"].present &&
+                permission["state"] == "pending" && permission["delivery_state"] == "not_reserved" &&
+                permission.fields["native_resolution"] == .null
+        case "attempt":
+            row.requestVerified = current && attempt["id"].matchesIdentifier(target["attempt_id"]) &&
+                target["phase"].present && attempt.matches(target, "phase", "plan_hash", "candidate_hash")
+        case "task":
+            row.requestVerified = current && task["version"].number != nil && task["version"] == target["task_version"]
+        case "session":
+            row.requestVerified = current && attempt["id"].matchesIdentifier(target["attempt_id"]) && target["role_generation_id"].present &&
+                session["id"].matchesIdentifier(target["session_id"]) && session.matches(target, "task_id", "attempt_id", "role_generation_id")
+            if item.id.hasPrefix("native_prompt:") {
+                let prompt = session["native_prompt"]
+                row.requestVerified = row.requestVerified && session["status"] == "running" && session.promptMatchesCurrentRun &&
+                    !prompt["dismissed"].flag && prompt["hook_event_id"].present && item.id == "native_prompt:" + prompt["hook_event_id"].text
+                if row.requestVerified { row.requestDate = prompt["observed_at"].timestampDate }
+            }
+        case "role_settings":
+            row.requestVerified = current && target["settings_revision"].number != nil && target["role"].present &&
+                task["role_settings"].items.contains { $0["role"] == target["role"] && $0["revision"] == target["settings_revision"] }
+        case "recovery_record":
+            row.requestVerified = current && attempt["id"].matchesIdentifier(target["attempt_id"]) &&
+                recovery["id"].matchesIdentifier(target["recovery_id"]) && recovery["state"] == "attention_required" &&
+                recovery["attempt_id"] == target["attempt_id"] && (recovery["task_id"].isNull || recovery["task_id"] == task["id"])
+        case "project_setup":
+            row.requestVerified = project["id"].matchesIdentifier(target["project_id"]) && target.fields["setup_operation_id"] != nil &&
+                project["trip"]["setup_operation_id"] == target["setup_operation_id"]
+        case "diagnostics": row.requestVerified = true
+        default: break
+        }
+        if row.requestVerified, target["kind"] != "permission_request", let ticket {
+            row.requestOwner = evidence.owner(for: item, ticket: ticket)
+        }
+        return row
+    }
+
+    static func permissionStatus(target: J, request: J, task: J, session: J) -> (created: Date?, deadline: Date?, coversPrompt: Bool) {
+        guard target["kind"] == "permission_request", request["id"].matchesIdentifier(target["request_id"]),
+              (target["request_revision"].number ?? -1) >= 0, request["revision"] == target["request_revision"],
+              request.matches(target, "project_id", "task_id", "attempt_id", "session_id") else { return (nil, nil, false) }
         let deadline = request["deadline_at"].timestampDate
-        guard request["actionable"].flag, (target["request_revision"].number ?? -1) >= 0,
-              request["id"].matchesIdentifier(target["request_id"]),
+        let created = request["created_at"].timestampDate
+        guard request["actionable"].flag,
               task["id"].matchesIdentifier(target["task_id"]), task["project_id"].matchesIdentifier(target["project_id"]),
               task["active_attempt"]["id"].matchesIdentifier(target["attempt_id"]),
               session["id"].matchesIdentifier(target["session_id"]), session.matches(target, "task_id", "attempt_id")
-        else { return (deadline, false) }
+        else { return (created, deadline, false) }
         let generation = request["role_generation_id"]
-        return (deadline, generation.isNull || session["role_generation_id"].matchesIdentifier(generation))
+        return (created, deadline, request.fields["role_generation_id"] == .null || session["role_generation_id"].matchesIdentifier(generation))
     }
 
     static func live(_ ticket: WorkspaceTicket, identity: DesktopIdentity) -> Self {
@@ -101,9 +284,13 @@ struct QueueFilters: Equatable {
         if !workflow.isEmpty, row.ticket?.workflow != workflow { return false }
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         if query.isEmpty || row.ticket?.matches(query) == true { return true }
+        if case .live = row.focus, row.ticket?.sessions.contains(where: { $0.id.localizedCaseInsensitiveContains(query) }) == true {
+            return true
+        }
         let target = row.item["target"]
         return [row.title, row.subtitle, row.waitReason ?? "", row.id, row.item.id, row.item["reason"].text,
-                row.project["repository_path"].text,
+                row.project["repository_path"].text, row.item["check_id"].text, row.item["failed_request_id"].text,
+                row.item["session_id"].text, row.ticket?.task["active_attempt"].id ?? "",
                 target["request_id"].text, target["session_id"].text, target["recovery_id"].text]
             .contains { $0.localizedCaseInsensitiveContains(query) }
     }
@@ -140,7 +327,7 @@ private struct QueueWaits {
         } ?? .null
     }
 
-    func reason(for ticket: WorkspaceTicket) -> String? {
+    func reason(for ticket: WorkspaceTicket, progress: QueueProgress) -> String? {
         let task = ticket.task
         if let rows = ends[ticket.id], rows.count == 1, let end = TaskEnd(rows[0], task: task), end.phase == .held {
             return end.row["reason"].text
@@ -148,10 +335,13 @@ private struct QueueWaits {
         if let start = starts[ticket.id]?.first, start["version"] == task["version"], start["reason"].present {
             return start["reason"].text
         }
-        let decision = TicketQueueState(task: task, project: ticket.project, decisions: decisions[ticket.id] ?? []).decision
-        let blocker = decision["primary_blocker"]
-        if blocker["code"] == decision["reason_code"], blocker["message"].present { return blocker["message"].text }
-        if task["progress"]["waiting_reason"].present { return task["progress"]["waiting_reason"].text }
+        if let reason = progress.reason { return reason }
+        if task.fields["active_attempt"] == .null {
+            let decision = TicketQueueState(task: task, project: ticket.project, decisions: decisions[ticket.id] ?? []).decision
+            let blocker = decision["primary_blocker"]
+            if decision["disposition"] != "ready", blocker["code"].present,
+               blocker["code"] == decision["reason_code"], blocker["message"].present { return blocker["message"].text }
+        }
         let target = task.acceptedDeliveryTarget
         if target.deliveryTargetValid,
            let delivery = deliveries[ticket.id]?.first(where: { $0["target"].sameDeliveryTarget(target) }),
@@ -162,7 +352,7 @@ private struct QueueWaits {
 
 @MainActor
 extension DesktopModel {
-    var queueEntries: [QueueEntry] {
+    var queueRequests: [QueueEntry] {
         guard let identity else { return [] }
         let tickets = workspaceIndex.tickets
         let byID = Dictionary(tickets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -170,40 +360,38 @@ extension DesktopModel {
         let projectByID = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let sessions = Dictionary(state["active_sessions"].items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let requests = Dictionary(state["permission_requests"].items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let recoveries = Dictionary(state["recovery"].items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let evidence = QueueRequestEvidence(state)
         var entries = [QueueEntry]()
-        var covered = Set<String>()
-        var prompts = Set<String>()
         for item in state["attention"].items {
             let target = item["target"]
             let project = projectByID[target["project_id"].text] ?? .null
             let task = target["task_id"].text
             let ticket: WorkspaceTicket? = byID[task].flatMap { $0.project.id == project.id ? $0 : nil }
-            if let ticket {
-                if item.isAutomaticWait || (item["action"]["kind"] == "review_plan" && ticket.task.automaticTaskStep != nil) {
-                    continue
-                }
-                covered.insert(ticket.id)
-                if target["kind"] == "session" { prompts.insert(target["session_id"].text) }
+            if let ticket, item.isAutomaticWait || (item["action"]["kind"] == "review_plan" && ticket.task.automaticTaskStep != nil) {
+                continue
             }
-            var summary = ticket == nil ? item["action"]["label"].text : item["title"].text
-            if let ticket, item["action"]["kind"] == "review_plan", target["phase"] == "awaiting_plan_approval" {
-                summary = ticket.task.targetPlanLabel(ticket.targetNotice)
+            let session = sessions[target["session_id"].text] ?? .null
+            let row = QueueEntry.request(item, identity: identity, project: project, ticket: ticket,
+                                         session: session, permission: requests[target["request_id"].text] ?? .null,
+                                         recovery: recoveries[target["recovery_id"].text] ?? .null, evidence: evidence)
+            entries.append(row)
+        }
+        return entries
+    }
+
+    var queueEntries: [QueueEntry] {
+        guard let identity else { return [] }
+        let tickets = workspaceIndex.tickets
+        let projects = state["projects"].items
+        var entries = queueRequests
+        var covered = Set(entries.compactMap { $0.ticket?.id })
+        var prompts = Set<String>()
+        for row in entries {
+            let target = row.item["target"]
+            if row.coversPrompt || (row.ticket != nil && target["kind"] == "session") {
+                prompts.insert(target["session_id"].text)
             }
-            var deadline: Date?
-            if target["kind"] == "permission_request" {
-                let session = sessions[target["session_id"].text] ?? .null
-                let role = desktopWords(session["role"].text)
-                let shortID = String(target["request_id"].text.suffix(8))
-                summary = [summary, role, shortID].filter { !$0.isEmpty }.joined(separator: " · ")
-                if let request = requests[target["request_id"].text] {
-                    let status = QueueEntry.permissionStatus(target: target, request: request,
-                                                             task: ticket?.task ?? .null, session: session)
-                    deadline = status.deadline
-                    if status.coversPrompt { prompts.insert(session.id) }
-                }
-            }
-            entries.append(QueueEntry(identity: identity, group: .needsYou, focus: .request(item.id, target),
-                                      project: project, ticket: ticket, item: item, summary: summary, deadline: deadline))
         }
         let checkNames = Dictionary(state["trip_checks"].items.map { ($0.id, $0["check_key"].text) },
                                     uniquingKeysWith: { first, _ in first })
@@ -233,7 +421,10 @@ extension DesktopModel {
             }
         }
         let waits = QueueWaits(state)
+        var progress = [String: QueueProgress]()
         for ticket in tickets {
+            let status = QueueProgress(task: ticket.task, decisions: waits.decisions[ticket.id] ?? [])
+            progress[ticket.id] = status
             if let replacement = ReviewReplacement(task: ticket.task, in: state) {
                 let revision = ticket.task["active_attempt"]["progression"]["revision"]
                 let focus = QueueFocus.reviewer(ticket.id, replacement.binding, revision)
@@ -246,20 +437,24 @@ extension DesktopModel {
                 let name = checkNames[check["check_id"].text] ?? ""
                 entries.append(QueueEntry(identity: identity, group: .needsYou, focus: .serviceCheck(ticket.id, check),
                                           project: ticket.project, ticket: ticket, item: check,
-                                          summary: "Review service check · " + (name.isEmpty ? check["check_id"].text : name)))
+                                          summary: name.isEmpty ? "Service check" : "Service check · " + name))
                 covered.insert(ticket.id)
             }
             for session in ticket.sessions where session["status"] == "running" && !prompts.contains(session.id) &&
                 !session["native_prompt"].isNull && !session["native_prompt"]["dismissed"].flag && session.promptMatchesCurrentRun {
-                entries.append(QueueEntry(identity: identity, group: .needsYou,
-                                          focus: .prompt(session.id, session["role_generation_id"]), project: ticket.project,
-                                          ticket: ticket, item: session, summary: "Check the \(desktopWords(session["role"].text)) terminal"))
+                let prompt = session["native_prompt"]
+                let run: J = [session["role_generation_id"], session["attempt_id"], session["transcript_epoch"],
+                              prompt["hook_event_id"], prompt["observed_at"]]
+                entries.append(QueueEntry(identity: identity, group: .needsYou, focus: .prompt(session.id, run),
+                                          project: ticket.project, ticket: ticket, item: session,
+                                          summary: "Check the \(desktopWords(session["role"].text)) terminal",
+                                          requestDate: prompt["observed_at"].timestampDate))
                 covered.insert(ticket.id)
             }
             if ticket.lane == .attention && !covered.contains(ticket.id) {
                 entries.append(QueueEntry(identity: identity, group: .needsYou, focus: .task(ticket.id),
                                           project: ticket.project, ticket: ticket, item: .null, summary: ticket.status,
-                                          waitReason: waits.reason(for: ticket)))
+                                          waitReason: waits.reason(for: ticket, progress: status)))
                 covered.insert(ticket.id)
             }
             if hasQueueTerminal(ticket) {
@@ -273,11 +468,10 @@ extension DesktopModel {
             case .draft, .queued: group = .waiting
             case .done: group = .done
             case .running:
-                group = ticket.task["progress"]["waiting_reason"].present ? .waiting : .running
+                group = status.reason != nil || status.waitingSince != nil ? .waiting : .running
             }
-            var wait = group == .waiting ? waits.reason(for: ticket) : nil
+            var wait = group == .waiting ? waits.reason(for: ticket, progress: status) : nil
             var summary = wait ?? ticket.status
-            if group == .done && !ticket.timestamp.isEmpty { summary += " · " + ticket.timestamp }
             if group == .waiting, ticket.task.isolatedTask {
                 let plan = waits.plan(for: ticket.task)
                 if ticket.task["lifecycle"].oneOf("backlog", "ready") && plan["reserved_base"].present {
@@ -295,6 +489,9 @@ extension DesktopModel {
             }
             entries.append(QueueEntry(identity: identity, group: group, focus: .task(ticket.id),
                                       project: ticket.project, ticket: ticket, item: .null, summary: summary, waitReason: wait))
+        }
+        for index in entries.indices {
+            entries[index].progress = progress[entries[index].taskID]
         }
         return TaskAttention(state: state, tickets: tickets).orderedQueue(entries)
     }
@@ -331,6 +528,7 @@ struct FocusQueue: View {
 
     var body: some View {
         let entries = model.queueEntries
+        let nextRequests = QueueEntry.nextRequests(entries, in: model.state, identity: model.identity)
         let visible = entries.filter { $0.belongs(to: model.workspaceProjectID) && filters.matches($0) }
         let selected = visible.first {
             $0.focus == model.queueFocus && $0.taskID == model.taskID && $0.projectID == model.projectID
@@ -339,8 +537,8 @@ struct FocusQueue: View {
         WorkspaceSplit(name: "Queue sidebar", fraction: studio.metrics.queueSidebarFraction,
                        bounds: studio.metrics.queueSidebarBounds, minimumDetail: 480,
                        savedWidth: savedWidth, hidden: $sidebarHidden, controlsDisabled: !model.terminalOwner.isEmpty) {
-            QueueSidebar(model: model, rows: visible, total: entries.count, selected: selected,
-                         hidden: $sidebarHidden, origin: origin)
+            QueueSidebar(model: model, rows: visible, nextRequests: nextRequests, total: entries.count,
+                         selected: selected, hidden: $sidebarHidden, origin: origin)
         } detail: {
             if let selected {
                 QueueDetail(model: model, row: selected, revision: origin.revision)
@@ -351,6 +549,10 @@ struct FocusQueue: View {
         }
         .foregroundColor(studio.colors.text).background(studio.colors.paper)
         .reviewTicketFolder(model, project: model.project)
+        .onChange(of: model.workspaceProjectID) { _ in sidebarHidden = false }
+        .onChange(of: model.queueFocus) { focus in
+            if focus == .list { sidebarHidden = false }
+        }
         .onChange(of: selected?.focus) { focus in
             if focus == nil, model.binding == origin, origin.queue != nil, origin.queue != .list {
                 model.clearQueueSelection()
@@ -485,6 +687,16 @@ private struct QueueDetail: View {
                 .lineLimit(model.queueWatchTaskID == nil ? nil : 2).textSelection(.enabled).help(row.title)
             if let ticket = row.ticket {
                 TargetReviewEntry(model: model, task: ticket.task)
+                if model.queueWatchTaskID == nil {
+                    if let number = row.requestNumber { Text("Request \(number)").fontWeight(.medium) }
+                    if let date = row.requestDate { Text(verbatim: "Requested " + date.formatted()) }
+                    if let deadline = row.deadline {
+                        PermissionDeadline(deadline: deadline) { now in
+                            Text(verbatim: (deadline <= now ? "Expired · " : "Permission deadline · ") + deadline.formatted())
+                        }
+                    }
+                    TaskOwner(context: DecisionContext(model, page: .inbox), row: row)
+                }
             }
             if case .live = row.focus, let ticket = row.ticket {
                 HStack {
@@ -514,9 +726,6 @@ private struct QueueDetail: View {
                 LocalReviewCommits(model: model, task: ticket.task)
             }
             Text(verbatim: row.summary).font(.title3.bold()).textSelection(.enabled)
-            if row.item["reason"].present {
-                Text(verbatim: row.item["reason"].text).textSelection(.enabled)
-            }
             if row.item["action"]["kind"] == "answer_question", target["kind"] == "session",
                model.state.resolves(target), target["attempt_id"] == ticket.task["active_attempt"]["id"] {
                 QueueQuestion(model: model, target: target)
@@ -527,20 +736,21 @@ private struct QueueDetail: View {
                     .foregroundColor(studio.colors.warning)
             }
             if !target.isNull && model.state.resolves(target) {
-                Button(actionLabel) {
+                Button(row.requestAction) {
                     model.openQueueDecision(row.item, revision: revision)
-                }.desktopAction(.primary)
+                }.desktopAction(.primary).disabled(!model.terminalOwner.isEmpty)
             } else {
                 Label("This request has no current action. Refresh or inspect its history.", systemImage: "info.circle")
             }
             requestDetails(id)
-        case .reviewer:
-            if let replacement = ReviewReplacement(task: ticket.task, in: model.state) {
+        case .reviewer(_, let binding, let saved):
+            if let replacement = ReviewReplacement(task: ticket.task, in: model.state), replacement.binding == binding,
+               ticket.task["active_attempt"]["progression"]["revision"] == saved {
                 Label(replacement.stage, systemImage: "exclamationmark.triangle").font(.title3.bold())
                 Text(verbatim: replacement.failure)
                 Text("You can wait or review the cost and authorize one independent reviewer for the saved result.")
                 Text(verbatim: "Failed request · " + row.item["failed_request_id"].text).textSelection(.enabled)
-                Button("Review in Decisions") { open(.decisions) }.desktopAction(.primary)
+                ReviewReplacementLink(context: DecisionContext(model, page: .inbox), binding: binding, revision: saved)
             }
         case .serviceCheck:
             Text(verbatim: row.summary).font(.title3.bold())
@@ -562,13 +772,11 @@ private struct QueueDetail: View {
                 if end.row["reason"].present { Text(verbatim: end.row["reason"].text).textSelection(.enabled) }
             } else if ticket.task["lifecycle"] == "ready" {
                 waiting(ticket)
-            } else if ticket.task["progress"]["waiting_reason"].present {
-                Text(verbatim: ticket.task["progress"]["waiting_reason"].text).textSelection(.enabled)
             } else if ticket.task["description"].present {
                 Text(verbatim: ticket.task["description"].text).textSelection(.enabled)
             }
             if row.group == .needsYou {
-                Button("Review in Decisions") { open(.decisions) }.desktopAction(.primary)
+                Button("Open Decisions") { open(.decisions) }.desktopAction(.primary)
             } else {
                 Button("Open task") { open(.inbox) }.desktopAction(.primary)
             }
@@ -582,6 +790,13 @@ private struct QueueDetail: View {
         HeldTasks(model: model, item: row.item, revision: revision)
         StudioDisclosure("Request details") {
             Text(verbatim: id).font(.callout.monospaced()).textSelection(.enabled)
+            let target = row.item["target"]
+            if target["request_id"].present {
+                Text(verbatim: "Request · " + target["request_id"].text).textSelection(.enabled)
+            }
+            if target["session_id"].present {
+                Text(verbatim: "Session · " + target["session_id"].text).textSelection(.enabled)
+            }
             if row.item["reason"].present && row.item["action"]["kind"] == "review_result" {
                 Text(verbatim: row.item["reason"].text).textSelection(.enabled)
             }
@@ -603,18 +818,6 @@ private struct QueueDetail: View {
             }
             Button("Sessions and permissions") { open(.sessions) }.desktopAction(.navigation)
             Button("History") { open(.history) }.desktopAction(.navigation)
-        }
-    }
-
-    private var actionLabel: String {
-        let target = row.item["target"]
-        if target["kind"] == "permission_request" { return "Review permission" }
-        switch row.item["action"]["kind"].text {
-        case "answer_question": return "Review and reply"
-        case "review_plan":
-            return target["phase"] == "awaiting_implementation_authorization" ? "Review file access" : "Review plan"
-        case "review_result": return target["phase"] == "awaiting_checks" ? "Review checks" : "Review result"
-        default: return row.item["action"]["label"].text
         }
     }
 

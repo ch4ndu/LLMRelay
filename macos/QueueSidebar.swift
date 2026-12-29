@@ -1,9 +1,58 @@
 import SwiftUI
 
+private struct QueueSelection: Equatable {
+    let focus: QueueFocus
+    let group: QueueGroup
+    let scope: String
+}
+
+@MainActor
+private struct QueueSearchFocus: NSViewRepresentable {
+    let model: DesktopModel
+    let request: QueueFindRequest?
+    let focus: () -> Void
+
+    final class Field: NSView {
+        var pending: (() -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil { scheduleFocus() }
+        }
+
+        override func layout() {
+            super.layout()
+            scheduleFocus()
+        }
+
+        func scheduleFocus() {
+            guard pending != nil else { return }
+            DispatchQueue.main.async { [weak self] in self?.pending?() }
+        }
+    }
+
+    func makeNSView(context: Context) -> Field { Field() }
+
+    func updateNSView(_ view: Field, context: Context) {
+        view.pending = nil
+        guard let request, context.environment.isEnabled else { return }
+        view.pending = { [weak view] in
+            guard let view, let window = view.window, !view.isHiddenOrHasHiddenAncestor, !view.visibleRect.isEmpty else { return }
+            view.pending = nil
+            guard model.queueFind?.id == request.id else { return }
+            defer { model.queueFind = nil }
+            guard request.current(model, in: window) else { return }
+            focus()
+        }
+        view.scheduleFocus()
+    }
+}
+
 @MainActor
 struct QueueSidebar: View {
     @ObservedObject var model: DesktopModel
     let rows: [QueueEntry]
+    let nextRequests: [String: QueueEntry]
     let total: Int
     let selected: QueueEntry?
     @Binding var hidden: Bool
@@ -13,29 +62,47 @@ struct QueueSidebar: View {
     @State private var collapsed = Set<QueueGroup>()
 
     private var filters: QueueFilters { model.ticketFilters.queue }
+    private var scope: String {
+        if model.workspaceProjectID.isEmpty { return "All projects" }
+        return model.state.row("projects", model.workspaceProjectID)["display_name"].text + " and service notices"
+    }
 
     var body: some View {
+        let deadlines = Set(rows.compactMap { $0.ownerRow(nextRequests).deadline }).sorted()
         VStack(alignment: .leading, spacing: 0) {
             tools
-            TimelineView(.everyMinute) { clock in list(at: clock.date) }
+            TimelineView(.everyMinute) { _ in
+                TimelineView(.explicit([Date.distantPast] + deadlines)) { _ in list(at: Date()) }
+            }
             Divider()
             WhileAwayButton(model: model)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, studio.inset).padding(.vertical, studio.rowGap)
         }
         .background(studio.colors.canvas)
+        .onChange(of: model.queueFind?.id) { id in
+            if id != nil { hidden = false }
+        }
         .onAppear {
+            if model.queueFind != nil { hidden = false }
+            guard model.selectInitialRequest else { return }
+            model.selectInitialRequest = false
             guard origin == model.binding, origin.queue == .list, origin.task.isEmpty, model.message.isEmpty,
-                  let first = rows.first, first.group == .needsYou else { return }
+                  model.terminalOwner.isEmpty, let first = rows.first(where: { $0.group == .needsYou }) else { return }
             select(first)
         }
     }
 
     private var tools: some View {
         VStack(alignment: .leading, spacing: studio.rowGap) {
+            Text(verbatim: "Find in " + scope).font(studio.secondary).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: studio.gap) {
                 TextField("Find projects, tasks or IDs", text: $model.ticketFilters.queue.search)
-                    .textFieldStyle(.roundedBorder).desktopFind($searching)
+                    .textFieldStyle(.roundedBorder).focused($searching)
+                    .accessibilityLabel(Text(verbatim: "Find in " + scope))
+                    .background(QueueSearchFocus(model: model, request: hidden ? nil : model.queueFind) {
+                        searching = true
+                    })
                 Menu {
                     Picker("Status", selection: $model.ticketFilters.queue.status) {
                         Text("All statuses").tag(nil as QueueGroup?)
@@ -66,7 +133,7 @@ struct QueueSidebar: View {
                     .accessibilityLabel("Showing \(rows.count) of \(total) queue items")
                 Spacer(minLength: 0)
                 if filters != QueueFilters() {
-                    Button("Clear") { model.ticketFilters.queue = QueueFilters() }
+                    Button("Clear filters") { model.ticketFilters.queue = QueueFilters() }
                         .desktopAction(.navigation).accessibilityLabel("Clear queue filters")
                 }
             }.font(studio.secondary)
@@ -75,7 +142,8 @@ struct QueueSidebar: View {
 
     private func list(at now: Date) -> some View {
         let groups = Dictionary(grouping: rows, by: \.group)
-        let revealed = selected.flatMap { collapsed.contains($0.group) ? nil : $0 }
+        let selection = selected.map { QueueSelection(focus: $0.focus, group: $0.group, scope: model.workspaceProjectID) }
+        let revealed = selected.flatMap { hidden || collapsed.contains($0.group) ? nil : selection }
         return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: studio.rowGap) {
@@ -84,7 +152,8 @@ struct QueueSidebar: View {
                         header(group, count: items.count)
                         if !collapsed.contains(group) {
                             ForEach(items) { row in
-                                QueueRow(row: row, selected: row.focus == selected?.focus, now: now) { select(row) }
+                                QueueRow(row: row, owner: row.ownerRow(nextRequests), selected: row.focus == selected?.focus,
+                                         now: now) { select(row) }
                                     .id(row.id)
                             }
                         }
@@ -95,16 +164,19 @@ struct QueueSidebar: View {
                 }.padding(.horizontal, studio.rowGap).padding(.bottom, studio.inset)
             }
             .onAppear {
-                if let revealed, revealed.focus == model.queueFocus { reader.scrollTo(revealed.id) }
+                if let selected, selected.focus == model.queueFocus {
+                    collapsed.remove(selected.group)
+                    if revealed != nil { reader.scrollTo(selected.id) }
+                }
             }
-            .onChange(of: selected?.focus) { focus in
-                guard let selected, origin == model.binding, focus == model.queueFocus else { return }
+            .onChange(of: selection) { destination in
+                guard let selected, origin == model.binding, destination?.focus == model.queueFocus else { return }
                 collapsed.remove(selected.group)
                 hidden = false
             }
             // A direct route into a closed group must mount its rows before scrolling.
-            .onChange(of: revealed?.focus) { focus in
-                if let revealed, focus == model.queueFocus { reader.scrollTo(revealed.id) }
+            .onChange(of: revealed) { destination in
+                if let selected, destination?.focus == model.queueFocus { reader.scrollTo(selected.id) }
             }
         }
     }
@@ -129,7 +201,7 @@ struct QueueSidebar: View {
     }
 
     private func select(_ row: QueueEntry) {
-        guard origin == model.binding, filters.matches(row), row.belongs(to: model.workspaceProjectID),
+        guard model.terminalOwner.isEmpty, origin == model.binding, filters.matches(row), row.belongs(to: model.workspaceProjectID),
               let current = model.queueEntries.first(where: { $0.focus == row.focus }),
               current.identity == row.identity, current.projectID == row.projectID, current.taskID == row.taskID,
               current.group == row.group, current.item == row.item, filters.matches(current) else {
@@ -142,6 +214,7 @@ struct QueueSidebar: View {
 
 private struct QueueRow: View {
     let row: QueueEntry
+    let owner: QueueEntry
     let selected: Bool
     let now: Date
     let select: () -> Void
@@ -150,75 +223,59 @@ private struct QueueRow: View {
     @State private var hovered = false
 
     private var advisory: String? { row.ticket?.targetNotice.targetAdvisory }
-    private var decision: Bool { row.group == .needsYou }
-    private var expanded: Bool { focused || studio.textScale > 1 }
-    private var dense: Bool { studio.density == .dense && !expanded }
-    private var owner: String { row.project["display_name"].text }
-    private var expired: Bool { row.deadline.map { $0 <= now } ?? false }
-
-    private var time: Date? {
-        if case .providerCheck = row.focus { return row.item["updated_at"].timestampDate }
-        return row.requestDate ?? row.ticket?.lastActivity
-    }
+    private var expired: Bool { row.deadline.map { $0 <= now } == true }
+    private var decision: Bool { row.group == .needsYou && !expired }
+    private var expanded: Bool { selected || focused || studio.textScale > 1 }
 
     private var status: String {
-        if expired { return "Permission expired · Check for a new request" }
+        if expired { return "Permission expired" }
         switch row.focus {
-        case .request:
-            switch row.item["action"]["kind"].text {
-            case "review_plan":
-                switch row.item["target"]["phase"].text {
-                case "awaiting_implementation_authorization": return "Allow file changes"
-                case "awaiting_plan_approval": return row.summary
-                default: return "Review plan"
-                }
-            case "review_result": return row.item["target"]["phase"] == "awaiting_checks" ? "Review checks" : "Review result"
-            case "answer_question": return "Answer question"
-            default: return row.summary
-            }
         case .live: return "Live · " + row.summary
-        case .task: return row.ticket?.status ?? row.summary
+        case .task:
+            guard let ticket = row.ticket else { return row.summary }
+            if ticket.lane == .draft || ticket.lane == .queued {
+                return ticket.status + " · " + ticket.runSummary
+            }
+            return ticket.status
+        case .request where row.item["target"]["phase"] == "awaiting_implementation_authorization":
+            return "Allow file changes"
         default: return row.summary
         }
     }
 
-    private var reason: String {
-        switch row.focus {
-        case .request: return expired ? "" : row.item["reason"].text
-        case .providerCheck: return row.item["reason"].text
-        case .live: return row.ticket?.task["progress"]["waiting_reason"].text ?? ""
-        default: return row.waitReason ?? ""
-        }
+    private var metadata: String {
+        let project = row.project["display_name"].text
+        return [project.isEmpty ? "All projects" : project, row.ticket?.task.prioritySummary,
+                row.requestNumber.map { "Request \($0)" }].compactMap { $0 }.joined(separator: " · ")
     }
 
-    private var action: String? {
-        if !decision {
-            if dense, case .providerCheck = row.focus { return status }
-            if case .live = row.focus, row.ticket?.lane == .attention, !reason.isEmpty { return reason }
-            return row.waitReason
-        }
-        let prefix = row.requestNumber.map { "\($0) · " } ?? ""
-        if row.waitReason != nil || row.item["category"].oneOf("blocked", "compatibility", "recovery"),
-           !reason.isEmpty && reason != status {
-            return prefix + status + " · " + reason
-        }
-        return prefix + status
-    }
-
-    private var details: [String] {
+    private var times: String {
         var parts = [String]()
-        if owner != row.title { parts.append(owner) }
-        if let number = row.requestNumber { parts.append("Request \(number)") }
-        parts.append(status)
-        if let advisory { parts.append(advisory) }
-        if row.group != .done && !status.contains(row.summary) { parts.append(row.summary) }
-        if !reason.isEmpty && reason != status && !row.summary.contains(reason) { parts.append(reason) }
-        if let ticket = row.ticket { parts.append(ticket.task.prioritySummary) }
-        if let time {
-            let label = row.requestDate == nil ? "Last activity" : "Requested"
-            parts.append(label + " " + time.formatted(date: .abbreviated, time: .standard))
+        if case .providerCheck = row.focus {
+            return row.changeDate.map { "Check updated · " + $0.formatted() } ?? "Check time unavailable"
         }
-        return parts.filter { !$0.isEmpty }
+        if row.isRequest {
+            if let date = row.requestDate {
+                let age = date.formatted(.relative(presentation: .numeric))
+                parts.append("Requested " + age + (expanded ? " · " + date.formatted() : ""))
+            } else {
+                parts.append("Request time unavailable")
+            }
+        }
+        if row.item["target"]["kind"] == "permission_request" {
+            if let deadline = row.deadline {
+                let label = deadline <= now ? "Expired " : row.requestVerified ? "Answer by " : "Deadline "
+                parts.append(label + deadline.formatted())
+            } else {
+                parts.append("Deadline unavailable")
+            }
+        }
+        if let date = row.waitDate {
+            parts.append("Wait began " + date.formatted())
+        } else if !row.isRequest && (row.waitReason != nil || row.progress?.reason != nil) {
+            parts.append("Wait start unavailable")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var background: Color {
@@ -242,28 +299,35 @@ private struct QueueRow: View {
     }
 
     var body: some View {
-        let info = details
-        let lines = [row.group.rawValue, row.title] + info
+        let step = owner.step(at: now)
+        let next = "Next · " + step.owner.rawValue + " · " + step.next
+        let extra = row.group == .waiting && !status.contains(row.summary) && row.summary != step.reason ? row.summary : nil
+        let reason = step.reason.flatMap { status.contains($0) || extra?.contains($0) == true ? nil : $0 }
+        let change = row.progress?.lastStep
+        let timing = times
+        let lines = [row.title, expired ? nil : row.group.rawValue, status, change, next, reason, extra, advisory, metadata, timing]
+            .compactMap { $0 }.filter { !$0.isEmpty }
         let shape = RoundedRectangle(cornerRadius: studio.radius, style: .continuous)
         return Button(action: select) {
             HStack(alignment: .firstTextBaseline, spacing: studio.rowGap) {
                 Image(systemName: symbol).font(studio.secondary).foregroundColor(markerColor)
                 VStack(alignment: .leading, spacing: studio.rowGap / 2) {
-                    heading
-                    if expanded {
-                        Text(verbatim: info.joined(separator: " · ")).fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        if let advisory {
-                            Text(verbatim: advisory).font(studio.secondary).foregroundColor(studio.colors.warning)
-                                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                        }
-                        if !dense { metadata }
-                        if let action {
-                            Text(verbatim: action).font(studio.secondary.weight(.medium))
-                                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                        }
+                    Text(verbatim: row.title).font(studio.body.weight(.semibold))
+                        .lineLimit(expanded ? nil : studio.density == .dense ? 2 : 3)
+                    Text(verbatim: status).fontWeight(.medium)
+                    if let change { Text(verbatim: change) }
+                    Text(verbatim: next).fontWeight(.medium)
+                    if let reason { Text(verbatim: reason) }
+                    if let extra { Text(verbatim: extra) }
+                    if let advisory {
+                        Text(verbatim: advisory).foregroundColor(studio.colors.warning)
                     }
-                }.font(studio.secondary)
+                    Text(verbatim: metadata).foregroundColor(studio.muted)
+                    if !timing.isEmpty {
+                        Text(verbatim: timing).monospacedDigit()
+                            .foregroundColor(expired ? studio.colors.warning : studio.muted)
+                    }
+                }.font(studio.secondary).fixedSize(horizontal: false, vertical: true)
             }
             .multilineTextAlignment(.leading)
             .padding(.horizontal, studio.gap).padding(.vertical, studio.rowGap)
@@ -279,45 +343,5 @@ private struct QueueRow: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityHint("Show details in Queue")
         .help(Text(verbatim: lines.joined(separator: "\n")))
-    }
-
-    private var heading: some View {
-        HStack(alignment: .firstTextBaseline, spacing: studio.rowGap) {
-            Text(verbatim: row.title).font(studio.body.weight(.semibold)).lineLimit(expanded ? nil : 1)
-            if dense { project }
-            Spacer(minLength: 0)
-            if dense { priority }
-            if let time {
-                Text(verbatim: time.formatted(.relative(presentation: .numeric, unitsStyle: .narrow)))
-                    .monospacedDigit().foregroundColor(studio.muted).fixedSize()
-            }
-        }
-    }
-
-    private var metadata: some View {
-        HStack(alignment: .firstTextBaseline, spacing: studio.rowGap) {
-            project
-            if !decision && row.waitReason != status {
-                Text(verbatim: status).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            priority
-        }
-    }
-
-    @ViewBuilder private var project: some View {
-        if !owner.isEmpty && owner != row.title {
-            Text(verbatim: owner).lineLimit(1).foregroundColor(studio.muted)
-        }
-    }
-
-    @ViewBuilder private var priority: some View {
-        if let ticket = row.ticket {
-            let label = ticket.task["priority"].number.map(priorityLabel) ?? "Priority unavailable"
-            HStack(spacing: 2) {
-                Image(systemName: "flag")
-                Text(verbatim: label).fixedSize(horizontal: false, vertical: true)
-            }.font(studio.secondary.weight(.medium)).foregroundColor(studio.muted)
-        }
     }
 }
