@@ -1276,8 +1276,11 @@ impl ReviewService {
     /// accepted source keeps the accepted-snapshot verification above. A
     /// candidate source verifies only as the exact reviewed candidate recorded
     /// by one terminal replan of the intent's parent; it never gains accepted
-    /// authority.
+    /// authority. A published Single agent result keeps its accepted candidate.
     pub fn verify_rework_source(&self, intent_id: &str, destination: &Path) -> Result<bool> {
+        use crate::workflow::target_admission::{
+            rework_authority, ReworkAuthority, PUBLICATION_CHANGED,
+        };
         let (snapshot_id, kind, terminal_manifest): (String, String, Option<String>) = {
             let connection = self.store.lock()?;
             connection.query_row(
@@ -1357,9 +1360,27 @@ impl ReviewService {
                  WHERE ri.id=?1 AND ri.carry_plan_approval=0",[intent_id],|r|r.get(0),
             ).optional()?
         };
-        let manifest_json = single_agent_manifest.or(terminal_manifest).or(human_source).ok_or_else(|| {
-            anyhow!("the rework source is not the exact rejected candidate of a recorded terminal replan")
-        })?;
+        let published_source: Option<String> = {
+            let db = self.store.lock()?;
+            let (child, manifest): (String, String) = db.query_row(
+                "SELECT ri.new_attempt_id,s.manifest_json FROM rework_intents ri
+                 JOIN snapshots s ON s.id=ri.snapshot_id WHERE ri.id=?1",
+                [intent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            match rework_authority(&db, &child)? {
+                ReworkAuthority::Ordinary => None,
+                ReworkAuthority::Current => Some(manifest),
+                ReworkAuthority::Changed => bail!(PUBLICATION_CHANGED),
+            }
+        };
+        let manifest_json = single_agent_manifest
+            .or(terminal_manifest)
+            .or(human_source)
+            .or(published_source)
+            .ok_or_else(|| {
+                anyhow!("the rework source is not the exact rejected candidate of a recorded terminal replan")
+            })?;
         let manifest: SnapshotManifest = serde_json::from_str(&manifest_json)?;
         crate::snapshot::verify_materialized(&manifest, destination)
     }

@@ -1332,7 +1332,15 @@ fn borrowed_checkout_baseline_requires_claim_and_preserves_start_identity() {
                 params![definition,hash,crate::workflow_resources::SINGLE_AGENT_EVALUATOR_REVISION,candidate_id]).unwrap();
         connection.execute("INSERT INTO rework_intents(id,operation_id,parent_attempt_id,new_attempt_id,snapshot_id,feedback,carry_plan_approval,scope_hash,configuration_hash,state,created_at,updated_at)
                 VALUES('rework','rework','a','child',?1,'Improve task output',0,'scope','configuration','reserved','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z')",params![candidate_id]).unwrap();
-        connection.execute_batch("UPDATE attempts SET status='rework_staging' WHERE id='a'; UPDATE tasks SET lifecycle='in_progress',attention='none' WHERE id='t';").unwrap();
+        let quiescence = crate::workflow::single_agent_quiescence(&connection, "a").unwrap();
+        connection.execute("INSERT INTO workflow_result_acceptances(id,result_binding_id,operation_id,request_hash,decision,
+                expected_task_version,candidate_hash,definition_hash,profile_binding_hash,criteria_hash,
+                check_receipts_json,feedback,child_attempt_id,created_at)
+                VALUES('rework-decision','review-result','rework','rework-request','changes_requested',?1,?2,?3,
+                    'profile','criteria',json_object('quiescence',json(?4)),'Improve task output','child','2026-01-02T00:00:00Z')",
+                params![version + 1, candidate_hash, hash, quiescence.to_string()]).unwrap();
+        connection.execute_batch("UPDATE workflow_result_bindings SET state='changes_requested',updated_at='2026-01-02T00:00:00Z' WHERE id='review-result';
+                UPDATE attempts SET status='rework_staging' WHERE id='a'; UPDATE tasks SET lifecycle='in_progress',attention='none' WHERE id='t';").unwrap();
     }
     let app = crate::operations::Application::new(
         paths.clone(),

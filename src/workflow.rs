@@ -408,6 +408,20 @@ pub(crate) fn ordinary_control_allowed(
     }
 }
 
+/// The state in which a published Single agent repair may continue. Callers
+/// must also hold its materialization pin, which proves the publication.
+pub(crate) fn paused_agent_rework(
+    attempt_status: Option<&str>,
+    attempt_phase: Option<&str>,
+    rework: Option<(&str, bool)>,
+    manager_control_active: bool,
+) -> bool {
+    !manager_control_active
+        && attempt_status == Some("held")
+        && attempt_phase == Some("agent_execution")
+        && rework == Some(("paused", false))
+}
+
 pub(crate) fn single_agent_review_continue_allowed(
     _connection: &Connection,
     _attempt_id: &str,
@@ -729,7 +743,16 @@ pub(crate) fn ordinary_control_policy(
         {
             controls.retain(|control| control != "continue");
         }
-        if prepared_single_agent_continue_allowed(connection, task_id, attempt_id)? {
+        if prepared_single_agent_continue_allowed(connection, task_id, attempt_id)?
+            || (paused_agent_rework(
+                status.as_deref(),
+                phase.as_deref(),
+                rework
+                    .as_ref()
+                    .map(|(state, pending)| (state.as_str(), *pending)),
+                manager_control_active,
+            ) && target_admission::published_continue_allowed(connection, task_id, attempt_id)?)
+        {
             controls.push("continue".to_owned());
         }
         if rework.is_none() && !manager_control_active {
@@ -2465,6 +2488,28 @@ fn execute_transaction(
             mobile,
             error,
         )
+        .map_err(|error| match command {
+            HumanCommand::ReplanMissingChecks {
+                task_id,
+                attempt_id,
+                ..
+            }
+            | HumanCommand::ReplanAfterTerminalReview {
+                task_id,
+                attempt_id,
+                ..
+            } if mobile.is_none() && gate::held(&error) => {
+                // This operation's own continuation could commit after the receipt lookup.
+                let other = store.lock().and_then(|db| {
+                    has_rework_continuation(&db, task_id, attempt_id, Some(command.operation_id()))
+                });
+                match other {
+                    Ok(true) => anyhow!(REPLAN_ALREADY_CONTINUED),
+                    _ => error,
+                }
+            }
+            _ => error,
+        })
     })
 }
 
@@ -4791,6 +4836,16 @@ fn execute_human_once(
                 )?;
                 let initial_single_agent_start = action == "continue"
                     && prepared_single_agent_continue_allowed(&transaction, task_id, &attempt)?;
+                let published_rework = action == "continue"
+                    && materialization.is_some()
+                    && paused_agent_rework(
+                        Some(&attempt_status),
+                        Some(&attempt_phase),
+                        unfinished_rework
+                            .as_ref()
+                            .map(|(state, pending)| (state.as_str(), *pending)),
+                        manager_control_active,
+                    );
                 if let Some((rework_state, cancellation_pending)) = &unfinished_rework {
                     if *cancellation_pending {
                         bail!("pending rework cancellation accepts only the recovery cancellation decision")
@@ -4798,15 +4853,16 @@ fn execute_human_once(
                     if action == "continue" && materialization.is_none() {
                         bail!(target_admission::REWORK_CHANGED)
                     }
-                    let allowed = ordinary_control_allowed(
-                        &lifecycle,
-                        &attention,
-                        Some(&attempt_status),
-                        Some(&attempt_phase),
-                        Some((rework_state, *cancellation_pending)),
-                        manager_control_active,
-                        action,
-                    );
+                    let allowed = published_rework
+                        || ordinary_control_allowed(
+                            &lifecycle,
+                            &attention,
+                            Some(&attempt_status),
+                            Some(&attempt_phase),
+                            Some((rework_state, *cancellation_pending)),
+                            manager_control_active,
+                            action,
+                        );
                     if !allowed {
                         if matches!(
                             action.as_str(),
@@ -4825,6 +4881,7 @@ fn execute_human_once(
                     "continue" | "run_next" | "pause_after_role" | "pause_now" | "retry" | "cancel"
                 ) && !(action == "continue" && attention == "resume_failed")
                     && !initial_single_agent_start
+                    && !published_rework
                     && !pause_allowed()?
                     && !ordinary_control_allowed(
                         &lifecycle,
@@ -5132,6 +5189,12 @@ fn execute_human_once(
                     completed
                 } else {
                     let control_payload = if let Some(pin) = materialization {
+                        let pin = target_admission::authorize_continue(
+                            &transaction,
+                            task_id,
+                            &attempt,
+                            pin,
+                        )?;
                         serde_json::json!({"rework_materialization":pin,"request":payload})
                     } else if action == "retry" {
                         match crate::checks::retry_run(&transaction, &attempt)? {
@@ -6304,12 +6367,21 @@ fn execute_human_once(
                     )
                 }
                 "retry_materialization" => {
-                    let changed=transaction.execute("UPDATE rework_intents SET state='reserved',result_json=?1,updated_at=?2 WHERE new_attempt_id=?3 AND state='recovery_required' AND COALESCE(json_extract(result_json,'$.cancellation_pending'),0)=0 AND EXISTS(SELECT 1 FROM tasks WHERE id=?4 AND lifecycle='in_progress' AND attention='needs_recovery')",params![serde_json::json!({"human_evidence":evidence}).to_string(),now,attempt_id,task_id])?;
-                    if changed != 1 {
-                        bail!("attempt has no failed rework materialization")
-                    }
+                    let published = target_admission::reserve_rework_retry(
+                        &transaction,
+                        task_id,
+                        attempt_id,
+                        recovery_id,
+                        evidence,
+                        &now,
+                    )?;
                     transaction.execute("UPDATE attempts SET status='materialization_pending',updated_at=?1 WHERE id=?2",params![now,attempt_id])?;
                     transaction.execute("UPDATE tasks SET attention='none',version=version+1,updated_at=?1 WHERE id=?2",params![now,task_id])?;
+                    ensure!(
+                        target_admission::rework_authority(&transaction, attempt_id)?
+                            .permits(published),
+                        target_admission::REWORK_CHANGED
+                    );
                     result(
                         operation_id,
                         "attempt",
@@ -17842,6 +17914,10 @@ pub(crate) fn task_workflow_projection(
                     SingleAgentStage::WaitingToStart,
                     "The workspace is prepared. Choose Continue to start the agent.".into(),
                 ),
+                ("held", "agent_execution", _) if target_admission::published_continue_allowed(connection, task_id, &attempt_id)? => (
+                    SingleAgentStage::NeedsAction,
+                    "Changes are paused. Choose Continue to prepare the repair.".into(),
+                ),
                 ("held", "agent_execution", _) if task_access::restart_allowed_in(connection, &attempt_id, false)?.is_some() => (
                     SingleAgentStage::NeedsAction,
                     "The agent is paused. Open Decisions for resume options.".into(),
@@ -18305,24 +18381,147 @@ pub(crate) fn accepted_check_evidence(
     candidate: &str,
     revision: i64,
 ) -> Result<Vec<crate::domain::SingleAgentCheckDto>> {
+    accepted_checks_in(
+        connection,
+        attempt_id,
+        binding,
+        candidate,
+        revision,
+        AcceptedPhase::Done,
+    )
+    .map(Option::unwrap_or_default)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AcceptedPhase {
+    Done,
+    ReworkStaging,
+}
+
+impl AcceptedPhase {
+    fn attempt_status(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::ReworkStaging => "rework_staging",
+        }
+    }
+}
+
+pub(crate) fn accepted_single_agent_runs(
+    db: &Connection,
+    attempt: &str,
+    candidate: &str,
+    snapshot: &str,
+    phase: AcceptedPhase,
+) -> Result<Option<Vec<String>>> {
+    let accepted = accepted_writer_evidence(db, attempt, candidate, snapshot, phase, None)?;
+    Ok(accepted.map(|evidence| evidence.runs))
+}
+
+#[derive(serde::Serialize)]
+struct AcceptedWriterEvidence {
+    report_identity: String,
+    selected_check_revision: i64,
+    runs: Vec<String>,
+}
+
+fn accepted_writer_evidence(
+    db: &Connection,
+    attempt: &str,
+    candidate: &str,
+    snapshot: &str,
+    phase: AcceptedPhase,
+    expected_binding: Option<&str>,
+) -> Result<Option<AcceptedWriterEvidence>> {
+    let profile = crate::store::single_agent_profile_binding_hash(db, attempt)?;
+    let accepted: Option<(String, i64, usize, String)> = db.query_row(
+        "SELECT b.id,b.selected_check_revision,(SELECT count(*) FROM workflow_check_selections
+            WHERE attempt_id=b.attempt_id AND revision=b.selected_check_revision) AS selected,
+            json_array(report.id,report.operation_id,g.id,e.slot_key,s.id,b.transcript_epoch)
+         FROM workflow_result_acceptances x JOIN workflow_result_bindings b
+         ON b.id=x.result_binding_id AND b.state='accepted' AND x.decision='accepted'
+         AND x.candidate_hash=b.candidate_hash AND x.criteria_hash=b.criteria_hash
+         AND x.profile_binding_hash=b.profile_binding_hash
+         JOIN workflow_run_bindings run ON run.attempt_id=b.attempt_id AND x.definition_hash=run.definition_hash
+         AND run.definition_state='available' AND b.profile_binding_hash=?4
+         JOIN role_results report ON report.id=b.role_result_id AND report.outcome='result_ready'
+           AND report.role_generation_id=b.role_generation_id AND report.session_id=b.session_id
+         JOIN role_generations g ON g.id=b.role_generation_id AND g.attempt_id=b.attempt_id AND g.role=?5
+         JOIN sessions s ON s.id=b.session_id AND s.role_generation_id=g.id AND s.transcript_epoch=b.transcript_epoch
+         JOIN execution_bindings e ON e.attempt_id=b.attempt_id AND e.role_generation_id=g.id
+           AND e.slot_key=?5 AND e.actor=?5
+         JOIN workflow_run_profiles rp ON rp.attempt_id=b.attempt_id AND rp.slot_key=e.slot_key
+           AND rp.policy_hash=e.policy_hash AND rp.session_contract=e.session_contract
+         JOIN agent_profile_revisions writer ON writer.id=rp.profile_revision_id AND writer.purpose='workspace_writer'
+         JOIN profile_admissions pa ON pa.id=rp.admission_id AND pa.state='activated'
+           AND pa.profile_revision_id=rp.profile_revision_id AND pa.execution_config_revision_id=run.execution_config_revision_id
+         WHERE b.attempt_id=?1 AND b.candidate_hash=?2 AND b.snapshot_id=?3
+           AND (?6 IS NULL OR b.id=?6)
+           AND CASE WHEN json_valid(x.check_receipts_json) THEN
+             json_extract(x.check_receipts_json,'$.execution_config_hash') IS run.execution_config_hash
+             AND json_type(x.check_receipts_json,'$.check_runs')='array'
+             AND json_array_length(x.check_receipts_json,'$.check_runs')=selected END",
+        params![attempt, candidate, snapshot, profile, SINGLE_AGENT_SLOT, expected_binding],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?;
+    let Some((binding, revision, selected, report_identity)) = accepted else {
+        return Ok(None);
+    };
+    let Some(checks) = accepted_checks_in(db, attempt, &binding, candidate, revision, phase)?
+    else {
+        return Ok(None);
+    };
+    if selected > 64
+        || checks.len() != selected
+        || checks
+            .iter()
+            .any(|check| check.latest_run_passed != Some(true))
+    {
+        return Ok(None);
+    }
+    let runs: Option<Vec<_>> = checks
+        .into_iter()
+        .map(|check| check.latest_run_id)
+        .collect();
+    Ok(runs.map(|runs| AcceptedWriterEvidence {
+        report_identity,
+        selected_check_revision: revision,
+        runs,
+    }))
+}
+
+fn accepted_checks_in(
+    connection: &Connection,
+    attempt_id: &str,
+    binding: &str,
+    candidate: &str,
+    revision: i64,
+    phase: AcceptedPhase,
+) -> Result<Option<Vec<crate::domain::SingleAgentCheckDto>>> {
     let acceptance: Option<(String, Option<String>)> = connection
         .query_row(
             "SELECT ac.check_receipts_json,b.execution_config_hash
              FROM workflow_result_acceptances ac
              JOIN workflow_result_bindings r ON r.id=ac.result_binding_id AND r.state='accepted'
-             JOIN attempts a ON a.id=r.attempt_id AND a.status='done'
+             JOIN attempts a ON a.id=r.attempt_id AND a.status=?5
                AND a.candidate_hash=r.candidate_hash AND a.accepted_snapshot_id=r.snapshot_id
              JOIN workflow_run_bindings b ON b.attempt_id=a.id AND b.family='single_agent'
              WHERE r.id=?1 AND r.attempt_id=?2 AND r.candidate_hash=?3
                AND r.selected_check_revision=?4 AND ac.decision='accepted'
                AND ac.candidate_hash=r.candidate_hash AND ac.definition_hash=b.definition_hash
                AND ac.profile_binding_hash=r.profile_binding_hash AND ac.criteria_hash=r.criteria_hash",
-            params![binding, attempt_id, candidate, revision],
+            params![
+                binding,
+                attempt_id,
+                candidate,
+                revision,
+                phase.attempt_status()
+            ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
     let Some((receipts_json, Some(configuration_hash))) = acceptance else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let Some(receipts) = serde_json::from_str::<serde_json::Value>(&receipts_json)
         .ok()
@@ -18331,7 +18530,7 @@ pub(crate) fn accepted_check_evidence(
         })
         .and_then(|value| serde_json::from_value::<Vec<String>>(value["check_runs"].clone()).ok())
     else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let receipts_json = serde_json::to_string(&receipts)?;
     let mut statement = connection.prepare(
@@ -18425,7 +18624,7 @@ pub(crate) fn accepted_check_evidence(
         }
         checks.push(check);
     }
-    Ok(checks)
+    Ok(Some(checks))
 }
 
 /// Each project's Single agent setup, independent of TRIP readiness.
@@ -21597,6 +21796,23 @@ struct TerminalReplan<'a> {
     reason: &'a str,
 }
 
+const REPLAN_ALREADY_CONTINUED: &str =
+    "this attempt already has a continuation lineage; it cannot be replanned again";
+
+fn has_rework_continuation(
+    db: &Connection,
+    task_id: &str,
+    parent: &str,
+    exclude_operation: Option<&str>,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rework_intents i JOIN attempts a ON a.id=i.parent_attempt_id
+         WHERE a.task_id=?1 AND i.parent_attempt_id=?2 AND (?3 IS NULL OR i.operation_id<>?3))",
+        params![task_id, parent, exclude_operation],
+        |row| row.get(0),
+    )?)
+}
+
 /// Holds and ownership that must be settled on the parent before a terminal
 /// replan is staged. `?1` is the parent attempt. A live manager is not listed:
 /// the coordinator stops it, and materialization waits for proof it exited.
@@ -21704,13 +21920,8 @@ fn stage_terminal_replan(
     let Some((base, configuration_revision)) = parent else {
         bail!("task version is stale, or the attempt is not the task's current attempt left incomplete by a terminal review")
     };
-    let replanned: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM rework_intents WHERE parent_attempt_id=?1)",
-        params![request.attempt_id],
-        |row| row.get(0),
-    )?;
-    if replanned {
-        bail!("this attempt already has a continuation lineage; it cannot be replanned again")
+    if has_rework_continuation(transaction, request.task_id, request.attempt_id, None)? {
+        bail!(REPLAN_ALREADY_CONTINUED)
     }
     let terminal: Option<(String, String)> = transaction
         .query_row(

@@ -119,41 +119,8 @@ pub(super) fn entries(paths: &InstancePaths) -> Result<Vec<Record>> {
         ensure!(
             records.len() < 4096
                 && r.instance == key
-                && operation(&r.id)
-                && operation(&r.generation)
                 && file.file_name().to_str() == Some(&r.id)
-                && target_ok(&r.target)
-                && valid_repository(&r.repository)
-                && oid(&r.head)
-                && oid(&r.base)
-                && r.selected_input
-                    .as_ref()
-                    .is_none_or(|input| input.valid() && input.commit == r.base)
-                && oid(&r.target_head)
-                && r.published.as_deref().is_none_or(oid)
-                && (r.unpublished_target.is_none() || r.proven_unpublished())
-                && r.branch == workspace::branch::task_name(&r.target.task_id)
-                && workspace::branch::valid(&r.target_branch)
-                && r.number.is_some() == r.pr_id.is_some()
-                && r.pr_id.is_some() == r.pr_node.is_some()
-                && r.repo_id > 0
-                && r.actor_id > 0
-                && login(&r.actor)
-                && matches!(r.visibility.as_str(), "public" | "private" | "internal")
-                && matches!(
-                    r.action.as_str(),
-                    "create" | "open" | "update" | "refresh" | "merge" | "rework"
-                )
-                && (r.pending()
-                    || matches!(
-                        r.state.as_str(),
-                        "failed" | "pushed" | "open" | "merged" | "rework" | "closed"
-                    ))
-                && (r.state == "merged") == r.integration.is_some()
-                && r.integration.as_ref().is_none_or(|proof| proof.valid(&r))
-                && r.combined.as_ref().is_none_or(|proof| proof.matches(&r))
-                && r.progress.len() <= 16
-                && r.progress.last() == Some(&r.reason),
+                && r.structurally_valid(),
             "Publication history changed."
         );
         records.push(r);
@@ -204,6 +171,50 @@ pub(super) fn require_available(db: &Connection, repository: &str, task: &str) -
 }
 
 impl Record {
+    pub(super) fn structurally_valid(&self) -> bool {
+        operation(&self.id)
+            && operation(&self.generation)
+            && target_ok(&self.target)
+            && valid_repository(&self.repository)
+            && oid(&self.head)
+            && oid(&self.base)
+            && self
+                .selected_input
+                .as_ref()
+                .is_none_or(|input| input.valid() && input.commit == self.base)
+            && oid(&self.target_head)
+            && self.published.as_deref().is_none_or(oid)
+            && (self.unpublished_target.is_none() || self.proven_unpublished())
+            && self.branch == workspace::branch::task_name(&self.target.task_id)
+            && workspace::branch::valid(&self.target_branch)
+            && self.number.is_some() == self.pr_id.is_some()
+            && self.pr_id.is_some() == self.pr_node.is_some()
+            && self.repo_id > 0
+            && self.actor_id > 0
+            && login(&self.actor)
+            && matches!(self.visibility.as_str(), "public" | "private" | "internal")
+            && matches!(
+                self.action.as_str(),
+                "create" | "open" | "update" | "refresh" | "merge" | "rework"
+            )
+            && (self.pending()
+                || matches!(
+                    self.state.as_str(),
+                    "failed" | "pushed" | "open" | "merged" | "rework" | "closed"
+                ))
+            && (self.state == "merged") == self.integration.is_some()
+            && self
+                .integration
+                .as_ref()
+                .is_none_or(|proof| proof.valid(self))
+            && self
+                .combined
+                .as_ref()
+                .is_none_or(|proof| proof.matches(self))
+            && self.progress.len() <= 16
+            && self.progress.last() == Some(&self.reason)
+    }
+
     pub(super) fn completed_rework(
         &self,
         db: &Connection,

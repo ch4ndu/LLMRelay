@@ -95,7 +95,7 @@ pub struct Application {
     coordinator_lock: Arc<Mutex<()>>,
     pub(crate) intake_lock: Arc<Mutex<()>>,
     pub(crate) rework_lock: Arc<Mutex<()>>,
-    pending_rework_adds: Arc<Mutex<HashMap<String, String>>>,
+    pending_rework_adds: Arc<Mutex<HashMap<String, PendingReworkAdd>>>,
     pub(crate) rework_turns: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
     permission_boot_id: Arc<String>,
     permission_notify: Arc<tokio::sync::Notify>,
@@ -495,8 +495,21 @@ pub(crate) enum ReworkPreparation {
     Held(serde_json::Value),
 }
 
+#[derive(Clone, PartialEq)]
+struct PendingReworkAdd {
+    binding: String,
+    stamp: ReworkAddStamp,
+}
+
+#[derive(Clone, PartialEq)]
+enum ReworkAddStamp {
+    Materializing(String),
+    PublicationHold(String),
+}
+
 #[derive(PartialEq, serde::Serialize)]
 struct ReworkReservation {
+    #[serde(skip)]
     intent_state: String,
     claim: String,
     parent_workspace: String,
@@ -505,6 +518,7 @@ struct ReworkReservation {
     base: String,
     head: String,
     manifest_hash: String,
+    branch_generation: Option<String>,
 }
 
 impl ReworkReservation {
@@ -6613,6 +6627,17 @@ impl Application {
             .map_err(|_| anyhow!("rework mutex is poisoned"))
     }
 
+    // Preparation holds the rework guard from the binding check through commit.
+    fn advance_rework_add(&self, attempt: &str, stamp: ReworkAddStamp) -> Result<()> {
+        self.pending_rework_adds
+            .lock()
+            .map_err(|_| anyhow!("Cannot retain rework ownership."))?
+            .get_mut(attempt)
+            .context("Rework reservation changed.")?
+            .stamp = stamp;
+        Ok(())
+    }
+
     pub(crate) fn prepare_rework(&self, attempt_id: &str) -> Result<bool> {
         Ok(matches!(
             self.prepare_rework_from(attempt_id, ReworkSource::HumanReceipt)?,
@@ -6625,7 +6650,11 @@ impl Application {
         attempt_id: &str,
         source: ReworkSource,
     ) -> Result<ReworkPreparation> {
-        use rusqlite::params;
+        use crate::workflow::target_admission::{
+            linked_publication_retry, requires_publication_proof, rework_authority,
+            PUBLICATION_CHANGED,
+        };
+        use rusqlite::{params, Connection};
         let _rework_guard = self.rework_control_guard()?;
         let (intent, parent, task, identity, snapshot, intent_state, prior_result, original_stamp): (
             String,
@@ -6702,6 +6731,7 @@ impl Application {
             return Ok(ReworkPreparation::Deferred);
         }
         let workspace_id = uuid::Uuid::new_v4().to_string();
+        let published = requires_publication_proof(&*self.store.lock()?, attempt_id)?;
         let (parent_path, parent_policy): (String, String) = self.store.lock()?.query_row(
             "SELECT path,policy_json FROM workspaces WHERE attempt_id=?1",
             params![parent],
@@ -6750,19 +6780,24 @@ impl Application {
         } else {
             now.as_str()
         };
-        let reservation = |db: &rusqlite::Connection, state: &str| -> Result<ReworkReservation> {
+        let read_reservation = |db: &Connection, state: &str, stamp: &str, published: bool| {
             let (binding, manifest): (ReworkReservation, String) = db.query_row(
                 "SELECT b.claim_id,b.parent_workspace_id,b.separate_workspace,b.workspace_id,
-                        b.base_revision,b.worktree_head,b.manifest_hash,b.intent_state,s.manifest_json
+                        b.base_revision,b.worktree_head,b.manifest_hash,b.intent_state,s.manifest_json,o.generation
                  FROM rework_workspace_bindings b JOIN workspaces w ON w.id=b.workspace_id
                  JOIN workspaces parent ON parent.id=b.parent_workspace_id
                  JOIN snapshots s ON s.id=b.snapshot_id
+                 LEFT JOIN task_branch_owners o ON ?13 AND o.workspace_id=b.workspace_id
+                   AND o.attempt_id=b.new_attempt_id
+                   AND o.parent=b.parent_attempt_id AND o.task_id=b.task_id AND o.head=b.worktree_head
+                   AND o.state=CASE WHEN w.state='ready' THEN 'owned' ELSE 'reserved' END
                  WHERE b.intent_id=?1 AND b.new_attempt_id=?2 AND b.parent_attempt_id=?3
                    AND b.snapshot_id=?4 AND b.task_id=?5 AND b.repository_identity=?6
                    AND b.path=?7 AND parent.path=?8 AND b.reservation=?9 AND w.state=?10
                    AND json_extract(w.policy_json,'$.workspace_mode')=?11 AND parent.policy_json=?12",
                 params![intent, attempt_id, parent, snapshot, task, identity, destination.to_string_lossy(),
-                    parent_path, reservation_stamp, state, if borrowed { "main_checkout" } else { "isolated_worktree" },parent_policy],
+                    parent_path, stamp, state, if borrowed { "main_checkout" } else { "isolated_worktree" },
+                    parent_policy, published],
                 |row| Ok((ReworkReservation {
                     claim: row.get(0)?,
                     parent_workspace: row.get(1)?,
@@ -6772,14 +6807,35 @@ impl Application {
                     head: row.get(5)?,
                     manifest_hash: row.get(6)?,
                     intent_state: row.get(7)?,
+                    branch_generation: row.get(9)?,
                 }, row.get(8)?)),
             ).context("The rework reservation no longer matches the parent claim and reviewed snapshot.")?;
             if hex::encode(sha2::Sha256::digest(manifest.as_bytes())) != binding.manifest_hash {
                 bail!("The reviewed rework manifest changed.")
             }
-            Ok(binding)
+            Ok((binding, manifest))
         };
-        let (reserved_workspace, inserted) = {
+        let add_binding = |workspace: &ReworkReservation, published: bool| {
+            json_hash(&(
+                &intent,
+                attempt_id,
+                &parent,
+                &parent_path,
+                &task,
+                &identity,
+                &destination,
+                &snapshot,
+                workspace,
+                published,
+            ))
+        };
+        let previous = self
+            .pending_rework_adds
+            .lock()
+            .map_err(|_| anyhow!("Cannot confirm rework ownership."))?
+            .get(attempt_id)
+            .cloned();
+        let (reserved_workspace, inserted, published_manifest, matching_stamp) = {
             let mut connection = self.store.admission_connection()?;
             let transaction = connection.transaction()?;
             if crate::coordinator::coordinator_hold_open(&transaction, attempt_id)? {
@@ -6874,6 +6930,32 @@ impl Application {
             if !eligible {
                 return Ok(ReworkPreparation::Deferred);
             }
+            let prior_stamp = previous.as_ref().map(|pending| &pending.stamp);
+            let matching_stamp = match (prior_stamp, intent_state.as_str()) {
+                (Some(ReworkAddStamp::Materializing(stamp)), "materializing") => {
+                    stamp == &original_stamp
+                }
+                (Some(ReworkAddStamp::PublicationHold(hold)), "reserved") if published => {
+                    linked_publication_retry(&transaction, attempt_id, hold)?
+                }
+                _ => false,
+            };
+            if !rework_authority(&transaction, attempt_id)?.permits(published) {
+                // The binding view disappears when the child enters recovery.
+                let advance = if let Some(pending) = previous.as_ref().filter(|_| matching_stamp) {
+                    let (current, _) =
+                        read_reservation(&transaction, "reserved", &original_stamp, published)?;
+                    current.intent_state == intent_state
+                        && pending.binding == add_binding(&current, published)?
+                } else {
+                    false
+                };
+                hold_changed_publication(transaction, &intent, attempt_id, &task, &now)?;
+                if advance {
+                    self.advance_rework_add(attempt_id, ReworkAddStamp::PublicationHold(now))?;
+                }
+                bail!(PUBLICATION_CHANGED)
+            }
             if intent_state == "reserved"
                 && transaction.execute(
                     "UPDATE rework_intents SET state='materializing',updated_at=?1
@@ -6920,30 +7002,34 @@ impl Application {
                     _ => bail!("The rework source changed before reservation."),
                 }
             }
-            let owners = reservation(&transaction, "reserved")?;
+            let (owners, manifest) =
+                read_reservation(&transaction, "reserved", reservation_stamp, published)?;
             transaction.commit()?;
-            (owners, inserted == 1)
+            (
+                owners,
+                inserted == 1,
+                published.then_some(manifest),
+                matching_stamp,
+            )
         };
         // Preserve a partial recovery record without materializing or transferring its claim.
         if reserved_workspace.intent_state != "materializing" {
             bail!("The rework intent changed while reserving its workspace.")
         }
-        let previous = self
-            .pending_rework_adds
-            .lock()
-            .map_err(|_| anyhow!("Cannot confirm rework ownership."))?
-            .get(attempt_id)
-            .cloned();
-        let binding = crate::store::json_hash(&(
-            &intent,
-            attempt_id,
-            &task,
-            &identity,
-            &destination,
-            &snapshot,
-            reservation_stamp,
-            &reserved_workspace,
-        ))?;
+        let reservation = |db: &Connection, state: &str| {
+            read_reservation(db, state, reservation_stamp, published).map(|(binding, _)| binding)
+        };
+        let pending_add = PendingReworkAdd {
+            binding: add_binding(&reserved_workspace, published)?,
+            stamp: ReworkAddStamp::Materializing(reservation_stamp.to_owned()),
+        };
+        let resume = matching_stamp
+            && previous
+                .as_ref()
+                .is_some_and(|p| p.binding == pending_add.binding);
+        if resume && intent_state == "reserved" {
+            self.advance_rework_add(attempt_id, pending_add.stamp.clone())?;
+        }
         // The reservation is durable. A failed folder inspection must reach
         // the same recovery transaction as a failed worktree creation.
         let destination_exists = if borrowed || transferred {
@@ -6952,9 +7038,6 @@ impl Application {
             destination.try_exists()
         };
         let fresh = matches!(destination_exists, Ok(false));
-        let resume = previous
-            .as_ref()
-            .is_some_and(|expected| *expected == binding);
         let proven = if fresh && resume {
             let reader = self.store.independent_reader()?;
             let db = reader.lock()?;
@@ -6983,13 +7066,23 @@ impl Application {
                         .map_err(|_| anyhow!("Cannot confirm rework ownership."))?
                         .remove(attempt_id)
                         .as_ref()
-                        == Some(&binding),
+                        == Some(&pending_add),
                     "Rework reservation changed."
                 );
             }
             self.reviews
                 .materialize_rework(&snapshot, &destination)
-                .and_then(|_| self.reviews.verify_rework_source(&intent, &destination))
+                .and_then(|_| {
+                    if let Some(manifest) = published_manifest {
+                        // Publication can change while copying the approved snapshot.
+                        crate::snapshot::verify_materialized(
+                            &serde_json::from_str(&manifest)?,
+                            &destination,
+                        )
+                    } else {
+                        self.reviews.verify_rework_source(&intent, &destination)
+                    }
+                })
         };
         if fresh
             && materialized
@@ -7002,7 +7095,7 @@ impl Application {
             self.pending_rework_adds
                 .lock()
                 .map_err(|_| anyhow!("Cannot retain rework ownership."))?
-                .insert(attempt_id.to_owned(), binding);
+                .insert(attempt_id.to_owned(), pending_add);
             let reader = self.store.independent_reader()?;
             let db = reader.lock()?;
             let (repo, _) = crate::workspace::reservation::project(&db, &task)?;
@@ -7022,9 +7115,26 @@ impl Application {
                 }
                 crate::workspace::setup::require_ready(&db, attempt_id)?;
             } else if verified && !borrowed {
+                if published {
+                    if fresh {
+                        reserved_workspace.verify_isolated_checkout(&destination, &identity)?;
+                    }
+                    let db = self.store.lock()?;
+                    if reserved_workspace.branch_generation.is_none()
+                        || reservation(&db, "reserved")? != reserved_workspace
+                    {
+                        bail!("The rework source changed before staging.")
+                    }
+                }
                 crate::workspace::branch::stage(&self.store, attempt_id, fresh)?;
-                if fresh || !crate::workspace::branch::managed(&*self.store.lock()?, attempt_id)? {
+                if !published
+                    && (fresh
+                        || !crate::workspace::branch::managed(&*self.store.lock()?, attempt_id)?)
+                {
                     reserved_workspace.verify_isolated_checkout(&destination, &identity)?;
+                }
+                if !rework_authority(&*self.store.lock()?, attempt_id)?.permits(published) {
+                    bail!(PUBLICATION_CHANGED)
                 }
                 crate::workspace::setup::prepare(&self.store, attempt_id)?;
             }
@@ -7262,6 +7372,10 @@ impl Application {
             if !eligible {
                 return Ok(ReworkPreparation::Deferred);
             }
+            if !rework_authority(&transaction, attempt_id)?.permits(published) {
+                hold_changed_publication(transaction, &intent, attempt_id, &task, &finished)?;
+                bail!(PUBLICATION_CHANGED)
+            }
             if !borrowed {
                 if crate::workspace::branch::managed(&transaction, attempt_id)? {
                     if rework_parent_blocker(&transaction, &parent)?.is_some() {
@@ -7288,6 +7402,10 @@ impl Application {
                         }
                         if transferred && !crate::workspace::branch::transferred(&db, attempt_id)? {
                             bail!("The interrupted task branch transfer changed. Keep both workspaces.");
+                        }
+                        // The next pass records the refusal under its own writer.
+                        if !rework_authority(&db, attempt_id)?.permits(published) {
+                            continue;
                         }
                         let owner = crate::workspace::branch::attach_files(&db, attempt_id)?;
                         attachment = Some((key, owner));
@@ -7450,6 +7568,42 @@ pub(crate) fn require_schedule_member_effects_quiescent_in(
             bail!("Scheduled occurrence still owns unresolved work: {blocker}")
         }
     }
+    Ok(())
+}
+
+// Only a human retry may authorize the changed evidence. Both workspaces stay in place.
+fn hold_changed_publication(
+    transaction: Transaction<'_>,
+    intent: &str,
+    attempt: &str,
+    task: &str,
+    now: &str,
+) -> Result<()> {
+    use rusqlite::params;
+    let reason = crate::workflow::target_admission::PUBLICATION_CHANGED;
+    let held = transaction.execute(
+        "UPDATE rework_intents SET state='recovery_required',result_json=?1,updated_at=?2
+         WHERE id=?3 AND state IN ('reserved','materializing')",
+        params![
+            serde_json::json!({"reason":reason,"claim_retained":true}).to_string(),
+            now,
+            intent
+        ],
+    )? == 1
+        && transaction.execute(
+            "UPDATE attempts SET status='needs_recovery',updated_at=?1
+             WHERE id=?2 AND status='materialization_pending'",
+            params![now, attempt],
+        )? == 1
+        && transaction.execute(
+            "UPDATE tasks SET attention='needs_recovery',updated_at=?1
+             WHERE id=?2 AND lifecycle='in_progress' AND attention='none'",
+            params![now, task],
+        )? == 1;
+    if !held {
+        bail!("Rework ownership changed while recording its recovery.")
+    }
+    transaction.commit()?;
     Ok(())
 }
 

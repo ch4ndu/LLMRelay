@@ -9,47 +9,15 @@ pub(super) fn evidence(db: &Connection, t: &Request) -> Result<(String, Vec<Stri
     )?;
     let single = family == "single_agent";
     if single {
-        let profile = crate::store::single_agent_profile_binding_hash(db, &t.attempt_id)?;
-        let (binding,revision):(String,i64)=db.query_row(
-        "SELECT b.id,b.selected_check_revision FROM workflow_result_acceptances x JOIN workflow_result_bindings b
-         ON b.id=x.result_binding_id AND b.state='accepted' AND x.decision='accepted'
-         AND x.candidate_hash=b.candidate_hash AND x.criteria_hash=b.criteria_hash
-         AND x.profile_binding_hash=b.profile_binding_hash
-         JOIN workflow_run_bindings run ON run.attempt_id=b.attempt_id AND x.definition_hash=run.definition_hash
-         AND run.definition_state='available' AND b.profile_binding_hash=?4
-         JOIN execution_bindings e ON e.attempt_id=b.attempt_id AND e.role_generation_id=b.role_generation_id
-         JOIN workflow_run_profiles rp ON rp.attempt_id=b.attempt_id AND rp.slot_key=e.slot_key
-           AND rp.policy_hash=e.policy_hash AND rp.session_contract=e.session_contract
-         JOIN profile_admissions pa ON pa.id=rp.admission_id AND pa.state='activated'
-           AND pa.profile_revision_id=rp.profile_revision_id AND pa.execution_config_revision_id=run.execution_config_revision_id
-         AND json_extract(x.check_receipts_json,'$.execution_config_hash') IS run.execution_config_hash
-         WHERE b.attempt_id=?1 AND b.candidate_hash=?2 AND b.snapshot_id=?3
-         AND json_array_length(x.check_receipts_json,'$.check_runs')=(SELECT count(*) FROM workflow_check_selections
-            WHERE attempt_id=b.attempt_id AND revision=b.selected_check_revision)",
-            params![t.attempt_id,t.candidate_hash,t.snapshot_id,profile],|row|Ok((row.get(0)?,row.get(1)?)))?;
-        let checks = crate::workflow::accepted_check_evidence(
+        let runs = crate::workflow::accepted_single_agent_runs(
             db,
             &t.attempt_id,
-            &binding,
             &t.candidate_hash,
-            revision,
-        )?;
-        let selected: usize = db.query_row(
-            "SELECT count(*) FROM workflow_check_selections WHERE attempt_id=?1 AND revision=?2",
-            params![t.attempt_id, revision],
-            |r| r.get(0),
-        )?;
-        ensure!(
-            selected <= 64
-                && checks.len() == selected
-                && checks.iter().all(|c| c.latest_run_passed == Some(true)),
-            "Check the accepted Single agent verification results."
-        );
-        let ids = checks
-            .into_iter()
-            .map(|c| c.latest_run_id.context("Missing check receipt."))
-            .collect::<Result<Vec<_>>>()?;
-        return Ok((family, ids));
+            &t.snapshot_id,
+            crate::workflow::AcceptedPhase::Done,
+        )?
+        .context("Check the accepted Single agent verification results.")?;
+        return Ok((family, runs));
     }
     let approved = {
         ensure!(family == "trip", "Unsupported workflow.");
@@ -271,5 +239,38 @@ fn single_agent_delivery_rejects_a_superseded_grant_on_either_check() -> Result<
         assert_eq!(evidence(&db, &target)?.1, runs);
         set(&used)?;
     }
+    let staged = || {
+        crate::workflow::accepted_single_agent_runs(
+            &db,
+            "a",
+            &target.candidate_hash,
+            &target.snapshot_id,
+            crate::workflow::AcceptedPhase::ReworkStaging,
+        )
+    };
+    assert_eq!(staged()?, None);
+    db.execute_batch("UPDATE attempts SET status='rework_staging' WHERE id='a'")?;
+    assert_eq!(staged()?, Some(runs));
+    assert!(evidence(&db, &target).is_err());
+    db.execute_batch(
+        "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,parent_attempt_id,created_at,updated_at)
+         SELECT 'b',task_id,'child','agent_execution',base_revision,configuration_revision,'held',id,'now','now' FROM attempts WHERE id='a';
+         INSERT INTO workflow_run_bindings(attempt_id,family,definition_id,definition_hash,definition_state,evaluator_revision,
+            execution_config_revision_id,execution_config_hash,selection_hash,scope_hash,created_at)
+         VALUES('b','single_agent','definition','hash','available',1,'config','config-hash','selection','scope','now');
+         UPDATE workflow_check_selections SET revision=2 WHERE attempt_id='a';
+         INSERT INTO workflow_check_selections VALUES('b',1,'local','human','now');",
+    )?;
+    let copied = || crate::workflow::target_admission::copied_rework_checks(&db, "a", 2, "b");
+    assert!(copied()?.is_none());
+    let restore = "INSERT INTO workflow_check_selections VALUES('b',1,'peer','human','now')";
+    db.execute_batch(restore)?;
+    assert!(copied()?.is_some());
+    let zero_checks = "DELETE FROM workflow_check_selections WHERE attempt_id='a';
+        UPDATE workflow_result_bindings SET selected_check_revision=0 WHERE id='binding';
+        UPDATE workflow_result_acceptances SET check_receipts_json=json_set(check_receipts_json,'$.check_runs',json_array()) WHERE id='accepted';";
+    db.execute_batch(zero_checks)?;
+    assert_eq!(staged()?, Some(Vec::new()));
+    assert!(evidence(&db, &target).is_err());
     Ok(())
 }

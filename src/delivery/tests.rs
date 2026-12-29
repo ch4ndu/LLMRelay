@@ -2264,6 +2264,11 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
                 assert_eq!(reservation.execute(app, &guard)?, Outcome::Unknown);
                 reconcile::startup(&app.store, &app.paths)?;
                 assert_eq!(service::recover(app, &link, true)?, Outcome::Unknown);
+                let pending = journal::entries(&app.paths)?.pop().unwrap();
+                let identity = pending.repository_identity.as_deref().unwrap();
+                let db = app.store.admission_connection()?;
+                journal::require_available(&db, identity, "task")?;
+                assert!(journal::require_available(&db, identity, "other").is_err());
                 assert!(service::preview(app, selected.clone(), capability, &guard).is_err());
                 let saved_pr = fs::read(bare.join("fixture-pr.json"))?;
                 let preview = || {
@@ -2677,6 +2682,39 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
             reacquire(&tx, "attempt")?;
             assert_eq!(capacity(&tx)?["active"], 2);
             assert_eq!(capacity(&tx)?["parked"], json!([]));
+            let mut failed = rework.clone();
+            failed.id = Uuid::new_v4().to_string();
+            failed.prior = Some(opened.id.clone());
+            failed.sequence += 1;
+            failed.state = "failed".into();
+            failed.target_head = "e".repeat(40);
+            let mut retry = rework.clone();
+            retry.prior = Some(failed.id.clone());
+            retry.sequence += 2;
+            retry.state = "rework".into();
+            tx.execute_batch("SAVEPOINT retries")?;
+            reconcile::write(&tx, &failed)?;
+            reconcile::write(&tx, &retry)?;
+            let original = settled_rework(&tx, "task", &retry.id)?;
+            assert!(original.is_some());
+            for (id, change, eligible) in [
+                (&failed.id, r#"{"text_hash":"changed"}"#, true),
+                (&failed.id, r#"{"action":"merge"}"#, true),
+                (&failed.id, r#"{"action":"merge","state":"queued"}"#, false),
+                (&opened.id, r#"{"action":"rework"}"#, false),
+            ] {
+                tx.execute_batch("SAVEPOINT changed")?;
+                tx.execute(
+                    "UPDATE operation_receipts SET result_json=json_patch(result_json,?2)
+                     WHERE operation_id=?1",
+                    params![id, change],
+                )?;
+                let current = settled_rework(&tx, "task", &retry.id)?;
+                assert_eq!(current.is_some(), eligible, "{change}");
+                assert_ne!(current, original, "{change}");
+                tx.execute_batch("ROLLBACK TO changed; RELEASE changed")?;
+            }
+            tx.execute_batch("ROLLBACK TO retries; RELEASE retries")?;
             target::checkpoint::tests::published_rework(&tx, opened, rework.clone())?;
         }
         tx.rollback()?;
@@ -2742,7 +2780,7 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
     );
     fs::write(&saved, serde_json::to_vec(&original_pr)?)?;
     let merge_query = after_live_query.clone();
-    let merge_preview = request(app, preview_path, merge_query.clone())?;
+    let mut merge_preview = request(app, preview_path, merge_query.clone())?;
     assert_eq!(after_live["target_head"], previous);
     assert_eq!(merge_preview["target_head"], advanced);
     assert_ne!(merge_preview["preview"], after_live["preview"]);
@@ -2751,6 +2789,29 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
         json!(["merge", "rework"]),
         "{merge_preview}"
     );
+    if case == "round" {
+        fs::write(bare.join("refuse-merge"), "")?;
+        let merge = publication_command(&merge_preview, "merge");
+        request(app, command_path, merge)?;
+        fs::remove_file(bare.join("refuse-merge"))?;
+        fs::write(&saved, serde_json::to_vec(&original_pr)?)?;
+        assert_eq!(journal::entries(&app.paths)?[1].state, "failed");
+        let refused = request(app, preview_path, merge_query.clone())?;
+        let mut rework = publication_command(&refused, "rework");
+        rework["feedback"] = json!("Revise the answer.");
+        app.store.lock()?.execute_batch(
+            "CREATE TEMP TRIGGER stop_staging BEFORE INSERT ON main.rework_intents
+             BEGIN SELECT RAISE(ABORT,'Stopped before staging'); END",
+        )?;
+        let stopped = request(app, command_path, rework).unwrap_err();
+        assert!(format!("{stopped:#}").contains("Stopped before staging"));
+        app.store
+            .lock()?
+            .execute_batch("DROP TRIGGER temp.stop_staging")?;
+        let entries = journal::entries(&app.paths)?;
+        assert_eq!((entries.len(), entries[1].state.as_str()), (2, "open"));
+        merge_preview = request(app, preview_path, merge_query.clone())?;
+    }
     let merge_command = publication_command(&merge_preview, "merge");
     let mut foreign = original_pr.clone();
     foreign["head"]["sha"] = original_pr["base"]["sha"].clone();

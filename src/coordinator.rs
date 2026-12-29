@@ -11311,6 +11311,15 @@ fn finish_continue_with_restart_hold(
             || crate::workflow::single_agent_review_continue_allowed(&tx, attempt, Some(id))?)
         && (ordinary
             || parked
+            || (materialization.is_some()
+                && crate::workflow::paused_agent_rework(
+                    Some(&status),
+                    Some(&phase),
+                    rework
+                        .as_ref()
+                        .map(|(state, pending)| (state.as_str(), *pending)),
+                    manager_control_active,
+                ))
             || (rework.is_none()
                 && !manager_control_active
                 && restart == Some(true)

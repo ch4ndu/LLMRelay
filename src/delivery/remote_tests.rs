@@ -283,6 +283,11 @@ pub(super) fn fixture_api(bare: &Path, endpoint: &str, input: Option<&Value>) ->
                 query["variables"],
                 json!({"input":{"pullRequestId":"pr11","expectedHeadOid":head,"mergeMethod":method}})
             );
+            if bare.join("refuse-merge").exists() {
+                pr["title"] = json!("Changed during the refusal");
+                fs::write(saved, serde_json::to_vec(&pr)?)?;
+                return Ok(json!({"data":null,"errors":[{"type":"FORBIDDEN"}]}));
+            }
             let result = fixture_merge(bare, &base, &head, squash)?;
             pr["head"]["sha"] = json!(head);
             pr["state"] = json!("closed");

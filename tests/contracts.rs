@@ -51172,6 +51172,327 @@ fn single_agent_rework_links_a_fresh_child_and_keeps_the_parent_result() {
 }
 
 #[test]
+fn single_agent_published_rework_continues_only_with_matching_receipt() {
+    let (fixture, repository) = single_agent_fixture("published-rework");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let (task, version) = single_agent_task(&fixture, &setup);
+    let isolated = workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"set_task_workflow","operation_id":"isolate","task_id":task,"expected_version":version,
+            "selection":{"family":"single_agent","workspace_mode":"isolated_worktree","allow_parallel":true,
+                "execution_config_revision_id":setup.config_id,"profile_revision_id":setup.profile_revision_id,"check_ids":[]}
+        }),
+    )
+    .unwrap();
+    make_ready(&fixture, &task, isolated.version.unwrap()).unwrap();
+    let (context, _) = running_single_agent(&fixture, &task);
+    let parent = &context.attempt_id;
+    let app = single_agent_application(&fixture);
+    let result = finish_single_agent_writer(&fixture, &app, &context, "result.txt", "DONE\n");
+    let candidate: String = fixture.scalar(&format!(
+        "SELECT candidate_hash FROM attempts WHERE id='{parent}'"
+    ));
+    let task_version =
+        || -> i64 { fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")) };
+    let child = workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"request_rework","operation_id":"rework","task_id":task,"attempt_id":parent,
+            "expected_version":task_version(),"result_binding_id":result["result_binding_id"],
+            "candidate_hash":candidate,"feedback":"Add the date"
+        }),
+    )
+    .unwrap()
+    .entity_id;
+
+    // These receipts have no journal files, so this database must not be reopened.
+    let [accepted, opened, failed, rework] = [(); 4].map(|()| uuid::Uuid::new_v4().to_string());
+    fixture.execute_batch(&format!(
+        "BEGIN;
+         UPDATE workflow_result_acceptances SET decision='accepted',operation_id='{accepted}',
+            feedback=NULL,child_attempt_id=NULL,check_receipts_json=json_set(check_receipts_json,
+              '$.check_runs',json('[]'),'$.guidance_change_hash',NULL,'$.execution_config_hash',
+              (SELECT execution_config_hash FROM workflow_run_bindings WHERE attempt_id='{parent}'))
+            WHERE child_attempt_id='{child}';
+         UPDATE workflow_result_bindings SET state='accepted' WHERE attempt_id='{parent}';
+         UPDATE attempts SET human_acceptance_at=updated_at,accepted_snapshot_id=(
+            SELECT snapshot_id FROM rework_intents WHERE new_attempt_id='{child}') WHERE id='{parent}';
+         UPDATE attempts SET status='held' WHERE id='{child}';
+         UPDATE rework_intents SET operation_id='{rework}',state='paused' WHERE new_attempt_id='{child}';
+         UPDATE tasks SET attention='paused',version=version+1 WHERE id='{task}';
+         COMMIT;"
+    ));
+    let receipt: String = fixture.scalar(&format!(
+        "SELECT json_object('target',json_object('project_id',t.project_id,'task_id',t.id,
+            'attempt_id',a.id,'snapshot_id',s.id,'candidate_hash',s.manifest_hash),
+            'generation',o.generation,'branch',o.branch,'base',a.base_revision,
+            'target_head',a.base_revision,'head',o.head,'published',o.head,
+            'repository_identity',w.repository_identity,'instance',printf('%064d',1),
+            'preview',printf('%064d',2),'registration',printf('%064d',3),'text_hash',printf('%064d',4),
+            'repository','owner/fixture','repo_id',1,'repo_node','R_1','target_branch','main',
+            'number',7,'pr_id',70,'pr_node','PR_70','method',NULL,'integration',NULL,
+            'actor','owner','actor_id',1,'visibility','private',
+            'reason','Confirmed.','progress',json_array('Confirmed.'))
+         FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN snapshots s ON s.id=a.accepted_snapshot_id
+         JOIN task_branch_owners o ON o.attempt_id=a.id
+         JOIN workspaces w ON w.id=o.workspace_id WHERE a.id='{parent}'"
+    ));
+    let mut receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+    let target_head = receipt["target_head"].clone();
+    let moved_target = serde_json::json!("5".repeat(40));
+    for (sequence, id, prior, action, state, target_head) in [
+        (0, &opened, None, "create", "open", &target_head),
+        (1, &failed, Some(&opened), "rework", "failed", &target_head),
+        (2, &rework, Some(&failed), "rework", "rework", &moved_target),
+    ] {
+        let request = sha256(id.as_bytes());
+        receipt["target_head"] = target_head.clone();
+        receipt["sequence"] = sequence.into();
+        receipt["id"] = id.as_str().into();
+        receipt["prior"] = serde_json::json!(prior);
+        receipt["request"] = request.as_str().into();
+        receipt["action"] = action.into();
+        receipt["state"] = state.into();
+        fixture.execute(
+            "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
+             VALUES(?1,?2,'pull_request_v5',?3,?4,'2026-01-01T00:00:00Z')",
+            params![id, task, request, receipt.to_string()],
+        );
+    }
+
+    let can_continue = || {
+        let mut decisions = workflow::state(&fixture.store).unwrap().decisions;
+        decisions.retain(|decision| decision.subject.attempt_id.as_ref() == Some(&child));
+        let controls = &decisions[0].control_policy.allowed_controls;
+        controls.iter().any(|control| control == "continue")
+    };
+    let request_continue = || {
+        app.execute_human_command(&HumanCommand::Control {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            task_id: task.clone(),
+            expected_version: task_version(),
+            action: "continue".into(),
+            payload: serde_json::json!({}),
+        })
+    };
+    let set_receipt_head = |head: &serde_json::Value| {
+        fixture.execute(
+            "UPDATE operation_receipts SET result_json=json_set(result_json,'$.head',?1)
+             WHERE operation_id=?2 AND operation_kind='pull_request_v5'",
+            params![head.as_str(), rework],
+        );
+    };
+    let transfer = || -> String {
+        fixture.scalar(&format!(
+            "SELECT i.state||':'||a.status||':'||p.status||':'||
+                (SELECT group_concat(CASE attempt_id WHEN p.id THEN 'parent' WHEN a.id THEN 'child' END||' '||state)
+                 FROM claims WHERE task_id=a.task_id)||':'||
+                (SELECT COUNT(*) FROM workspaces WHERE attempt_id=a.id)
+             FROM rework_intents i JOIN attempts a ON a.id=i.new_attempt_id
+             JOIN attempts p ON p.id=i.parent_attempt_id WHERE a.id='{child}'"
+        ))
+    };
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM recovery_records WHERE state='attention_required'",
+        0_i64,
+    );
+    for (table, column, row, skewed) in [
+        (
+            "workflow_run_profiles",
+            "policy_hash",
+            format!("attempt_id='{child}'"),
+            "'skewed'",
+        ),
+        (
+            "workflow_result_acceptances",
+            "check_receipts_json",
+            format!("operation_id='{accepted}'"),
+            "json_remove(check_receipts_json,'$.check_runs')",
+        ),
+        (
+            "workflow_result_acceptances",
+            "check_receipts_json",
+            format!("operation_id='{accepted}'"),
+            "json_set(check_receipts_json,'$.check_runs',json_object())",
+        ),
+        (
+            "operation_receipts",
+            "result_json",
+            format!("operation_id='{failed}'"),
+            "json_set(result_json,'$.target_head','invalid')",
+        ),
+    ] {
+        let saved: String = fixture.scalar(&format!("SELECT {column} FROM {table} WHERE {row}"));
+        fixture.execute_batch(&format!("UPDATE {table} SET {column}={skewed} WHERE {row}"));
+        assert!(
+            !can_continue(),
+            "Continue offered for {table} with {skewed}"
+        );
+        assert!(request_continue().is_err(), "Continue accepted {skewed}");
+        let restore = format!("UPDATE {table} SET {column}=?1 WHERE {row}");
+        fixture.execute(&restore, [saved]);
+    }
+    assert!(can_continue(), "the published child must offer Continue");
+    request_continue().unwrap();
+    set_receipt_head(&receipt["base"]);
+    let refused = app.coordinator_tick().unwrap();
+    assert_eq!(refused["action"], "continue_rejected", "{refused}");
+    assert_eq!(transfer(), "paused:held:rework_staging:parent running:0");
+    assert!(!can_continue());
+
+    set_receipt_head(&receipt["head"]);
+    request_continue().unwrap();
+    assert_eq!(app.coordinator_tick().unwrap()["action"], "continued");
+    let pending = "reserved:materialization_pending:rework_staging:parent running";
+    assert_eq!(transfer(), format!("{pending}:0"));
+
+    let branch_of = |path: &std::path::Path| {
+        let repo = workspace::inspect(path).unwrap();
+        assert_eq!(repo.head, receipt["head"]);
+        repo.branch
+    };
+    let original = workspace::inspect(&context.workspace).unwrap();
+    assert!(original.branch.is_some());
+    let claim: String = fixture.scalar(&format!(
+        "SELECT id FROM claims WHERE attempt_id='{parent}'"
+    ));
+    let stamp: String = fixture.scalar(&format!(
+        "SELECT human_acceptance_at FROM attempts WHERE id='{parent}'"
+    ));
+    let set_stamp = "UPDATE attempts SET human_acceptance_at=?1 WHERE id=?2";
+    fixture.execute(set_stamp, params![None::<String>, parent]);
+    let recovery = tick_until(&fixture, &app, "rework_recovery_required");
+    let held = "recovery_required:needs_recovery:rework_staging:parent running";
+    assert_eq!(transfer(), format!("{held}:0"));
+    let workspace = app.paths.artifacts.join("worktrees").join(&child);
+    assert!(!workspace.try_exists().unwrap());
+    assert_eq!(branch_of(&context.workspace), original.branch);
+    let intent = recovery["recovery_id"].as_str().unwrap();
+    let authority = || -> String {
+        fixture.scalar(
+            "SELECT json_array(i.state,i.result_json,i.updated_at,a.status,t.version,t.attention)
+             FROM rework_intents i JOIN attempts a ON a.id=i.new_attempt_id JOIN tasks t ON t.id=a.task_id",
+        )
+    };
+    let retry = |operation: &str, expected_version: i64| {
+        app.execute_human_command(&HumanCommand::ResolveRecovery {
+            operation_id: operation.into(),
+            task_id: task.clone(),
+            attempt_id: child.clone(),
+            recovery_id: intent.into(),
+            session_id: None,
+            expected_version,
+            decision: "retry_materialization".into(),
+            evidence: "Checked the current publication".into(),
+        })
+    };
+    let before = authority();
+    assert!(retry("retry-withdrawn", task_version()).is_err());
+    assert_eq!(authority(), before);
+    fixture.execute(set_stamp, params![stamp, parent]);
+    retry("retry-restored", task_version()).unwrap();
+    assert_eq!(transfer(), format!("{pending}:0"));
+
+    let directory = std::fs::File::open(&original.common_directory).unwrap();
+    fs2::FileExt::try_lock_exclusive(&directory).unwrap();
+    let deferred = app.coordinator_tick().unwrap();
+    assert_ne!(deferred["action"], "rework_materialized", "{deferred}");
+    let db = fixture.connection();
+    let workspace_id: String = db
+        .query_row(
+            "SELECT workspace_id FROM rework_workspace_bindings WHERE intent_id=?1
+             AND new_attempt_id=?2 AND claim_id=?3 AND intent_state='materializing'",
+            params![intent, child, claim],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let generation = |owner: &str, state: &str| -> Option<String> {
+        db.query_row(
+            "SELECT d.generation FROM workspaces w JOIN claims c ON c.id=?1 AND c.attempt_id=?2
+             JOIN workspaces a ON a.id=c.separate_workspace AND a.attempt_id=c.attempt_id
+             LEFT JOIN delivery_workspaces d ON d.workspace_id=w.id
+             WHERE w.id=?3 AND w.attempt_id=?4 AND w.path=?5 AND w.state=?6 AND c.state='running'
+               AND NOT EXISTS(SELECT 1 FROM workspace_setup_runs WHERE workspace_id=w.id)
+               AND NOT EXISTS(SELECT 1 FROM role_generations WHERE attempt_id=w.attempt_id)",
+            params![claim, owner, workspace_id, child, workspace.to_str(), state],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(!workspace.try_exists().unwrap());
+    assert_eq!(generation(parent, "reserved"), None);
+    // Any request text qualifies, so only the authorized identity can refuse these changes.
+    let change_failed_request = |digit: &str| {
+        format!(
+            "UPDATE operation_receipts SET result_json=json_set(result_json,'$.text_hash','{}')
+             WHERE operation_id='{failed}';",
+            digit.repeat(64)
+        )
+    };
+    let failed_text = format!(
+        "SELECT json_extract(result_json,'$.text_hash') FROM operation_receipts WHERE operation_id='{failed}'"
+    );
+    let hold_and_retry = |operation: &str, digit: &str, prepared: bool| {
+        tick_until(&fixture, &app, "rework_recovery_required");
+        fixture.assert_scalar(&failed_text, digit.repeat(64));
+        assert_eq!(transfer(), format!("{held}:1"));
+        assert_eq!(branch_of(&context.workspace), original.branch);
+        assert_eq!(workspace.try_exists().unwrap(), prepared);
+        let recorded = generation(parent, "reserved");
+        assert_eq!(recorded.is_some(), prepared);
+        if prepared {
+            assert_eq!(branch_of(&workspace), None);
+        }
+        let before = authority();
+        let version = task_version();
+        assert!(retry("retry-stale", version - 1).is_err());
+        set_receipt_head(&receipt["base"]);
+        assert!(retry("retry-ineligible", version).is_err());
+        set_receipt_head(&receipt["head"]);
+        assert_eq!(authority(), before);
+        let reserved = retry(operation, version).unwrap();
+        assert_eq!(reserved.state, "materialization_retry_reserved");
+        assert_eq!(transfer(), format!("{pending}:1"));
+        (version, recorded)
+    };
+    fixture.execute_batch(&change_failed_request("5"));
+    let (first, _) = hold_and_retry("retry-first", "5", false);
+    fixture.execute_batch(&change_failed_request("6"));
+    let authorized = authority();
+    assert_eq!(retry("retry-first", first).unwrap().entity_id, child);
+    assert_eq!(authority(), authorized);
+    hold_and_retry("retry-second", "6", false);
+    drop(directory);
+    fixture.execute_batch(&format!(
+        "CREATE TRIGGER change_failed_request AFTER UPDATE OF state ON rework_intents
+         WHEN NEW.state='materializing' BEGIN {} END;",
+        change_failed_request("7")
+    ));
+    let (third, recorded) = hold_and_retry("retry-third", "7", true);
+    fixture.execute_batch("DROP TRIGGER change_failed_request;");
+    tick_until(&fixture, &app, "rework_materialized");
+    let completed = authority();
+    assert_eq!(retry("retry-third", third).unwrap().entity_id, child);
+    assert_eq!(authority(), completed);
+    assert_eq!(generation(&child, "ready"), recorded);
+    assert_eq!(transfer(), "completed:running:reworked:child running:1");
+    fixture.assert_scalar(
+        &format!(
+            "SELECT r.state||':'||(p.human_acceptance_at IS NOT NULL)||':'||i.feedback||':'||
+                (SELECT COUNT(*) FROM attempts WHERE task_id=p.task_id)
+             FROM attempts p JOIN workflow_result_bindings r ON r.attempt_id=p.id
+             JOIN rework_intents i ON i.parent_attempt_id=p.id WHERE p.id='{parent}'"
+        ),
+        "accepted:1:Add the date:2".to_owned(),
+    );
+    assert_eq!(branch_of(&context.workspace), None);
+    assert_eq!(branch_of(&workspace), original.branch);
+    let contents = std::fs::read_to_string(workspace.join("result.txt")).unwrap();
+    assert_eq!(contents, "DONE\n");
+}
+
+#[test]
 fn prepared_knowledge_is_consumed_and_the_next_rework_targets_the_child() {
     let (fixture, repository) = single_agent_fixture("knowledge-successive-rework");
     let setup = admitted_single_agent_project(&fixture, &repository);

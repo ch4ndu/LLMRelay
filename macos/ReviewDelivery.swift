@@ -172,8 +172,10 @@ struct DeliveryReview {
                                       "interrupted", "conflict")
         else { return false }
         if action == .merge || action == .rework {
-            guard summary["commit"] == preview["head"], summary["operation_id"] == preview["operation_id"],
-                  summary["state"] != "closed" else { return false }
+            guard summary["commit"] == preview["head"], summary["state"] != "closed",
+                  summary["operation_id"] == preview["operation_id"] ||
+                    preview.matchesReworkPredecessor(for: summary, in: model.state["deliveries"].items)
+            else { return false }
         }
         guard !model.workspaceIndex.restoreHeld, comparison.verified, preview.matchesSelectedInput(plan),
               preview["branch"] == plan["task_branch"],
@@ -215,6 +217,22 @@ struct DeliveryReview {
         lines += preview.reviewEvidence
         lines += preview["commits"].items.map { $0["commit"].text + " · " + $0["subject"].text }
         return lines.joined(separator: "\n")
+    }
+}
+
+extension J {
+    func matchesReworkPredecessor(for child: J, in deliveries: [J]) -> Bool {
+        let target = self["target"]
+        guard child["state"] == "local", child.fields["operation_id"] == J.null,
+              child["target"].sameDeliveryTarget(target) else { return false }
+        return deliveries.filter { row in
+            let source = row["target"]
+            return row["state"] == "rework" && row["commit"] == child["commit"] &&
+                row["operation_id"].matchesIdentifier(self["operation_id"]) && source.deliveryTargetValid &&
+                source["project_id"].matchesIdentifier(target["project_id"]) &&
+                source["task_id"].matchesIdentifier(target["task_id"]) &&
+                !source["attempt_id"].matchesIdentifier(target["attempt_id"])
+        }.count == 1
     }
 }
 

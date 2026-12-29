@@ -93,8 +93,8 @@ pub(super) fn unchanged_publication(
     ordinary()?;
     decide(app, &local, json!({"action":"hold"}))?;
     let live = compare(true)?;
-    let mut release = command(&live, json!({"action":"hold"}));
-    release["decision"] = json!({"action":"release_hold"});
+    let mut release = command(&live, json!({"action":"release_hold"}));
+    release["authorization"] = local["authorization"].clone();
     assert!(request(app, COMMAND, release).is_err());
     assert_eq!(preview()?["state"], "blocked");
     assert!(mobile().is_err());
@@ -160,8 +160,25 @@ fn accept_moving_target(
     head: &str,
     seal: &Value,
 ) -> Result<String> {
+    app.execute_human_command(&HumanCommand::AddTaskComment {
+        operation_id: Uuid::new_v4().to_string(),
+        task_id: "task".into(),
+        body: "Keep both edits".into(),
+    })?;
+    let sql = "SELECT version FROM tasks WHERE id='task'";
+    let version: i64 = app.store.lock()?.query_row(sql, [], |r| r.get(0))?;
+    let scope = json!({"project_id":"project","task_id":"task",
+        "attempt_id":"attempt","task_version":version});
+    let initial = read(app, &scope, &Value::Null)?;
+    let compared = decide(app, &initial, json!({"action":"compare","live":false}))?;
+    let checked = decide(app, &compared, json!({"action":"verify"}))?;
+    let verified = &checked["report"]["evidence"]["verification_id"];
+    let approval = json!({"action":"approve","manual":false,"verification_id":verified});
     let answer = fs::read_to_string(source.join("answer.txt"))?.replace("before", "after");
     let first = edit_answer(source, &answer, "Update the independent section")?;
+    let refused = request(app, COMMAND, command(&checked, approval))?;
+    assert_eq!(refused["receipt"]["state"], "refused", "{refused}");
+    assert!(refused["report"]["approval_id"].is_null());
     let approved = approve_combination(app, &first, head, false)?;
     let report = &approved["report"];
     assert_eq!(
@@ -187,7 +204,6 @@ fn accept_moving_target(
             "{report}"
         );
     }
-    let version = report["target"]["task_version"].as_i64().unwrap();
     let accept = || HumanCommand::HumanReview {
         operation_id: Uuid::new_v4().to_string(),
         task_id: "task".into(),
@@ -276,8 +292,13 @@ pub(super) fn local_squash(app: Application, source: &Path, head: &str) -> Resul
         point["target"]["registration"],
         json_hash(&(&repo.identity, workspace::checkout_identity(&repo)?))?
     );
-    let recorded = record(&app, &repo, &inspected)?;
     let paths = app.paths.clone();
+    drop(app);
+    let store = Store::open(&paths.database)?;
+    let app = Application::new(paths.clone(), store, std::env::current_exe()?)?;
+    let saved = read(&app, &approved["report"]["target"], &proof["operation_id"])?;
+    assert_eq!(saved, inspected);
+    let recorded = record(&app, &repo, &saved)?;
     drop(app);
     let reopened = Application::new(
         paths.clone(),
@@ -334,6 +355,9 @@ fn record(app: &Application, repo: &RepositoryInfo, inspected: &Value) -> Result
     let db = app.store.admission_connection()?;
     let proof = &inspected["report"]["inspection"];
     assert_eq!(claim_state(&db)?, "running");
+    let sql = "SELECT json_group_array(json_array(task_id,body)) FROM task_comments";
+    let comments: String = db.query_row(sql, [], |r| r.get(0))?;
+    assert_eq!(comments, r#"[["task","Keep both edits"]]"#);
     let error =
         Scheduler::validate_dependencies(&db, "dependent", repo, &repo.head, false).unwrap_err();
     assert!(

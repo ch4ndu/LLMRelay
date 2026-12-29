@@ -532,10 +532,17 @@ pub(super) fn review(
                 reason = "No supported merge method or effective change is available.";
             }
             if current.can_rework {
-                if combined.is_none() {
+                if combined.is_some() {
+                    reviews.push("You can request changes only on the original task base.".into());
+                } else if publication_history::can_request_changes(
+                    &*reader.lock()?,
+                    previous,
+                    t,
+                    &local,
+                )? {
                     actions.push("rework");
                 } else {
-                    reviews.push("You can request changes only on the original task base.".into());
+                    reviews.push("You cannot request changes because the saved pull request history is incomplete or inconsistent.".into());
                 }
             }
             merge_policy = Some(current);
@@ -1033,6 +1040,18 @@ impl Review {
                     .as_deref()
                     .context("Describe the requested changes.")?;
                 self.local.excluded.check(feedback.as_bytes())?;
+                let prior = previous.context("Review the original pull request again.")?;
+                if publication_history::refused_merge(prior) {
+                    ensure!(
+                        running() && decision(Some(prior), &observed, &self.local.head).0 == "open",
+                        "The pull request changed. Refresh the review."
+                    );
+                    prior.clone().save(
+                        app,
+                        "open",
+                        "GitHub refused the merge. Confirmed that the pull request is still open.",
+                    )?;
+                }
                 let _journal = acquire(&app.paths.artifacts)?;
                 let mut db = app.store.lock()?;
                 let tx = db.transaction()?;
@@ -1051,6 +1070,15 @@ impl Review {
                 crate::workflow::publication_rework(
                     &app.store, &tx, &r.target, &r.id, &r.request, feedback,
                 )?;
+                let staged = Record {
+                    instance: prior.instance.clone(),
+                    state: "rework".into(),
+                    ..r.clone()
+                };
+                ensure!(
+                    publication_history::can_continue(&tx, &staged)?,
+                    "The pull request history changed. Refresh the review."
+                );
                 ensure!(
                     !stop.load(Ordering::Acquire) && !app.is_draining(),
                     "Stopped."
