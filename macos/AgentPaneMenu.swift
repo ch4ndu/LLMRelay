@@ -424,6 +424,12 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private var readNotice = ""
     private var attention = BackgroundAttention()
     private var ledgerReady = false
+    private var authorization: Bool?
+    private var needsAuthorizationBaseline = true
+    private var settingsRequest = UUID()
+    private var pollSettings: UUID?
+    private var authorizationRequest: UUID?
+    private var reconciliationRequest = UUID()
     private var pendingActivations: [[String: String]] = []
     private var waitingActivation: DesktopActivation?
     private let center = UNUserNotificationCenter.current()
@@ -593,10 +599,20 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     @objc private func displayWillSleep(_ notification: Notification) {
         desktop.chatKeyboard?.handBack()
         desktop.noteLeavingWorkspace()
+        interruptPolling()
     }
     @objc private func wokeFromSleep(_ notification: Notification) {
         desktop.chatKeyboard?.handBack()
+        interruptPolling()
         refresh()
+    }
+    private func interruptPolling() {
+        attention.interrupt()
+        desktopSources = nil
+        guard !busy, !shuttingDown else { return }
+        cancelReads()
+        desktop.pollInterrupted()
+        schedulePoll()
     }
     func applicationDidResignActive(_ notification: Notification) {
         desktop.chatKeyboard?.handBack()
@@ -612,7 +628,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         guard desktop.terminalOwner.isEmpty, ChangesWindow.editing == nil,
               workspace.folderReview == nil, workspace.pendingDeletionReview == nil else { return }
         generation += 1
-        waitingActivation = nil
+        declineActivation()
         desktop.suspend()
         forceWorkspace = false
         if case .usualFolderChanged? = workspace.problem { return }
@@ -764,8 +780,12 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         workspace.status = nil
         workspace.live = nil
         workspace.installationIssue = nil
+        if waitingActivation != nil || !pendingActivations.isEmpty { desktop.declineAlert() }
         pendingActivations.removeAll()
         waitingActivation = nil
+        authorizationRequest = nil
+        authorization = nil
+        needsAuthorizationBaseline = true
         workspace.installFailure = nil
         workspace.startFailure = nil
         workspace.justInstalled = false
@@ -948,6 +968,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         timer?.invalidate()
         readGeneration = UUID()
         reading = true
+        pollSettings = authorization == nil ? nil : settingsRequest
         let request = readGeneration
         while waitingActivation == nil && !pendingActivations.isEmpty {
             openActivation(pendingActivations.removeFirst())
@@ -961,8 +982,9 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         failures = failed ? min(failures + 1, 4) : 0
         if !failed { readNotice = "" }
         rebuildMenu()
-        if !pendingActivations.isEmpty { poll() }
-        else { schedulePoll() }
+        if !pendingActivations.isEmpty || (notificationsEnabled && authorization != nil && pollSettings != settingsRequest) {
+            poll()
+        } else { schedulePoll() }
     }
 
     private func read(_ request: BackgroundControl.Request,
@@ -992,12 +1014,16 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
-    private func resetAttention(afterWorkspaceFailure failure: BackgroundControl.Failure? = nil) {
+    private func resetAttention(afterWorkspaceFailure failure: BackgroundControl.Failure? = nil,
+                                interrupted: Bool = false) {
         if failure == nil || workspace.live == nil {
             attentionCount = 0
             attentionLabel = "Can’t check for alerts"
         }
-        if attention.gap(afterWorkspaceFailure: failure) { persistLedger() }
+        if interrupted && failure == nil {
+            attention.interrupt()
+            desktopSources = nil
+        } else if attention.gap(afterWorkspaceFailure: failure) { persistLedger() }
     }
 
     private func invalidateObservation(_ problem: WorkspaceProblem, interrupted: Bool = false,
@@ -1009,15 +1035,16 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             workspace.live = nil
             workspace.installationIssue = nil
             handleReadFailure(interrupted ? .failed : problem)
-            waitingActivation = nil
+            declineActivation()
         }
-        resetAttention(afterWorkspaceFailure: workspaceFailure)
+        resetAttention(afterWorkspaceFailure: workspaceFailure, interrupted: interrupted)
         workspace.clear(problem)
         readNotice = problem.localizedDescription
     }
 
     private func readFailed(_ failure: BackgroundControl.Failure, afterCompleteAttention: Bool = false) {
-        let interrupted = failure == .timedOut || failure == .disconnected
+        let interrupted = failure == .timedOut || failure == .disconnected || failure == .failed ||
+            failure == .tooLarge || failure == .workspaceTooLarge
         invalidateObservation(failure.problem, interrupted: interrupted,
                               workspaceFailure: afterCompleteAttention ? failure : nil)
         finishPoll(failed: true)
@@ -1052,17 +1079,16 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 }
             }
             if let activation = waitingActivation, activation.identity.incarnation != live.incarnation {
-                waitingActivation = nil
-                notice = "The service restarted. Choose Needs you to review current items."
+                declineActivation()
             }
         } else {
             if changed || forceInstallation {
                 workspace.slack.missedRead()
-                resetAttention()
+                resetAttention(interrupted: live == nil)
                 if live != nil { desktop.suspend() }
                 else { desktop.pollInterrupted() }
             }
-            waitingActivation = nil
+            declineActivation()
             workspace.openSessionsAfterRefresh = nil
         }
         checkInstallation(live)
@@ -1150,13 +1176,15 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func consume(_ snapshot: BackgroundControl.Attention) {
-        let decision = attention.consume(snapshot, enabled: ledgerReady && notificationsEnabled && !workspace.notificationsDenied)
+        let enabled: Bool? = ledgerReady && notificationsEnabled ? (pollSettings == settingsRequest ? authorization : nil) : false
+        let decision = attention.consume(snapshot, enabled: enabled)
         switch decision {
-        case .stale: readFailed(.invalid); return
+        case .stale: finishPoll(failed: true); return
         case .save, .truncated, .unavailable: persistLedger()
         case .unchanged: break
         case .deliver(let delivery):
             if persistLedger() { deliver(delivery) }
+            else { attention.interrupt() }
         }
         let degraded = decision == .unavailable
         attentionCount = degraded ? 0 : snapshot.count
@@ -1166,7 +1194,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         let sources = WorkspaceModel.AttentionSources(snapshot)
         let slack = workspace.slack.wantsSnapshot(boot: boot, revision: snapshot.revision, sources: sources.ids)
         let visible = workspaceVisible
-        let force = forceWorkspace || degraded
+        let force = visible && (forceWorkspace || degraded || decision == .truncated)
         if visible || desktop.preparation != nil || !desktop.queuedFolderChecks.isEmpty {
             guard let identity, let runner else { readFailed(.changed); return }
             let target = DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot)
@@ -1174,10 +1202,11 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             let observation = visible ? TargetObservation(digest: snapshot.target_observation) : nil
             desktop.connect(client, revision: snapshot.revision, force: force || (visible && desktopSources != sources),
                             targetObservation: observation)
-            if visible { desktopSources = sources }
+            if visible { desktopSources = snapshot.state == "complete" ? sources : nil }
             if let activation = waitingActivation {
                 waitingActivation = nil
                 if activation.identity == target && visible { desktop.activate(activation) }
+                else { desktop.declineAlert() }
             }
         }
         let display = visible && (force || workspace.displayedSources != sources
@@ -1203,7 +1232,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 return
             }
             guard self.attention.accept(boot: boot, revision: value.revision) else {
-                self.readFailed(.invalid)
+                self.finishPoll(failed: true)
                 return
             }
             self.workspace.slack.observe(value, token: slackRead)
@@ -1389,7 +1418,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                     self.workspace.live = nil
                     self.workspace.clear(.changed)
                     self.handleReadFailure(.changed)
-                    self.waitingActivation = nil
+                    self.declineActivation()
+                    self.resetAttention()
                 }
                 self.notice = error.localizedDescription
                 self.finishAction(invalidate: true)
@@ -1703,15 +1733,25 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func checkNotificationAccess() {
-        guard let key = preferenceKey else { return }
+        guard let key = preferenceKey, authorizationRequest == nil else { return }
         let selection = selectionGeneration
+        let request = UUID()
+        settingsRequest = request
+        authorization = nil
         center.getNotificationSettings { [weak self] settings in
             let denied = settings.authorizationStatus == .denied
+            let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.selectionGeneration == selection, self.preferenceKey == key,
-                      self.workspace.notificationsDenied != denied else { return }
+                      self.settingsRequest == request, !self.shuttingDown else { return }
+                if !allowed || self.needsAuthorizationBaseline {
+                    if self.attention.gap() { self.persistLedger() }
+                }
+                self.needsAuthorizationBaseline = !allowed
+                self.authorization = allowed
                 self.workspace.notificationsDenied = denied
                 self.rebuildMenu()
+                if self.notificationsEnabled { self.poll() }
             }
         }
     }
@@ -1725,22 +1765,32 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     @objc private func toggleNotifications() {
-        guard let key = preferenceKey, !busy, !shuttingDown else { return }
+        guard let key = preferenceKey, !busy, !shuttingDown, authorizationRequest == nil else { return }
         let selection = selectionGeneration
+        let request = UUID()
+        settingsRequest = request
+        authorization = nil
+        needsAuthorizationBaseline = true
+        if attention.gap() { persistLedger() }
         if notificationsEnabled {
             UserDefaults.standard.set(false, forKey: key); rebuildMenu(); return
         }
+        authorizationRequest = request
         center.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, error in
             let failed = error != nil
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.selectionGeneration == selection, self.preferenceKey == key else { return }
-                UserDefaults.standard.set(allowed, forKey: key)
+                guard let self, self.selectionGeneration == selection, self.preferenceKey == key,
+                      self.authorizationRequest == request else { return }
+                self.authorizationRequest = nil
+                guard !self.shuttingDown else { return }
+                UserDefaults.standard.set(allowed && !failed, forKey: key)
                 self.attention.gap()
                 self.persistLedger()
                 self.workspace.notificationsDenied = !allowed && !failed
                 self.notice = allowed ? "Notifications enabled for new items." : ""
                 if failed { self.notice = "macOS could not finish the notification request." }
                 self.rebuildMenu()
+                self.checkNotificationAccess()
             }
         }
     }
@@ -1800,12 +1850,15 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func reconcileNotifications() {
         let selection = selectionGeneration
+        let request = UUID()
+        reconciliationRequest = request
         center.getPendingNotificationRequests { [weak self] pending in
             let pendingIDs = pending.map(\.identifier)
             UNUserNotificationCenter.current().getDeliveredNotifications { [weak self] delivered in
                 let ids = Set(pendingIDs + delivered.map { $0.request.identifier })
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.selectionGeneration == selection else { return }
+                    guard let self, self.selectionGeneration == selection,
+                          self.reconciliationRequest == request, !self.shuttingDown else { return }
                     self.attention.reconcile(ids)
                     self.persistLedger()
                 }
@@ -1814,8 +1867,11 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func deliver(_ delivery: BackgroundAttention.Delivery) {
-        guard let identity, notificationsEnabled, !workspace.notificationsDenied,
-              workspace.live?.incarnation == delivery.incarnation else { return }
+        guard let identity, notificationsEnabled, authorization == true,
+              workspace.live?.incarnation == delivery.incarnation else {
+            if attention.complete(delivery, accepted: false) { persistLedger() }
+            return
+        }
         let selection = selectionGeneration
         let content = UNMutableNotificationContent()
         content.title = "Argus Prime needs your attention"
@@ -1842,6 +1898,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.shuttingDown else { return }
+            self.desktop.beginAlert()
             self.pendingActivations.append(activation)
             if self.identity != nil { self.poll() }
         }
@@ -1852,22 +1909,30 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         completionHandler([.banner, .sound])
     }
 
+    private func declineActivation() {
+        guard waitingActivation != nil else { return }
+        waitingActivation = nil
+        desktop.declineAlert()
+    }
+
     private func openActivation(_ activation: [String: String]) {
+        desktop.beginAlert()
+        forceWorkspace = true
+        defer { presentWorkspace() }
         guard let identity, ledgerReady, activation["instance_key"] == identity.instance_key,
               let attention = activation["attention_id"], !attention.isEmpty, attention.utf8.count <= 512,
               let episode = activation["episode_key"], episode.range(of: "^v1:[a-f0-9]{64}$", options: .regularExpression) != nil,
               let record = self.attention.ledger.entries[episode], record.attention == attention, record.episode == episode,
+              record.state != .baseline, record.state != .failed,
               record.requestID == activation["request"],
               record.requestID == BackgroundAttention.requestID(instanceKey: identity.instance_key, episode: episode),
               let boot = record.incarnation, !boot.isEmpty, let hash = record.targetHash else {
-            notice = "This alert belongs to another workspace or is no longer available."
+            desktop.declineAlert()
             rebuildMenu()
             return
         }
         waitingActivation = DesktopActivation(identity: DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot),
                                               attentionID: attention, episode: episode, targetHash: hash)
-        forceWorkspace = true
-        presentWorkspace()
     }
 }
 

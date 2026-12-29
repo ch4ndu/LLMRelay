@@ -86,6 +86,8 @@ struct RunTimeline: View {
 
     var body: some View {
         let snapshot = state["generated_at"].timestampDate
+        let decisions = state["decisions"].items.filter { $0["subject"]["task_id"] == task["id"] }
+        let progress = QueueProgress(task: task, decisions: decisions)
         let rows = attemptSessions(state, task).map { SessionSpan($0, snapshot: snapshot) }.sorted {
             let lhs = RunRole.tripOrder.firstIndex(of: $0.role) ?? RunRole.tripOrder.count
             let rhs = RunRole.tripOrder.firstIndex(of: $1.role) ?? RunRole.tripOrder.count
@@ -105,6 +107,11 @@ struct RunTimeline: View {
                         .font(.callout).foregroundColor(.secondary)
                 }
             }
+            VStack(alignment: .leading, spacing: studio.rowGap) {
+                Text("Current wait began · \(progress.waitingSince?.formatted() ?? "Unknown")")
+                Text("Last confirmed progress · \(progress.date?.formatted() ?? "Unknown")")
+                if progress.date != nil { Text(verbatim: progress.change) }
+            }.font(studio.secondary)
             if rows.isEmpty {
                 Text("No sessions recorded yet. Refresh after an agent starts.").foregroundColor(studio.muted)
             } else {
@@ -158,7 +165,8 @@ struct RunTimeline: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(studio.border))
                 HStack {
-                    Text("Local time · Choose a row to open a session.").font(.caption).foregroundColor(.secondary)
+                    Text("Local time · Elapsed time can include sleep and waiting. Choose a row to open a session.")
+                        .font(.caption).foregroundColor(.secondary)
                     DesktopHelp("Elapsed time", "Measured from the observed start to the last update, or to the latest refresh while running. A dash means a time is missing.")
                 }
                 StudioDisclosure("Session details") {

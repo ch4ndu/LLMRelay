@@ -1159,6 +1159,9 @@ fn execute_command(app: &Application, command: &HumanCommand) -> Response {
                 Some(command.operation_id()),
                 serde_json::json!({"cause":format!("{error:#}")}),
             );
+            if matches!(command, HumanCommand::DecidePermission { .. }) {
+                return permission_command_error(&app.store, command, &error);
+            }
             if matches!(
                 command,
                 HumanCommand::SetTaskKnowledge { .. }
@@ -1184,6 +1187,27 @@ fn execute_command(app: &Application, command: &HumanCommand) -> Response {
             human_command_error_response(command.operation_id(), &error)
         }
     }
+}
+
+fn permission_command_error(
+    store: &Store,
+    command: &HumanCommand,
+    error: &anyhow::Error,
+) -> Response {
+    let id = command.operation_id();
+    let receipt = crate::store::json_hash(command)
+        .and_then(|hash| store.operation_receipt(id, "human_control", "human_command", &hash));
+    // Some storage failures lose their type at the approval boundary. Absence
+    // alone cannot distinguish those from a refusal before the decision.
+    let refusal = error.downcast_ref::<crate::permissions::DecisionRefused>();
+    let (unknown, message) = match (receipt, refusal) {
+        (Ok(None), Some(refusal)) => (false, refusal.to_string()),
+        _ => (
+            true,
+            "AgentPane could not confirm the decision. Refresh and check the request before taking further action.".into(),
+        ),
+    };
+    checked_operation_error_response(StatusCode::CONFLICT, id, unknown, false, &message)
 }
 
 fn human_command_error_response(operation_id: &str, error: &anyhow::Error) -> Response {
@@ -5790,6 +5814,27 @@ updated: 2026-01-01T00:00:00Z
         assert_eq!(receipts, ("human_control".to_owned(), hash, false));
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_command_outcome_requires_refusal_and_absent_receipt() -> Result<()> {
+        let (root, app, _, _) = server_test_application();
+        let command = serde_json::from_value(serde_json::json!({
+            "kind":"decide_permission","operation_id":"answer","request_id":"missing",
+            "expected_revision":1,"decision":"deny"
+        }))?;
+        let failed = || knowledge_response_json(execute_command(&app, &command));
+        let lost = crate::permissions::ApprovalOutcomeUnknown.into();
+        let unknown =
+            knowledge_response_json(permission_command_error(&app.store, &command, &lost));
+        assert_eq!(unknown.await["outcome_unknown"], true);
+        assert_eq!(failed().await["outcome_unknown"], false);
+        app.store.lock()?.execute(
+            "INSERT INTO operation_receipts VALUES('answer','human_control','human_command',?1,'{}','now')",
+            [crate::store::json_hash(&command)?],
+        )?;
+        assert_eq!(failed().await["outcome_unknown"], true);
+        std::fs::remove_dir_all(root).context("remove permission test directory")
     }
 
     #[tokio::test]

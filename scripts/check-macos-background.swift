@@ -11,6 +11,7 @@ struct BackgroundFixture {
         alarm(30)
         try await Task.detached { try exercise() }.value
         verifyReleaseHold()
+        try verifyPermissionRecovery()
         try await verifyBackgroundInstallation()
         print("Background control, attention and installation checks passed")
     }
@@ -250,6 +251,9 @@ struct BackgroundFixture {
         let replacement = try read(.status) { try freshStatus(next) }
         guard case .status(let renewed) = replacement, renewed.incarnation == next else { preconditionFailure() }
         precondition(connections == 16 && operations.count == 47)
+        guard case .failure(.invalid) = try read(.workspace(incarnation: next), serve: {
+            try expect("desktop_workspace", #"{"ok":false,"error":"malformed control request"}"# + "\n")
+        }) else { preconditionFailure() }
         precondition(chmod(path, 0o666) == 0)
         guard case .failure(.unsafeEndpoint) = try read(.status) else { preconditionFailure() }
         precondition(chmod(path, 0o600) == 0)
@@ -286,6 +290,62 @@ struct BackgroundFixture {
             let bytes = try JSONEncoder().encode(body)
             precondition((try? JSONDecoder().decode(BackgroundControl.Attention.self, from: bytes)) == nil)
         }
+    }
+
+    private static func verifyPermissionRecovery() throws {
+        let identity = DesktopIdentity(instanceKey: desktopDigest("fixture"), incarnation: UUID().uuidString)
+        let command = DesktopRequest(path: "/api/command", body: ["kind": "decide_permission", "operation_id": "op",
+            "request_id": "a", "expected_revision": 1, "decision": "deny", "reason": "private"])
+        let client = NativeClient(identity: identity) { _, _ in preconditionFailure() }
+        let conflict: J = ["error": "refused", "operation_id": "op", "outcome_unknown": false]
+        let cases: [(J, J, Bool)] = [(409, conflict, true), (422, ["error": "invalid"], true), (422, conflict, false),
+            (409, ["error": "refused", "operation_id": "op"], false), (409, ["error": "refused"], false)]
+        for (status, body, refused) in cases {
+            let reply: J = ["status": status, "body": body, "instance_key": .string(identity.instanceKey),
+                            "incarnation": .string(identity.incarnation)]
+            do {
+                _ = try client.decode(JSONEncoder().encode(reply), for: command)
+                preconditionFailure()
+            } catch DesktopError.refused(false) { precondition(refused) }
+            catch DesktopError.uncertain { precondition(!refused) }
+        }
+        var session: J = ["id": "s", "role": "manager", "role_generation_id": "g", "task_id": "t", "attempt_id": "x",
+            "provider": "codex", "launch": ["cwd": "/work", "provider": "codex"], "native_session_id": "n",
+            "status": "running", "generation_status": "running", "has_newer_generation": false, "transcript_epoch": "e",
+            "permission_coverage": ["transcript_epoch": "e", "actionable_count": 1, "pending_delivery_count": 0, "unverified_ids": []]]
+        let row: J = ["id": "a", "session_id": "s", "task_id": "t", "project_id": "p", "attempt_id": "x",
+            "role_generation_id": "g", "native_session_id": "n", "actor": "manager", "provider": "codex", "tool_name": "tool",
+            "revision": 1, "deadline_at": "2099-01-01T00:00:00Z", "native_resolution": .null, "state": "pending",
+            "actionable": true, "delivery_state": "not_reserved"]
+        let task: J = ["id": "t", "project_id": "p", "active_attempt": ["id": "x"], "version": 1]
+        var state: J = ["projects": [["id": "p", "repository_path": "/work"]], "tasks": [task], "revision": "7",
+            "incarnation": .string(identity.incarnation), "active_sessions": [session], "permission_requests": [row]]
+        let saved = try SavedMutation(identity: identity, revision: "7", projectID: "", taskID: "", request: command,
+                                      title: "private", detail: "private", snapshot: state)
+        let bytes = try JSONEncoder().encode(saved)
+        let decoded = try JSONDecoder().decode(SavedMutation.self, from: bytes)
+        precondition(decoded == saved && decoded.request == nil && decoded.permissionInspection?.request == "a")
+        var record = try JSONDecoder().decode(J.self, from: bytes).fields
+        let legacy = try JSONEncoder().encode(record.filter { $0.key != "ticketReview" })
+        guard try JSONDecoder().decode(SavedMutation.self, from: legacy).permissionInspection == nil else { preconditionFailure() }
+        record["paneGeneration"] = "other"
+        precondition((try? JSONDecoder().decode(SavedMutation.self, from: JSONEncoder().encode(record))) == nil)
+        session["permission_coverage"]["pending_delivery_count"] = 201
+        state["active_sessions"] = [session]
+        precondition(PermissionCoverage(session: session, in: state)?.outstanding == .multiple)
+        session["transcript_epoch"] = "new"
+        state["active_sessions"] = [session]
+        precondition(state.permissionOwner(row) == nil)
+        let first: J = ["id": "a", "target": ["project_id": "p", "task_id": "t", "request_id": "a"]]
+        let second: J = ["id": "b", "target": ["project_id": "p", "task_id": "t", "request_id": "b"]]
+        state["attention"] = [first, second]
+        let index = WorkspaceIndex(state)
+        precondition(index.attentionCounts["p"] == 2)
+        let marker = AwayMarker(index.tickets, date: Date())
+        state["attention"] = [second, first]
+        precondition(marker.changes(WorkspaceIndex(state).tickets).isEmpty)
+        state["attention"] = [second]
+        precondition(marker.changes(WorkspaceIndex(state).tickets).count == 1)
     }
 
     private static func verifyReleaseHold() {
@@ -371,6 +431,11 @@ struct BackgroundFixture {
                                                entries: current.entries + [second])
         var active = pending
         precondition(active.consume(pair, enabled: true) == .unchanged)
+        var stalled = pending
+        guard case .deliver(let later) = stalled.consume(pair, enabled: true, now: first.updated.addingTimeInterval(30)),
+              later.episode == secondKey, !stalled.complete(first, accepted: true),
+              stalled.complete(later, accepted: true) else { preconditionFailure() }
+        precondition(stalled.consume(pair, enabled: true) == .unchanged)
         precondition(active.ledger.entries[secondKey] == nil)
         precondition(active.complete(first, accepted: true))
         precondition(active.ledger.entries[first.episode]?.state == .accepted)
@@ -451,15 +516,20 @@ struct BackgroundFixture {
         precondition(interrupted.gap())
         precondition(interrupted.consume(pair, enabled: true) == .save)
         precondition(interrupted.ledger.entries[secondKey]?.state == .baseline)
+        interrupted = afterFirst
         precondition(interrupted.accept(boot: pair.incarnation, revision: "8"))
         let unavailable = BackgroundControl.Attention(instance_key: pair.instance_key, incarnation: pair.incarnation,
                                                       revision: "0", count: 0, state: "unavailable", entries: [])
         precondition(interrupted.consume(unavailable, enabled: true) == .unavailable)
         precondition(interrupted.consume(pair, enabled: true) == .stale)
-        precondition(interrupted.ledger.needsBaseline)
+        precondition(!interrupted.ledger.needsBaseline)
         let recovered = BackgroundControl.Attention(instance_key: pair.instance_key, incarnation: pair.incarnation,
-                                                    revision: "8", count: 0, state: "complete", entries: [])
-        precondition(interrupted.consume(recovered, enabled: true) == .save)
+                                                    revision: "8", count: 2, state: "complete", entries: pair.entries)
+        precondition(interrupted.consume(recovered, enabled: nil) == .unchanged)
+        precondition(interrupted.ledger.entries[secondKey] == nil)
+        guard case .deliver(let attempt) = interrupted.consume(recovered, enabled: true),
+              attempt.episode == secondKey, interrupted.complete(attempt, accepted: true) else { preconditionFailure() }
+        precondition(interrupted.consume(recovered, enabled: true) == .unchanged)
         precondition(!interrupted.ledger.needsBaseline)
     }
 }

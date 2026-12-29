@@ -157,9 +157,15 @@ pub fn expire_prior_boot(store: &Store, service_boot_id: &str) -> Result<usize> 
     Ok(changed)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct DecisionRefused(&'static str);
+
 pub fn validate_request_boot(store: &Store, request_id: &str, service_boot_id: &str) -> Result<()> {
     if !request_matches_boot(store, request_id, service_boot_id)? {
-        bail!("permission request belongs to a prior service boot or is unknown")
+        bail!(DecisionRefused(
+            "permission request belongs to a prior service boot or is unknown"
+        ))
     }
     Ok(())
 }
@@ -3168,7 +3174,9 @@ fn require_current_invocation(store: &Store, tx: &Transaction<'_>, request: &str
     )?;
     anyhow::ensure!(
         permission_invocation(tx, &actor, None, &current, &profile)? == binding,
-        "The session or task changed before this approval was saved. Refresh and check the request."
+        DecisionRefused(
+            "The session or task changed before this approval was saved. Refresh and check the request."
+        )
     );
     Ok(())
 }
@@ -3197,7 +3205,7 @@ fn require_approval_authority(
             && row.state == "not_reserved"
             && row.behavior.is_none()
             && row.revision == revision,
-        "Permission request changed before approval"
+        DecisionRefused("Permission request changed before approval")
     );
     let deadline = chrono::DateTime::parse_from_rfc3339(&row.deadline)
         .map_err(|_| anyhow!("Invalid permission deadline"))?
@@ -3210,7 +3218,10 @@ fn require_approval_authority(
         Some(call) => call.authorize_approval(deadline),
         None => Utc::now() < deadline,
     };
-    anyhow::ensure!(current, "Permission request ended before approval");
+    anyhow::ensure!(
+        current,
+        DecisionRefused("Permission request ended before approval")
+    );
     Ok(())
 }
 
@@ -3409,10 +3420,14 @@ fn apply_decision(
         |row| row.get(0),
     )?;
     if held {
-        bail!("permission decisions are disabled by the database restore hold")
+        bail!(DecisionRefused(
+            "permission decisions are disabled by the database restore hold"
+        ))
     }
     if reason.len() > 8192 {
-        bail!("permission decision reason is limited to 8192 characters")
+        bail!(DecisionRefused(
+            "permission decision reason is limited to 8192 characters"
+        ))
     }
     let natively_resolved: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM permission_native_resolutions WHERE permission_request_id=?1)",
@@ -3420,7 +3435,9 @@ fn apply_decision(
         |row| row.get(0),
     )?;
     if natively_resolved {
-        bail!("the agent's own prompt for this permission request was already answered in its terminal; no decision was recorded")
+        bail!(DecisionRefused(
+            "the agent's own prompt for this permission request was already answered in its terminal; no decision was recorded"
+        ))
     }
     let now = Utc::now().to_rfc3339();
     let (
@@ -3492,11 +3509,11 @@ fn apply_decision(
             },
         )
         .optional()?
-        .ok_or_else(|| {
-            anyhow!("permission request is stale, non-actionable, or already decided")
-        })?;
+        .ok_or(DecisionRefused(
+            "permission request is stale, non-actionable, or already decided",
+        ))?;
     if deadline <= now {
-        bail!("permission request deadline elapsed")
+        bail!(DecisionRefused("permission request deadline elapsed"))
     }
     let writer = role == "implementer" || (role == "single_agent" && transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM execution_bindings eb
@@ -3520,10 +3537,14 @@ fn apply_decision(
                 &exact_input,
             )?
         {
-            bail!("This is not the exact read-only role report, context request, directory listing, check selection or conformance submission authorized for one-time review.")
+            bail!(DecisionRefused(
+                "This is not the exact read-only role report, context request, directory listing, check selection or conformance submission authorized for one-time review."
+            ))
         }
         if decision == PermissionDecision::AlwaysApprove {
-            bail!("this request has no safely reusable command family; role commands support Approve once only")
+            bail!(DecisionRefused(
+                "this request has no safely reusable command family; role commands support Approve once only"
+            ))
         }
     }
     if decision != PermissionDecision::Deny {
@@ -3542,18 +3563,19 @@ fn apply_decision(
     };
     let mut rule_id = None;
     if decision == PermissionDecision::AlwaysApprove {
-        let lifetime = lifetime
-            .ok_or_else(|| anyhow!("Always approve requires Session or Project lifetime"))?;
-        let family: FamilyCandidate = serde_json::from_str(
-            family_json
-                .as_deref()
-                .ok_or_else(|| anyhow!("this request has no safely reusable command family"))?,
-        )?;
+        let lifetime = lifetime.ok_or(DecisionRefused(
+            "Always approve requires Session or Project lifetime",
+        ))?;
+        let family: FamilyCandidate = serde_json::from_str(family_json.as_deref().ok_or(
+            DecisionRefused("this request has no safely reusable command family"),
+        )?)?;
         if family.registered_root != canonical_text(Path::new(&registered_root))?
             || family.repository_identity != identity
             || family.worktree_path != canonical_text(Path::new(&worktree))?
         {
-            bail!("permission scope preview no longer matches the registered project or worktree")
+            bail!(DecisionRefused(
+                "permission scope preview no longer matches the registered project or worktree"
+            ))
         }
         let current = RequestContext {
             native_session_id: native.clone(),
@@ -3563,7 +3585,9 @@ fn apply_decision(
             policy_fingerprint: policy.clone(),
         };
         if !project_scope_current(transaction, &project, &attempt, &current, &family)? {
-            bail!("permission command family or managed-worktree identity changed before approval")
+            bail!(DecisionRefused(
+                "permission command family or managed-worktree identity changed before approval"
+            ))
         }
         // Only the workflow owns the later ApprovalCommit::prepare boundary.
         if matches!(boundary, DecisionBoundary::Caller) {
@@ -3599,7 +3623,7 @@ fn apply_decision(
         )?;
         rule_id = Some(id);
     } else if lifetime.is_some() {
-        bail!("lifetime applies only to Always approve")
+        bail!(DecisionRefused("lifetime applies only to Always approve"))
     }
     if decision == PermissionDecision::ApproveOnce {
         require_approval_authority(
@@ -3627,7 +3651,9 @@ fn apply_decision(
         ],
     )? != 1
     {
-        bail!("permission request changed while the decision was applied")
+        bail!(DecisionRefused(
+            "permission request changed while the decision was applied"
+        ))
     }
     Ok(OperationResult {
         operation_id: operation_id.to_owned(),
@@ -3671,20 +3697,239 @@ pub fn revoke_rule(
     })
 }
 
+#[derive(Serialize)]
+pub(crate) struct PermissionScope<'a> {
+    pub session_id: &'a str,
+    pub project_id: &'a str,
+    pub live: bool,
+    pub runtime_task_matches: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct PermissionCoverage {
+    transcript_epoch: String,
+    pub actionable_count: Option<i64>,
+    pub pending_delivery_count: Option<i64>,
+    unverified_ids: Vec<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct PermissionSelection {
+    ids: Vec<String>,
+    pub coverage: std::collections::HashMap<String, PermissionCoverage>,
+    pub verified_decisions: std::collections::HashSet<String>,
+}
+
+// Only the detailed desktop snapshot supplies these projected owners. A
+// session kept for history or recovery does not establish a current run.
+pub(crate) fn select_permissions(
+    connection: &Connection,
+    scopes: &[PermissionScope<'_>],
+) -> Result<PermissionSelection> {
+    let sql = format!(
+        "WITH runs AS MATERIALIZED (
+           SELECT s.id,s.role_generation_id,s.transcript_epoch,s.resume_count,s.native_session_id,
+                  s.provider,s.schedule_occurrence_id,s.schedule_authorization_id,g.role,
+                  a.id AS attempt_id,t.id AS task_id,t.project_id,a.setup_operation_id IS NOT NULL AS setup,
+                  json_extract(owner.value,'$.runtime_task_matches') AS runtime_task_matches,
+                  json_extract(owner.value,'$.live') AND g.provider=s.provider
+                    AND t.project_id=json_extract(owner.value,'$.project_id')
+                    AND CASE
+                      WHEN g.role IN ('single_agent','single_agent_reviewer') THEN EXISTS(
+                        SELECT 1 FROM execution_bindings e WHERE e.role_generation_id=g.id
+                          AND e.attempt_id=a.id AND e.actor=g.role AND e.slot_key=g.role)
+                      WHEN g.role='implementer' AND g.lane_id!='default' THEN EXISTS(
+                        SELECT 1 FROM lane_generations l JOIN implementation_lanes i ON i.id=l.lane_id
+                        WHERE l.lane_id=g.lane_id AND i.attempt_id=a.id AND l.effective_generation_id=g.id)
+                      ELSE EXISTS(SELECT 1 FROM role_settings rs WHERE rs.task_id=t.id AND rs.role=g.role
+                        AND rs.revision=g.config_revision AND rs.effective_generation_id=g.id)
+                    END AS live
+           FROM json_each(?1) owner JOIN sessions s ON s.id=json_extract(owner.value,'$.session_id')
+           JOIN role_generations g ON g.id=s.role_generation_id
+           JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+           WHERE NOT EXISTS(SELECT 1 FROM sessions later
+               WHERE later.role_generation_id=g.id AND later.rowid>s.rowid)
+         ), resumes AS (
+           SELECT r.id,i.prior_transcript_epoch,i.transcript_epoch,i.state
+           FROM runs r JOIN resume_invocations current ON current.session_id=r.id
+             AND current.resume_ordinal=r.resume_count AND current.transcript_epoch=r.transcript_epoch
+             AND current.state='running'
+           JOIN resume_invocations i ON i.session_id=r.id AND i.resume_ordinal BETWEEN 1 AND r.resume_count
+         ), prior_epochs AS (
+           SELECT id,prior_transcript_epoch AS epoch FROM resumes
+           UNION
+           SELECT id,transcript_epoch FROM resumes WHERE state='exited'
+         ), origins AS MATERIALIZED (
+           SELECT pr.id,CASE WHEN count(*)!=1 OR NOT json_valid(a.detail_json) THEN NULL
+             WHEN a.actor_kind='hook' AND a.actor_id=r.role_generation_id
+               AND a.operation_id=pr.hook_invocation_nonce AND length(trim(a.operation_id))>0
+               AND pr.project_id=r.project_id AND pr.role=r.role AND pr.provider=r.provider
+               AND json_type(a.detail_json)='object'
+               AND (SELECT count(*)=count(DISTINCT key) FROM json_each(a.detail_json))
+               AND json_type(a.detail_json,'$.transcript_epoch')='text'
+               AND length(trim(json_extract(a.detail_json,'$.transcript_epoch')))>0
+               AND json_type(a.detail_json,'$.role_generation_id')='text'
+               AND json_extract(a.detail_json,'$.role_generation_id')=pr.role_generation_id
+               AND json_type(a.detail_json,'$.provider')='text'
+               AND json_extract(a.detail_json,'$.provider')=pr.provider
+               AND json_type(a.detail_json,'$.role')='text'
+               AND json_extract(a.detail_json,'$.role')=pr.role
+               AND json_type(a.detail_json,'$.tool_name')='text'
+               AND json_extract(a.detail_json,'$.tool_name')=pr.tool_name
+               AND json_type(a.detail_json,'$.input_digest')='text'
+               AND json_extract(a.detail_json,'$.input_digest')=pr.input_digest AND length(pr.input_digest)>0
+               AND json_extract(a.detail_json,'$.occurrence_id') IS r.schedule_occurrence_id
+               AND json_extract(a.detail_json,'$.authorization_id') IS r.schedule_authorization_id
+               AND json_type(a.detail_json,'$.request_hook_event_id') IN ('text','null')
+               AND CASE a.event_code
+                 WHEN 'permission.requested' THEN pr.state!='policy_denied'
+                   AND json_extract(a.detail_json,'$.origin') IN ('owned','synchronous')
+                   AND json_type(a.detail_json,'$.invocation_binding')='text'
+                   AND length(json_extract(a.detail_json,'$.invocation_binding'))=64
+                   AND json_extract(a.detail_json,'$.invocation_binding') NOT GLOB '*[^0-9a-f]*'
+                   AND json_extract(a.detail_json,'$.request_hook_event_id') IS link.hook_event_id
+                   AND (link.hook_event_id IS NULL OR h.event_name='PermissionRequest')
+                 WHEN 'permission.policy_denied' THEN pr.state='policy_denied'
+                   AND json_type(a.detail_json,'$.origin') IS NULL
+                   AND json_type(a.detail_json,'$.invocation_binding')='null'
+                   AND link.hook_event_id IS NULL
+                   AND (json_type(a.detail_json,'$.request_hook_event_id')='null' OR h.event_name='UntrustedNativeEvent')
+               END
+             THEN json_extract(a.detail_json,'$.transcript_epoch') END AS epoch
+           FROM runs r JOIN permission_requests pr ON pr.session_id=r.id
+             AND pr.role_generation_id=r.role_generation_id AND pr.task_id=r.task_id AND pr.attempt_id=r.attempt_id
+           JOIN audit_events a ON a.entity_kind='permission_request' AND a.entity_id=pr.id
+             AND a.event_code IN ('permission.requested','permission.policy_denied')
+           LEFT JOIN permission_request_hooks link ON link.permission_request_id=pr.id
+           LEFT JOIN hook_events h ON h.id=CASE WHEN json_valid(a.detail_json)
+               THEN json_extract(a.detail_json,'$.request_hook_event_id') END
+             AND h.session_id=r.id AND h.role_generation_id=r.role_generation_id AND h.provider=r.provider
+           GROUP BY pr.id
+         ), candidates AS MATERIALIZED (
+           SELECT pr.id,pr.created_at,r.id AS session_id,r.setup,r.live,{actionable} AS decision,
+                  pr.state!='pending' AND native.permission_request_id IS NULL
+                    AND pr.delivery_state IN ('not_reserved','reserved','unknown','deny_required') AS delivery,
+                  r.live AND o.epoch IS r.transcript_epoch AND (pr.state!='pending'
+                    OR (r.runtime_task_matches AND length(trim(pr.native_session_id))>0
+                        AND pr.native_session_id IS r.native_session_id)) AS verified
+           FROM runs r JOIN permission_requests pr ON pr.session_id=r.id
+             AND pr.role_generation_id=r.role_generation_id AND pr.task_id=r.task_id AND pr.attempt_id=r.attempt_id
+           LEFT JOIN origins o ON o.id=pr.id
+           LEFT JOIN permission_native_resolutions native ON native.permission_request_id=pr.id
+           LEFT JOIN prior_epochs old ON old.id=r.id AND old.epoch=o.epoch AND old.epoch!=r.transcript_epoch
+           WHERE old.id IS NULL
+         ), decisions AS (
+           SELECT id,session_id,verified,created_at FROM candidates WHERE decision
+           UNION ALL
+           SELECT pr.id,NULL,0,pr.created_at FROM permission_requests pr
+           WHERE {actionable} AND pr.id IN (SELECT source_id FROM attention_observations
+             WHERE state='open' AND kind='permission_on_exited_session')
+             AND pr.session_id NOT IN (SELECT id FROM runs)
+           ORDER BY created_at DESC,id DESC LIMIT 2049
+         ), pending AS (
+           SELECT id,session_id,verified,created_at,
+             row_number() OVER (PARTITION BY session_id ORDER BY created_at DESC,id DESC)<=1+setup AS required
+           FROM candidates WHERE delivery AND live
+         ), receipts AS (
+           SELECT id,session_id,verified,created_at,CASE WHEN required THEN 0 ELSE 1 END AS priority FROM pending
+           UNION ALL
+           SELECT id,session_id,verified,created_at,2 FROM candidates
+           WHERE NOT decision AND (NOT live OR (NOT delivery AND verified))
+           UNION ALL
+           SELECT pr.id,NULL,0,pr.created_at,2 FROM permission_requests pr
+           WHERE pr.session_id NOT IN (SELECT id FROM runs) AND NOT {actionable}
+           ORDER BY priority,created_at DESC,id DESC LIMIT 200
+         ), totals AS (
+           SELECT r.id,r.transcript_epoch,
+             CASE WHEN count(*) FILTER (WHERE c.decision AND NOT c.verified)=0
+                  THEN count(*) FILTER (WHERE c.decision) END AS decisions,
+             CASE WHEN count(*) FILTER (WHERE c.delivery AND NOT c.verified)=0
+                  THEN count(*) FILTER (WHERE c.delivery) END AS deliveries
+           FROM runs r LEFT JOIN candidates c ON c.session_id=r.id WHERE r.live GROUP BY r.id
+         )
+         SELECT 0 AS section,id,transcript_epoch,decisions,deliveries,NULL AS priority,NULL AS created_at FROM totals
+         UNION ALL SELECT 1,id,session_id,verified,NULL,0,created_at FROM decisions
+         UNION ALL SELECT 2,id,session_id,verified,(SELECT count(*) FROM pending WHERE required),priority,created_at FROM receipts
+         ORDER BY section,priority,created_at DESC,id DESC",
+        actionable = ACTIONABLE_REQUEST_SQL,
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let mut rows = statement.query([serde_json::to_string(scopes)?])?;
+    let mut selection = PermissionSelection::default();
+    while let Some(row) = rows.next()? {
+        let section: i64 = row.get(0)?;
+        let id: String = row.get(1)?;
+        if section == 0 {
+            selection.coverage.insert(
+                id,
+                PermissionCoverage {
+                    transcript_epoch: row.get(2)?,
+                    actionable_count: row.get(3)?,
+                    pending_delivery_count: row.get(4)?,
+                    unverified_ids: Vec::new(),
+                },
+            );
+            continue;
+        }
+        if section == 1 {
+            anyhow::ensure!(
+                selection.ids.len() < 2048,
+                "Too many open permission requests to show safely. Refresh after some close."
+            );
+        } else {
+            anyhow::ensure!(
+                row.get::<_, i64>(4)? <= 200,
+                "Too many sessions have pending answers to show safely. Refresh after delivery."
+            );
+        }
+        if !row.get::<_, bool>(3)? {
+            let run: Option<String> = row.get(2)?;
+            if let Some(coverage) = run.and_then(|run| selection.coverage.get_mut(&run)) {
+                coverage.unverified_ids.push(id.clone());
+            }
+        } else if section == 1 {
+            selection.verified_decisions.insert(id.clone());
+        }
+        selection.ids.push(id);
+    }
+    Ok(selection)
+}
+
 pub fn state_rows(
     connection: &Connection,
 ) -> Result<(Vec<PermissionRequestDto>, Vec<PermissionRuleDto>)> {
+    selected_state_rows(connection, None)
+}
+
+pub(crate) fn selected_state_rows(
+    connection: &Connection,
+    selection: Option<&PermissionSelection>,
+) -> Result<(Vec<PermissionRequestDto>, Vec<PermissionRuleDto>)> {
     let requests = {
-        let mut statement = connection.prepare(
+        let (source, order) = if selection.is_some() {
+            (
+                "json_each(?1) picked CROSS JOIN permission_requests pr ON pr.id=picked.value",
+                "picked.key",
+            )
+        } else {
+            (
+                "permission_requests pr",
+                "CASE WHEN pr.state='pending' AND native.permission_request_id IS NULL THEN 0 ELSE 1 END,
+                 pr.created_at DESC LIMIT 200",
+            )
+        };
+        let mut statement = connection.prepare(&format!(
             "SELECT pr.id,pr.project_id,pr.task_id,pr.attempt_id,pr.session_id,pr.role_generation_id,pr.role,pr.provider,pr.native_session_id,pr.tool_name,pr.input_json,pr.requested_access_json,pr.reason,pr.command_display,pr.family_json,pr.family_unavailable_reason,pr.created_at,pr.deadline_at,pr.state,pr.revision,pr.decision_kind,pr.decision_actor,pr.decision_reason,pr.decided_at,pr.matching_rule_id,pr.delivery_state,pr.delivery_reserved_at,pr.reserved_behavior,pr.delivered_at,pr.delivery_unknown_at,pr.delivery_reason,pr.consumed_at,
                     link.hook_event_id IS NOT NULL,native.resolution_kind,native.resolving_hook_event_id,native.tool_use_id,native.observed_at
-             FROM permission_requests pr
+             FROM {source}
              LEFT JOIN permission_request_hooks link ON link.permission_request_id=pr.id
              LEFT JOIN permission_native_resolutions native ON native.permission_request_id=pr.id
-             ORDER BY CASE WHEN pr.state='pending' AND native.permission_request_id IS NULL THEN 0 ELSE 1 END,
-                      pr.created_at DESC LIMIT 200",
-        )?;
-        let rows = statement.query_map([], |row| {
+             ORDER BY {order}"
+        ))?;
+        let ids = selection
+            .map(|s| serde_json::to_string(&s.ids))
+            .transpose()?;
+        let rows = statement.query_map(rusqlite::params_from_iter(ids), |row| {
             let role: String = row.get(6)?;
             let provider: String = row.get(7)?;
             let family: Option<String> = row.get(14)?;

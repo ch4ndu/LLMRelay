@@ -56,15 +56,26 @@ struct WorkspaceIndex {
         let attempts = Dictionary(grouping: sessions, by: { $0["attempt_id"].text })
         let decisions = Dictionary(grouping: state["decisions"].items, by: { $0["subject"]["task_id"].text })
         let items = state["attention"].items
-        let actions = Dictionary(grouping: items.filter { !$0.isAutomaticWait }, by: { $0["target"]["task_id"].text })
         let starts = Dictionary(grouping: state["start_requests"].items, by: { $0["task_id"].text })
         let ends = Dictionary(grouping: state["task_end"].items, by: { $0["task_id"].text })
         // Keep the provider’s disposable test out of the user's queue. Its
         // permission requests remain visible in notices and session controls.
         let probes = state.agentCheckTaskIDs
         let rows = state["tasks"].items.filter { !$0["archived"].flag && !probes.contains($0.id) }
-        let ids = Set(rows.map(\.id))
-        notices = items.filter { !ids.contains($0["target"]["task_id"].text) }
+        let tasks = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var actions = [String: [J]]()
+        var other = [J]()
+        for item in items {
+            let target = item["target"]
+            guard let task = tasks[target["task_id"].text], task["project_id"] == target["project_id"],
+                  projects[task["project_id"].text] != nil else {
+                other.append(item)
+                continue
+            }
+            if item.isAutomaticWait || (item["action"]["kind"] == "review_plan" && task.automaticTaskStep != nil) { continue }
+            actions[task.id, default: []].append(item)
+        }
+        notices = other
         let access = projects.mapValues { TeamAccess(state: state, project: $0) }
         self.access = access
         let deliveries = Dictionary(grouping: state["deliveries"].items, by: { $0["target"]["task_id"].text })
@@ -81,6 +92,7 @@ struct WorkspaceIndex {
             let wait = blocker["code"] == decision["reason_code"] && blocker["message"].present ? blocker["message"].text : nil
             return WorkspaceTicket(task: task, project: project,
                                    sessions: related, action: actions[task.id]?.first ?? .null,
+                                   attentionItems: actions[task.id] ?? [],
                                    draftDecision: evidence.first { $0["reason_code"] == "task.backlog_readiness" } ?? .null,
                                    access: access[task["project_id"].text], waitReason: wait,
                                    start: starts[task.id]?.first ?? .null,
@@ -90,10 +102,17 @@ struct WorkspaceIndex {
         }
         byProject = Dictionary(grouping: tickets, by: { $0.project.id })
         runningProjects = Set(tickets.filter { $0.liveCount > 0 }.map { $0.project.id })
-        let attention = tickets.filter { $0.lane == .attention }.map { $0.project.id }
-            + notices.map { $0["target"]["project_id"].text }
-        var counts = attention.reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
-        counts[""] = attention.count
+        var counts = [String: Int]()
+        for ticket in tickets where ticket.attentionCount > 0 {
+            counts[ticket.project.id, default: 0] += ticket.attentionCount
+        }
+        for notice in notices {
+            let target = notice["target"]
+            let owner = target["kind"] == "permission_request"
+                ? state.permissionOwner(state.row("permission_requests", target["request_id"].text)) : nil
+            counts[owner?.project.id ?? target["project_id"].text, default: 0] += 1
+        }
+        counts[""] = counts.values.reduce(0, +)
         attentionCounts = counts
     }
 }
@@ -102,6 +121,8 @@ struct WorkspaceTicket: Identifiable {
     let task: J
     let project: J
     let sessions: [J]
+    let attentionItems: [J]
+    var attentionCount: Int { max(attentionItems.count, lane == .attention ? 1 : 0) }
     let targetNotice: J
     let parked: Bool
     let lane: TicketLane
@@ -164,7 +185,7 @@ struct WorkspaceTicket: Identifiable {
         }
     }
 
-    init(task: J, project: J, sessions: [J], action: J, draftDecision: J = .null, access: TeamAccess? = nil,
+    init(task: J, project: J, sessions: [J], action: J, attentionItems: [J] = [], draftDecision: J = .null, access: TeamAccess? = nil,
          waitReason: String? = nil, start: J = .null, end: TaskEnd? = nil, deliveries: [J] = [], parked: Bool = false,
          targetNotice: J = .null) {
         self.targetNotice = targetNotice
@@ -172,6 +193,7 @@ struct WorkspaceTicket: Identifiable {
         self.task = task
         self.project = project
         self.sessions = sessions
+        self.attentionItems = attentionItems
         let classification = Self.classify(task, project, action, sessions, draftDecision, access, targetNotice)
         if let end, end.hasIntent {
             lane = end.phase == .stopping ? .running : end.phase == .ended ? .done : .attention

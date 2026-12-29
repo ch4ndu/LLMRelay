@@ -29,6 +29,7 @@ final class BackgroundControl {
 
         fileprivate func validate() throws {
             guard entries.count <= 100, count >= entries.count,
+                  Set(entries.map(\.attention_id)).count == entries.count,
                   (state == "complete" && count == entries.count)
                     || (state == "truncated" && count > entries.count)
                     || (state == "unavailable" && count == 0 && revision == "0")
@@ -409,10 +410,11 @@ private extension BackgroundControl {
                 guard envelope == ["ok": true, "result": .object([:]), "error": .null] else { throw Failure.invalid }
                 return payload
             }
-            struct Rejection: Decodable { let ok: Bool; let error: String }
-            let failure = try JSONDecoder().decode(Rejection.self, from: frame)
-            guard !failure.ok else { throw Failure.invalid }
-            switch failure.error {
+            let failure = try JSONDecoder().decode(J.self, from: frame)
+            guard case .string(let error) = failure["error"],
+                  !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  failure == ["ok": false, "result": .null, "error": .string(error)] else { throw Failure.invalid }
+            switch error {
             case "malformed control request" where operation == .workspace: throw Failure.incompatible
             case "This request requires native_companion_v1 negotiation": throw Failure.protocolRefused
             case "This workspace is too large to load. Open Diagnostics and check the service data size." where operation == .workspace:

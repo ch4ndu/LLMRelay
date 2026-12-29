@@ -7592,31 +7592,69 @@ fn recorded_report_helper(launch: &str) -> Option<std::path::PathBuf> {
     .then(|| helper.into())
 }
 
-fn redact_historical_report(
-    request: &mut PermissionRequestDto,
-    session: &mut rusqlite::Statement<'_>,
-    fallback: Option<&std::path::Path>,
+fn redact_historical_reports(
+    connection: &Connection,
+    requests: &mut [PermissionRequestDto],
+    detailed: bool,
 ) -> Result<()> {
-    if request.actionable
-        || (request.state == "pending" && request.native_resolution.is_none())
-        || request.provider != crate::domain::Provider::Claude
-        || request.tool_name != "Bash"
-    {
+    let candidates = requests.iter_mut().filter(|request| {
+        !request.actionable
+            && (request.state != "pending" || request.native_resolution.is_some())
+            && request.provider == crate::domain::Provider::Claude
+            && request.tool_name == "Bash"
+    });
+    let fallback = std::env::current_exe().ok();
+    if detailed {
+        let candidates = candidates.collect::<Vec<_>>();
+        let ids = candidates
+            .iter()
+            .map(|r| &r.session_id)
+            .collect::<HashSet<_>>();
+        let mut statement = connection.prepare(
+            "SELECT id,role_generation_id,launch_config_json FROM sessions
+             WHERE id IN (SELECT value FROM json_each(?1)) AND provider='claude'
+               AND role_generation_id IS NOT NULL AND json_valid(launch_config_json)",
+        )?;
+        let mut rows = statement.query([serde_json::to_string(&ids)?])?;
+        let mut helpers = HashMap::new();
+        while let Some(row) = rows.next()? {
+            if let Some(path) = recorded_report_helper(&row.get::<_, String>(2)?) {
+                helpers.insert(row.get::<_, String>(0)?, (row.get::<_, String>(1)?, path));
+            }
+        }
+        for request in candidates {
+            let stored = helpers
+                .get(&request.session_id)
+                .filter(|(generation, _)| generation == &request.role_generation_id)
+                .map(|(_, path)| path.as_path());
+            redact_historical_report(request, stored.or(fallback.as_deref()));
+        }
         return Ok(());
     }
-    let stored = session
-        .query_row(
-            params![request.session_id, request.role_generation_id],
-            |row| {
-                Ok(row
-                    .get::<_, Option<String>>(0)?
-                    .and_then(|raw| recorded_report_helper(&raw)))
-            },
-        )
-        .optional()?
-        .flatten();
-    let Some(executable) = stored.as_deref().or(fallback) else {
-        return Ok(());
+    let mut session = connection.prepare_cached(
+        "SELECT CASE WHEN json_valid(launch_config_json) THEN launch_config_json END
+         FROM sessions WHERE id=?1 AND role_generation_id=?2 AND provider='claude'",
+    )?;
+    for request in candidates {
+        let stored = session
+            .query_row(
+                params![request.session_id, request.role_generation_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .and_then(|raw| recorded_report_helper(&raw));
+        redact_historical_report(request, stored.as_deref().or(fallback.as_deref()));
+    }
+    Ok(())
+}
+
+fn redact_historical_report(
+    request: &mut PermissionRequestDto,
+    executable: Option<&std::path::Path>,
+) {
+    let Some(executable) = executable else {
+        return;
     };
     let is_report = |input: &serde_json::Value| {
         crate::permissions::is_direct_role_command(
@@ -7650,7 +7688,6 @@ fn redact_historical_report(
         request.input = serde_json::json!({"command":label});
         request.command_display = Some(label.into());
     }
-    Ok(())
 }
 
 pub fn state(store: &Store) -> Result<AppStateDto> {
@@ -7735,6 +7772,153 @@ fn actionable_setup_sessions(setups: &[serde_json::Value]) -> std::collections::
         }
     }
     ids
+}
+
+fn permission_scope<'a>(
+    session: &'a serde_json::Value,
+    projects: &'a [ProjectDto],
+    tasks: &'a [TaskDto],
+    setups: &'a [serde_json::Value],
+) -> Option<crate::permissions::PermissionScope<'a>> {
+    let session_id = json_text(session, "id")?;
+    if session["status"] != "running"
+        || session["generation_status"] != "running"
+        || session["has_newer_generation"] != 0
+    {
+        return None;
+    }
+    let mut runtime_task = None;
+    let (project, wire_project) = if let Some(id) = json_text(session, "setup_operation_id") {
+        let setup = setups.iter().find(|s| s["setup_operation_id"] == id)?;
+        let project = projects.iter().find(|p| setup["project_id"] == p.id)?;
+        let selected = setups.iter().find(|s| {
+            s["project_id"] == project.id
+                && s["setup_operation_id"] == project.trip["setup_operation_id"]
+        })?;
+        let serving = project.trip["readiness"] == "ready"
+            && selected["state"] != "activated"
+            && selected["supersedes_setup_operation_id"] == id
+            && setup["state"] == "activated";
+        let member = setup["sessions"]
+            .as_array()?
+            .iter()
+            .find(|s| s["id"] == session_id)?;
+        if (selected["setup_operation_id"] != id && !serving)
+            || matches!(json_text(setup, "state"), Some("aborted" | "superseded"))
+            || setup["validation_task_id"] != session["task_id"]
+            || setup["fixture_project_id"] == project.id
+            || !["attempt_id", "role", "provider", "status", "generation"]
+                .iter()
+                .all(|&key| member[key] == session[key])
+        {
+            return None;
+        }
+        if !session["runtime_admission_id"].is_null()
+            || session["validation_cell"] == "trip_runtime_probe"
+        {
+            let admission = runtime_permission_owner(session, setup, project)?;
+            runtime_task = json_text(admission, "task_id");
+        } else if session["attempt_id"] != setup["discovery_attempt_id"]
+            && session["attempt_id"] != setup["probe_attempt_id"]
+        {
+            return None;
+        }
+        (project, json_text(setup, "fixture_project_id")?)
+    } else {
+        let task = tasks.iter().find(|task| session["task_id"] == task.id)?;
+        if !session["validation_cell"].is_null() {
+            let cell = json_text(session, "validation_cell")?;
+            if task.lifecycle != "validation"
+                || !matches!(cell.as_bytes(), [b'L', b'0', b'3'..=b'9'] | b"L10")
+                || !session["setup_operation_id"].is_null()
+                || !session["setup_permit_id"].is_null()
+                || !session["runtime_admission_id"].is_null()
+            {
+                return None;
+            }
+        }
+        if task.archived
+            || matches!(task.lifecycle.as_str(), "done" | "cancelled")
+            || !(0..i64::MAX).contains(&task.version)
+            || active_attempt_id(task)? != json_text(session, "attempt_id")?
+        {
+            return None;
+        }
+        let project = projects.iter().find(|p| p.id == task.project_id)?;
+        (project, project.id.as_str())
+    };
+    let launch = &session["launch"];
+    let live = !project.repository_path.as_os_str().is_empty()
+        && !project.id.trim().is_empty()
+        && [
+            "id",
+            "task_id",
+            "attempt_id",
+            "role_generation_id",
+            "role",
+            "provider",
+            "transcript_epoch",
+        ]
+        .iter()
+        .all(|key| json_text(session, key).is_some_and(|value| !value.trim().is_empty()))
+        && launch["provider"] == session["provider"]
+        && json_text(launch, "cwd").is_some_and(|cwd| cwd.starts_with('/'))
+        && ["role", "actor"]
+            .iter()
+            .all(|&key| launch[key].is_null() || launch[key] == session["role"]);
+    Some(crate::permissions::PermissionScope {
+        session_id,
+        project_id: wire_project,
+        live,
+        runtime_task_matches: runtime_task.is_none_or(|id| {
+            tasks
+                .iter()
+                .any(|t| t.id == id && t.project_id == project.id)
+        }),
+    })
+}
+
+fn runtime_permission_owner<'a>(
+    session: &serde_json::Value,
+    setup: &'a serde_json::Value,
+    project: &ProjectDto,
+) -> Option<&'a serde_json::Value> {
+    let admission = setup["runtime_admissions"]
+        .as_array()?
+        .iter()
+        .find(|a| a["id"] == session["runtime_admission_id"])?;
+    let mut probes = admission["probes"]
+        .as_array()?
+        .iter()
+        .filter(|p| p["role"] == session["role"] || p["session_id"] == session["id"]);
+    let probe = probes.next()?;
+    let settings_match = match admission.get("task_id")? {
+        serde_json::Value::Null => probe.get("settings_revision")?.is_null(),
+        serde_json::Value::String(id) => {
+            !id.trim().is_empty() && probe["settings_revision"].is_i64()
+        }
+        _ => false,
+    };
+    (session["validation_cell"] == "trip_runtime_probe"
+        && setup["state"] == "activated"
+        && settings_match
+        && admission["project_id"] == project.id
+        && ["scope_hash", "authorized_at"]
+            .iter()
+            .all(|key| json_text(admission, key).is_some_and(|value| !value.trim().is_empty()))
+        && probes.next().is_none()
+        && probe["role"] == session["role"]
+        && probe["session_id"] == session["id"]
+        && probe["attempt_id"] == session["attempt_id"]
+        && probe["session_status"] == session["status"]
+        && probe["project_config_revision_id"] == project.trip["active_config_revision_id"]
+        && ["project_config_revision_id", "capability_key"]
+            .iter()
+            .all(|key| json_text(probe, key).is_some_and(|value| !value.trim().is_empty()))
+        && ["provider", "model", "effort"]
+            .iter()
+            .all(|&key| probe["profile"][key] == session["launch"][key]))
+    .then_some(admission)
 }
 
 pub(crate) fn state_with_chat(
@@ -7923,11 +8107,60 @@ fn project_state(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
+    let detailed = current && !poll;
+    let permission_waiting = if detailed {
+        // Filled from the verified invocation once the session owners are available.
+        "0".to_owned()
+    } else {
+        format!(
+            "EXISTS(SELECT 1 FROM permission_requests pr WHERE pr.task_id=tasks.id AND {})",
+            crate::permissions::ACTIONABLE_REQUEST_SQL
+        )
+    };
+    let task_sql = format!(
+        "SELECT id,project_id,title,description,acceptance_criteria_json,priority,manual_order,lifecycle,
+                attention,version,archived_at,role_overrides_json,legacy_json,{permission_waiting},
+                (archived_at IS NULL AND (lifecycle='done' OR (lifecycle='backlog' AND ready_at IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=tasks.id))))
+         FROM tasks WHERE id=?1"
+    );
     let mut tasks = Vec::new();
     let mut migration_actions = Vec::new();
     for id in task_ids {
-        let mut task = connection.query_row(&format!("SELECT id,project_id,title,description,acceptance_criteria_json,priority,manual_order,lifecycle,attention,version,archived_at,role_overrides_json,legacy_json,EXISTS(SELECT 1 FROM permission_requests pr WHERE pr.task_id=tasks.id AND {}),(archived_at IS NULL AND (lifecycle='done' OR (lifecycle='backlog' AND ready_at IS NULL AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=tasks.id)))) FROM tasks WHERE id=?1", crate::permissions::ACTIONABLE_REQUEST_SQL),
-            params![id], |row| Ok(TaskDto { task_access:serde_json::Value::Null,id:row.get(0)?,project_id:row.get(1)?,knowledge:serde_json::Value::Null,workspace_mode:Default::default(),title:row.get(2)?,description:row.get(3)?,acceptance_criteria:serde_json::from_str(&row.get::<_,String>(4)?).unwrap_or_default(),priority:row.get(5)?,manual_order:row.get(6)?,lifecycle:row.get(7)?,attention:row.get(8)?,version:row.get(9)?,archived:row.get::<_,Option<String>>(10)?.is_some(),can_archive:row.get(14)?,draft_deletion:None,recipe_provenance:None,role_overrides:parse(row.get(11)?),legacy:parse(row.get(12)?),permission_waiting:row.get(13)?,dependencies:vec![],active_attempt:None,role_settings:vec![],reviews:vec![],snapshots:vec![],review_budgets:vec![],progress:None,observed_usage:None,workflow:None }))?;
+        let mut task = connection.query_row(&task_sql, params![id], |row| {
+            Ok(TaskDto {
+                task_access: serde_json::Value::Null,
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                knowledge: serde_json::Value::Null,
+                workspace_mode: Default::default(),
+                title: row.get(2)?,
+                description: row.get(3)?,
+                acceptance_criteria: serde_json::from_str(&row.get::<_, String>(4)?)
+                    .unwrap_or_default(),
+                priority: row.get(5)?,
+                manual_order: row.get(6)?,
+                lifecycle: row.get(7)?,
+                attention: row.get(8)?,
+                version: row.get(9)?,
+                archived: row.get::<_, Option<String>>(10)?.is_some(),
+                can_archive: row.get(14)?,
+                draft_deletion: None,
+                recipe_provenance: None,
+                role_overrides: parse(row.get(11)?),
+                legacy: parse(row.get(12)?),
+                permission_waiting: row.get(13)?,
+                dependencies: vec![],
+                active_attempt: None,
+                role_settings: vec![],
+                reviews: vec![],
+                snapshots: vec![],
+                review_budgets: vec![],
+                progress: None,
+                observed_usage: None,
+                workflow: None,
+            })
+        })?;
         if task.lifecycle == "backlog" {
             let reason = draft_deletion_blocker(&connection, &id)?;
             task.draft_deletion = Some(crate::domain::DraftDeletion {
@@ -8691,12 +8924,18 @@ fn project_state(
             record["retry_prerequisite"] = serde_json::json!(cause);
         }
     }
-    let history = json_rows_no_param(&connection,
+    let detail = if detailed {
+        "CASE WHEN entity_kind='permission_request' AND event_code IN ('permission.requested','permission.policy_denied')
+               AND NOT json_valid(detail_json) THEN NULL ELSE json(detail_json) END"
+    } else {
+        "json(detail_json)"
+    };
+    let history = json_rows_no_param(&connection, &format!(
         "SELECT json_object('id',id,'operation_id',operation_id,'actor_kind',actor_kind,'actor_id',actor_id,
             'event_code',event_code,'entity_kind',entity_kind,'entity_id',entity_id,'old_version',old_version,
-            'new_version',new_version,'detail',json(detail_json),'created_at',created_at)
+            'new_version',new_version,'detail',{detail},'created_at',created_at)
          FROM (SELECT * FROM audit_events ORDER BY created_at DESC,id DESC LIMIT 500)
-         ORDER BY created_at DESC,id DESC")?;
+         ORDER BY created_at DESC,id DESC"))?;
     let process_observations = match process_sample {
         Some((recorded, sample)) => resource_observations(&connection, recorded, sample)?,
         None => Vec::new(),
@@ -8707,17 +8946,41 @@ fn project_state(
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let (mut permission_requests, permission_rules) = crate::permissions::state_rows(&connection)?;
-    if !permission_requests.is_empty() {
-        let executable = std::env::current_exe().ok();
-        let mut session = connection.prepare_cached(
-            "SELECT CASE WHEN json_valid(launch_config_json) THEN launch_config_json END
-             FROM sessions WHERE id=?1 AND role_generation_id=?2 AND provider='claude'",
-        )?;
-        for request in &mut permission_requests {
-            redact_historical_report(request, &mut session, executable.as_deref())?;
+    let permission_selection = if detailed {
+        let scopes = active_sessions
+            .iter()
+            .filter_map(|s| permission_scope(s, &projects, &tasks, &trip_setups))
+            .collect::<Vec<_>>();
+        let selection = crate::permissions::select_permissions(&connection, &scopes)?;
+        for session in &mut active_sessions {
+            if let Some(coverage) =
+                json_text(session, "id").and_then(|id| selection.coverage.get(id))
+            {
+                session["permission_coverage"] = serde_json::to_value(coverage)?;
+            }
         }
+        Some(selection)
+    } else {
+        None
+    };
+    let (mut permission_requests, permission_rules) = match &permission_selection {
+        Some(selection) => crate::permissions::selected_state_rows(&connection, Some(selection))?,
+        None => crate::permissions::state_rows(&connection)?,
+    };
+    if !permission_requests.is_empty() {
+        redact_historical_reports(&connection, &mut permission_requests, detailed)?;
     }
+    let permission_starts = permission_selection.as_ref().map(|selection| {
+        let mut starts = HashMap::new();
+        for request in &permission_requests {
+            if selection.verified_decisions.contains(&request.id) {
+                let created = request.created_at.as_str();
+                let start = starts.entry(request.attempt_id.as_str()).or_insert(created);
+                *start = (*start).min(created);
+            }
+        }
+        starts
+    });
     let read = if poll {
         crate::coordinator::DecisionRead::DesktopPoll
     } else {
@@ -8732,6 +8995,10 @@ fn project_state(
     )?;
     decisions.extend(queue_decisions);
     for task in &mut tasks {
+        if let Some(starts) = &permission_starts {
+            task.permission_waiting =
+                active_attempt_id(task).is_some_and(|id| starts.contains_key(id));
+        }
         task.workspace_mode = task_workspace_mode(&connection, &task.id)?;
         task.workflow =
             task_workflow_projection(&connection, &task.id, &store.compatibility_bundles)?;
@@ -9104,7 +9371,7 @@ fn project_state(
         .iter()
         .map(|task| end::projection(&connection, &task.id))
         .collect::<Result<Vec<_>>>()?;
-    let attention = AttentionSources {
+    let sources = AttentionSources {
         projects: &projects,
         tasks: &tasks,
         task_end: &task_end,
@@ -9117,11 +9384,21 @@ fn project_state(
         coordinator_deferral: crate::coordinator::open_tick_deferral(&connection)?,
         observations: &observations,
         codex_capacity: &codex_capacity,
-    }
-    .items();
+    };
+    let attention = match &permission_selection {
+        Some(selection) => sources.items_with_permissions(Some(selection)),
+        None => sources.items(),
+    };
     let task_actions = crate::domain::task_actions(&attention);
     for task in &mut tasks {
-        task.progress = task_progress(&connection, task, &decisions, &task_actions, &attention)?;
+        task.progress = task_progress(
+            &connection,
+            task,
+            &decisions,
+            &task_actions,
+            &attention,
+            permission_starts.as_ref(),
+        )?;
     }
     let resources = serde_json::json!({
         "active_sessions":active_sessions.iter().filter(|value|!matches!(value.get("status").and_then(|state|state.as_str()),Some("exited"|"launch_failed"))).count(),
@@ -12362,6 +12639,7 @@ fn blocker_started_at(
     task: &TaskDto,
     attempt_id: &str,
     decision: &DecisionExplanation,
+    permission_starts: Option<&HashMap<&str, &str>>,
 ) -> Result<Option<String>> {
     let first = |sql: &str| -> Result<Option<String>> {
         Ok(connection
@@ -12371,12 +12649,15 @@ fn blocker_started_at(
             .optional()?
             .flatten())
     };
-    let actionable_permission_since = format!(
-        "SELECT MIN(pr.created_at) FROM permission_requests pr WHERE pr.attempt_id=?1 AND {}",
-        crate::permissions::ACTIONABLE_REQUEST_SQL
-    );
-    if let Some(at) = first(&actionable_permission_since)? {
-        return Ok(Some(at));
+    let permission_since = match permission_starts {
+        Some(starts) => starts.get(attempt_id).copied().map(str::to_owned),
+        None => first(&format!(
+            "SELECT MIN(pr.created_at) FROM permission_requests pr WHERE pr.attempt_id=?1 AND {}",
+            crate::permissions::ACTIONABLE_REQUEST_SQL
+        ))?,
+    };
+    if permission_since.is_some() {
+        return Ok(permission_since);
     }
     if task.attention != "none" {
         // The hold currently in force, when its start was recorded.
@@ -12451,6 +12732,7 @@ fn task_progress(
     decisions: &[DecisionExplanation],
     task_actions: &[crate::domain::TaskAction],
     attention: &[AttentionItem],
+    permission_starts: Option<&HashMap<&str, &str>>,
 ) -> Result<Option<crate::domain::TaskProgress>> {
     if task.archived || matches!(task.lifecycle.as_str(), "done" | "cancelled") {
         return Ok(None);
@@ -12555,7 +12837,7 @@ fn task_progress(
             }),
         next_target: item.and_then(|item| item.target.clone()),
         waiting_since: if waiting {
-            blocker_started_at(connection, task, attempt_id, decision)?
+            blocker_started_at(connection, task, attempt_id, decision, permission_starts)?
         } else {
             None
         },
@@ -12593,7 +12875,14 @@ impl AttentionSources<'_> {
     /// or recovery items already explain its attention. Within a category,
     /// service holds lead and equal priorities keep this source order.
     fn items(&self) -> Vec<AttentionItem> {
-        let mut items: Vec<AttentionItem> = self.permission_items().collect();
+        self.items_with_permissions(None)
+    }
+
+    fn items_with_permissions(
+        &self,
+        selection: Option<&crate::permissions::PermissionSelection>,
+    ) -> Vec<AttentionItem> {
+        let mut items: Vec<AttentionItem> = self.permission_items(selection).collect();
         items.extend(self.restore_hold_item());
         items.extend(self.coordinator_deferral_item());
         items.extend(self.recovery_items());
@@ -12635,14 +12924,17 @@ impl AttentionSources<'_> {
         items
     }
 
-    fn permission_items(&self) -> impl Iterator<Item = AttentionItem> + '_ {
+    fn permission_items<'a>(
+        &'a self,
+        selection: Option<&'a crate::permissions::PermissionSelection>,
+    ) -> impl Iterator<Item = AttentionItem> + 'a {
         fn permission_actor_label(request: &crate::domain::PermissionRequestDto) -> &'static str {
             request.role.map_or("The Single agent", |role| role.label())
         }
         self.permission_requests
             .iter()
             .filter(|request| request.actionable)
-            .map(|request| match self.observation(
+            .map(move |request| match self.observation(
                 ObservationKind::PermissionOnExitedSession,
                 &request.id,
             ) {
@@ -12672,6 +12964,9 @@ impl AttentionSources<'_> {
                         observation.opened_at
                     )),
                 },
+                None if selection.is_some_and(|s| !self.permission_route_verified(s, request)) => {
+                    self.permission_notice(request)
+                }
                 None => AttentionItem {
                     id: format!("permission_request:{}", request.id),
                     category: AttentionCategory::Permission,
@@ -12696,6 +12991,76 @@ impl AttentionSources<'_> {
                     details: None,
                 },
             })
+    }
+
+    fn permission_route_verified(
+        &self,
+        selection: &crate::permissions::PermissionSelection,
+        request: &PermissionRequestDto,
+    ) -> bool {
+        if !selection.verified_decisions.contains(&request.id)
+            || !(0..i64::MAX).contains(&request.revision)
+            || request.delivery_state != "not_reserved"
+            || request.tool_name.trim().is_empty()
+        {
+            return false;
+        }
+        let Some(session) = self.sessions.iter().find(|s| s["id"] == request.session_id) else {
+            return false;
+        };
+        if session["setup_operation_id"].is_null() {
+            return true;
+        }
+        selection
+            .coverage
+            .get(&request.session_id)
+            .is_some_and(|c| c.actionable_count == Some(1) && c.pending_delivery_count == Some(0))
+            && ["cwd", "workdir"].iter().all(|&key| {
+                request
+                    .input
+                    .get(key)
+                    .is_none_or(|path| path == &session["launch"]["cwd"])
+            })
+    }
+
+    fn permission_notice(&self, request: &PermissionRequestDto) -> AttentionItem {
+        let target = self
+            .sessions
+            .iter()
+            .find(|s| s["id"] == request.session_id)
+            .filter(|s| s.get("permission_coverage").is_some())
+            .and_then(|session| {
+                let project_id = if let Some(id) = json_text(session, "setup_operation_id") {
+                    let setup = self
+                        .trip_setups
+                        .iter()
+                        .find(|s| s["setup_operation_id"] == id)?;
+                    json_text(setup, "project_id")?
+                } else {
+                    self.task(json_text(session, "task_id")?)?
+                        .project_id
+                        .as_str()
+                };
+                Some(AttentionTarget::Session {
+                    project_id: project_id.to_owned(),
+                    task_id: request.task_id.clone(),
+                    attempt_id: request.attempt_id.clone(),
+                    session_id: request.session_id.clone(),
+                    role_generation_id: request.role_generation_id.clone(),
+                })
+            });
+        AttentionItem {
+            id: format!("permission_request:{}", request.id),
+            category: AttentionCategory::Blocked,
+            title: format!("Check the request to use {}", request.tool_name),
+            reason: "AgentPane cannot confirm that you can answer this request. Refresh and inspect the session before taking further action.".into(),
+            task_title: self.task(&request.task_id).map(|task| task.title.clone()),
+            role: request.role,
+            action: AttentionActionKind::OpenAgentOutput.into(),
+            target,
+            held_tasks: Vec::new(),
+            details: Some(format!("Request {} · received {}", request.id, request.created_at)),
+        }
     }
 
     fn restore_hold_item(&self) -> Option<AttentionItem> {

@@ -1154,14 +1154,8 @@ fn setup_report_and_current_permission_are_separate() -> Result<()> {
     assert!(permissions("boot")?.is_empty());
     insert("live", "worker")?;
     let snapshot = state(&store)?;
-    assert_eq!(
-        snapshot
-            .recovery
-            .iter()
-            .filter(|r| r["id"] == "old")
-            .count(),
-        1
-    );
+    let oldest = snapshot.recovery.iter().filter(|r| r["id"] == "old");
+    assert_eq!(oldest.count(), 1);
     let mut events = project(&store, &snapshot, "instance", "boot")?
         .into_iter()
         .map(|event| json!(event))
@@ -1195,6 +1189,96 @@ fn setup_report_and_current_permission_are_separate() -> Result<()> {
     let incomplete = desktop_workspace(&store, "instance", "boot")?;
     assert_eq!(incomplete["notification_delay"], "sources");
     assert!(incomplete.get("notification_waits").is_none());
+
+    for n in 199..2247 {
+        insert(&format!("other-{n}"), "worker")?;
+    }
+    insert("denial", "reviewer")?;
+    store.lock()?.execute_batch(
+        "UPDATE projects SET internal_purpose='trip_setup_fixture' WHERE id='p';
+         INSERT INTO trip_setup_operations(id,project_id,fixture_project_id,validation_task_id,probe_attempt_id,
+            state,target_inventory_json,proposal_json,created_at,updated_at) VALUES('check','b','p','t','a','probing','{}','{}','now','now');
+         INSERT INTO trip_project_state(project_id,readiness,reason,detected_installation,setup_operation_id,updated_at)
+            VALUES('b','setup_in_progress','checking','unknown','check','now');
+         UPDATE attempts SET setup_operation_id='check' WHERE id='a';
+         UPDATE attempts SET phase='implementation' WHERE id='run';
+         UPDATE role_generations SET role='implementer' WHERE id='worker';
+         UPDATE permission_requests SET role='implementer',tool_name='exec_command' WHERE role_generation_id='worker';
+         INSERT INTO role_settings SELECT g.id,a.task_id,g.role,1,'{}',g.id,g.created_at FROM role_generations g JOIN attempts a ON a.id=g.attempt_id;
+         UPDATE sessions SET native_session_id='native',launch_state='started',launch_config_json=json_object('provider',provider,'cwd','/private');
+         UPDATE permission_requests SET state='denied',delivery_state='unknown',created_at='2026-01-02'
+            WHERE id LIKE 'other-%' AND CAST(substr(id,7) AS INTEGER)<201;
+         INSERT INTO audit_events(id,operation_id,actor_kind,actor_id,event_code,entity_kind,entity_id,detail_json,created_at)
+            SELECT id,hook_invocation_nonce,'hook',role_generation_id,'permission.requested','permission_request',id,
+              json_object('provider',provider,'role',role,'role_generation_id',role_generation_id,'tool_name',tool_name,
+                'input_digest',input_digest,'request_hook_event_id',NULL,'transcript_epoch','epoch','origin','owned',
+                'invocation_binding',lower(hex(zeroblob(32)))),created_at FROM permission_requests;
+         UPDATE audit_events SET event_code='permission.policy_denied',
+            detail_json=json_remove(json_set(detail_json,'$.invocation_binding',NULL),'$.origin') WHERE id='denial';")?;
+    let read = || state_with_chat(&store, None).map(|s| s.0);
+    let coverage = |s: &AppStateDto, id: &str| {
+        s.active_sessions.iter().find(|r| r["id"] == id).unwrap()["permission_coverage"].clone()
+    };
+    let setup = json!({"transcript_epoch":"epoch","actionable_count":1,
+                       "pending_delivery_count":1,"unverified_ids":[]});
+    for (native, delivery) in [("", "reserved"), ("different", "unknown")] {
+        store.lock()?.execute(
+            "UPDATE permission_requests SET state='policy_denied',native_session_id=?1,delivery_state=?2 WHERE id='denial'",
+            params![native, delivery])?;
+        let state = read()?;
+        let rows = &state.permission_requests;
+        let ids: HashSet<_> = rows.iter().map(|r| &r.id).collect();
+        assert_eq!(ids.len(), 2248);
+        let (decisions, receipts) = rows.split_at(2048);
+        assert!(decisions.iter().all(|r| r.actionable));
+        assert!(receipts.iter().any(|r| r.id == "denial" && !r.actionable));
+        assert_eq!(coverage(&state, "s-worker")["pending_delivery_count"], 201);
+        assert_eq!(coverage(&state, "s-reviewer"), setup);
+        assert!(state.attention.iter().any(|i| i.id == "permission_request:setup"
+            && matches!(&i.target, Some(AttentionTarget::Session { project_id, .. }) if project_id == "b")));
+    }
+    insert("overflow", "worker")?;
+    let error = read().unwrap_err();
+    assert!(error.to_string().contains("Too many open permission"));
+    store.lock()?.execute_batch(
+        "UPDATE sessions SET transcript_epoch='next-'||id,resume_count=1;
+         INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,launch_config_json,capability_key,
+            capability_identity_json,state,created_at,updated_at,prior_transcript_epoch)
+            SELECT 'resume-'||id,id,1,transcript_epoch,'{}','key','{}','running','now','now','epoch' FROM sessions;
+         UPDATE audit_events SET detail_json=json_set(detail_json,'$.transcript_epoch','next-s-worker')
+            WHERE id IN ('live','other-201');
+         UPDATE permission_requests SET created_at='2026-01-03' WHERE id='other-201';
+         UPDATE permission_requests SET native_session_id='wrong' WHERE id='live';")?;
+    let resumed = read()?;
+    let rows = &resumed.permission_requests;
+    assert!(rows.iter().all(|r| r.session_id == "s-worker"));
+    let worker = coverage(&resumed, "s-worker");
+    assert!(worker["actionable_count"].is_null());
+    assert_eq!(worker["unverified_ids"], json!(["overflow", "live"]));
+    let task = &resumed.tasks[0];
+    assert!(task.permission_waiting);
+    let progress = task.progress.as_ref().unwrap();
+    assert_eq!(progress.waiting_since.as_deref(), Some("2026-01-03"));
+    store.lock()?.execute_batch(
+        "UPDATE tasks SET lifecycle='validation',attention='paused' WHERE id='work';
+         UPDATE attempts SET status='held' WHERE id='run';
+         UPDATE sessions SET validation_cell='L05' WHERE id='s-worker';",
+    )?;
+    let validation = read()?;
+    assert!(validation.tasks[0].permission_waiting);
+    assert_eq!(coverage(&validation, "s-worker"), worker);
+    assert!(validation
+        .attention
+        .iter()
+        .any(|i| i.id == "permission_request:other-201"
+            && matches!(&i.target, Some(AttentionTarget::PermissionRequest { .. }))));
+    store.lock()?.execute_batch(
+        "UPDATE permission_requests SET state='denied',delivery_state='delivered' WHERE id IN ('overflow','other-201');")?;
+    let settled = read()?;
+    assert!(!settled.tasks[0].permission_waiting);
+    let rows = &settled.permission_requests;
+    let ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["live", "other-201"]);
     Ok(())
 }
 

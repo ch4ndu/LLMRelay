@@ -55,10 +55,15 @@ struct BackgroundAttention {
             // The preceding attention snapshot still covers this poll.
             return false
         case nil, .unsafeEndpoint, .changed, .protocolRefused, .invalid:
+            interrupt()
             let changed = !ledger.needsBaseline
             ledger.needsBaseline = true
             return changed
         }
+    }
+
+    mutating func interrupt() {
+        inFlight = nil
     }
 
     @discardableResult
@@ -77,17 +82,21 @@ struct BackgroundAttention {
         return true
     }
 
-    mutating func consume(_ snapshot: BackgroundControl.Attention, enabled: Bool, now: Date = Date()) -> Decision {
+    // nil means the latest system authorization check hasn't returned yet.
+    mutating func consume(_ snapshot: BackgroundControl.Attention, enabled: Bool?, now: Date = Date()) -> Decision {
         observe(boot: snapshot.incarnation)
         if snapshot.state == "unavailable" {
-            gap()
+            interrupt()
             return .unavailable
         }
         guard accept(boot: snapshot.incarnation, revision: snapshot.revision) else { return .stale }
         guard snapshot.state == "complete" else {
-            gap()
+            interrupt()
             return .truncated
         }
+        if let inFlight, now.timeIntervalSince(inFlight.updated) >= 30 { interrupt() }
+        guard let enabled else { return .unchanged }
+        if !enabled { interrupt() }
         guard inFlight == nil else { return .unchanged }
 
         let quiet = ledger.needsBaseline || !enabled
@@ -97,7 +106,11 @@ struct BackgroundAttention {
             guard let episode = entry.episode_key else { continue }
             let previous = ledger.entries[episode]
             if quiet {
-                if previous == nil {
+                if var previous, previous.state == .failed {
+                    previous.state = .baseline
+                    record(previous, in: snapshot)
+                    changed = true
+                } else if previous == nil {
                     let id = Self.requestID(instanceKey: snapshot.instance_key, episode: episode)
                     let baseline = Delivery(attention: entry.attention_id, episode: episode, requestID: id,
                                             state: .baseline, attempts: 0, updated: now)
@@ -107,11 +120,12 @@ struct BackgroundAttention {
                 continue
             }
             guard reconciled else { return .unchanged }
+            guard let target = entry.target, let hash = DesktopActivation.fingerprint(target) else { continue }
             if let previous {
                 guard previous.state == .failed, previous.attempts == 1,
+                      previous.attention == entry.attention_id, previous.targetHash == hash,
                       previous.incarnation == snapshot.incarnation else { continue }
             }
-            guard let target = entry.target, let hash = DesktopActivation.fingerprint(target) else { continue }
             let id = Self.requestID(instanceKey: snapshot.instance_key, episode: episode)
             let delivery = Delivery(attention: entry.attention_id, episode: episode, requestID: id,
                                     state: .attempted, attempts: (previous?.attempts ?? 0) + 1, updated: now,

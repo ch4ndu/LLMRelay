@@ -77,23 +77,36 @@ private struct InboxAttentionRow: Identifiable {
     let ticket: WorkspaceTicket?
     let item: J
     let rank: TaskAttentionRank
-    var id: String { ticket?.id ?? item.id }
+    var id: String {
+        if let ticket, item.isNull { return "task:" + ticket.id }
+        return "attention:" + item.id + ":" + (DesktopActivation.fingerprint(item["target"]) ?? "")
+    }
+
+    func reason(for ticket: WorkspaceTicket, actions: TaskAttention, request: QueueEntry?, at now: Date) -> String? {
+        if item.isNull || ticket.task["lifecycle"] == "ending" { return actions.reason(for: ticket) }
+        guard item["target"]["kind"] == "permission_request" else { return item["reason"].text }
+        guard let request, request.item == item, request.taskID == ticket.id else {
+            return "Refresh to check this permission request."
+        }
+        let step = request.step(at: now)
+        if step.owner == .unknown, let reason = step.reason { return reason + ". " + step.next + "." }
+        return step.reason
+    }
 
     static func rows(state: J, index: WorkspaceIndex, attention: TaskAttention) -> [Self] {
-        let cards = index.tickets.filter { $0.lane == .attention }
-        var remaining = Dictionary(cards.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let cards = index.tickets.filter { $0.attentionCount > 0 }
+        let owners = Dictionary(cards.flatMap { ticket in ticket.attentionItems.map { ($0.id, ticket) } },
+                                uniquingKeysWith: { first, _ in first })
         let notices = Set(index.notices.map(\.id))
         var rows = [Self]()
         for item in state["attention"].items {
-            let id = item["target"]["task_id"].text
             if notices.contains(item.id) {
                 rows.append(Self(ticket: nil, item: item, rank: attention.rank(item, ticket: nil)))
-            } else if let ticket = remaining[id], attention.first(for: ticket).id == item.id {
-                remaining[id] = nil
+            } else if let ticket = owners[item.id] {
                 rows.append(Self(ticket: ticket, item: item, rank: attention.rank(item, ticket: ticket)))
             }
         }
-        for ticket in cards where remaining[ticket.id] != nil {
+        for ticket in cards where ticket.attentionItems.isEmpty {
             rows.append(Self(ticket: ticket, item: .null, rank: attention.rank(.null, ticket: ticket)))
         }
         return rows.sorted { $0.rank < $1.rank }
@@ -195,10 +208,19 @@ struct AllProjects: View {
 
     @ViewBuilder private func attention(_ revision: String, actions: TaskAttention) -> some View {
         let rows = InboxAttentionRow.rows(state: model.state, index: index, attention: actions)
+        let permissions = Dictionary(grouping: model.queueRequests.filter {
+            $0.item["target"]["kind"] == "permission_request"
+        }, by: { $0.item.id })
         groupHeading(.attention, title: "Needs you", count: rows.count)
         ForEach(rows) { row in
             if let ticket = row.ticket {
-                taskRow(ticket, revision: revision, reason: actions.reason(for: ticket))
+                let matches = permissions[row.item.id]
+                let request = matches?.count == 1 ? matches?.first : nil
+                PermissionDeadline(deadline: request?.deadline) { now in
+                    let reason = row.reason(for: ticket, actions: actions, request: request, at: now)
+                    taskRow(ticket, revision: revision, reason: reason, item: row.item)
+                }
+                HeldTasks(model: model, item: row.item, revision: revision)
             } else {
                 ProjectNotice(model: model, item: row.item, revision: revision)
             }
@@ -294,12 +316,25 @@ struct AllProjects: View {
         }
     }
 
-    private func taskRow(_ ticket: WorkspaceTicket, revision: String, reason: String?) -> some View {
+    private func taskRow(_ ticket: WorkspaceTicket, revision: String, reason: String?, item: J = .null) -> some View {
+        let origin = model.binding
+        let identity = model.identity
         let outcome = ticket.task["active_attempt"]["progression"]
-        let status = outcome.exceptionAccepted ? (outcome.acceptanceLabel ?? ticket.status) : ticket.status
+        let primary = item.isNull || item == ticket.attentionItems.first
+        let summary = outcome.exceptionAccepted ? (outcome.acceptanceLabel ?? ticket.status) : ticket.status
+        let status = primary ? summary : item["title"].text
         let warning = outcome.exceptionAccepted || ticket.lane == .attention
         return Button {
-            model.openBoardTicket(ticket, revision: revision)
+            guard origin == model.binding, identity != nil, identity == model.identity, !model.readOnly,
+                  revision == origin.revision, model.state.row("tasks", ticket.id) == ticket.task else {
+                model.showError(DesktopError.stale.localizedDescription)
+                return
+            }
+            if item["target"].isNull {
+                model.openBoardTicket(ticket, revision: revision)
+            } else {
+                model.openCurrentAttention(item, origin: origin, identity: identity, revision: revision)
+            }
         } label: {
             VStack(alignment: .leading, spacing: studio.rowGap) {
                 HStack(spacing: studio.gap) {
@@ -314,12 +349,15 @@ struct AllProjects: View {
                 }
                 Text(verbatim: ticket.workflow + " · " + ticket.task.prioritySummary)
                     .font(studio.secondary).foregroundColor(studio.muted)
+                if !item.isNull {
+                    Text(verbatim: model.state.attentionReference(item)).font(studio.secondary)
+                }
                 if let reason, !reason.isEmpty, !status.contains(reason) {
                     Text(verbatim: reason).font(studio.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }.multilineTextAlignment(.leading).taskPanel().contentShape(Rectangle())
                 .accessibilityElement(children: .combine)
-        }.buttonStyle(.plain).help(ticket.id).accessibilityHint("Open task details")
+        }.buttonStyle(.plain).help(ticket.id).accessibilityHint(item["target"].isNull ? "Open task details" : "Review this request")
     }
 }
 
@@ -343,6 +381,19 @@ struct LocalDraftLinks: View {
 
 extension View {
     func taskPanel() -> some View { studioCard() }
+}
+
+private extension J {
+    func attentionReference(_ item: J) -> String {
+        let target = item["target"]
+        let request = row("permission_requests", target["request_id"].text)
+        let session = row("active_sessions", target["session_id"].text)
+        let role = request["actor"].present ? request["actor"] : session["role"]
+        let reference = String((request.isNull ? item.id : request.id).suffix(8))
+        let time = request["created_at"].present ? request["created_at"].localTime : ""
+        return [desktopWords(role.text), request["tool_name"].text, time, reference]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
 }
 
 @MainActor
@@ -374,6 +425,16 @@ struct ProjectNotice: View {
 
     var body: some View {
         let target = item["target"]
+        let origin = model.binding
+        let identity = model.identity
+        let current = {
+            guard identity != nil, model.identity == identity, model.binding == origin, origin.revision == revision,
+                  !model.readOnly, model.state.row("attention", item.id) == item else {
+                model.showError(DesktopError.stale.localizedDescription)
+                return false
+            }
+            return true
+        }
         let setup = currentSetup
         let sessions = setupSessions(setup)
         let projectSetup = target["kind"] == "project_setup"
@@ -399,11 +460,15 @@ struct ProjectNotice: View {
             } else {
                 if !focused { Text(verbatim: item["title"].text).font(studio.body.weight(.semibold)) }
                 Text(verbatim: item["reason"].text).font(studio.body).textSelection(.enabled)
+                if target["kind"] == "permission_request" {
+                    Text(verbatim: model.state.attentionReference(item)).font(studio.secondary)
+                }
             }
             ForEach(sessions, id: \.id) { session in
                 if !session["native_prompt"].isNull && !session["native_prompt"]["dismissed"].flag {
                     Text(session["provider"] == "agy" ? "Waiting for you in Antigravity" : "Check the agent’s terminal.")
                     Button("Open \(desktopWords(session["role"].text)) session · \(String(session.id.suffix(8)))") {
+                        guard current(), model.state.row("active_sessions", session.id) == session else { return }
                         model.openOverview(.sessions, revision: revision, project: target["project_id"].text,
                                            session: session.id)
                     }.desktopAction(.navigation)
@@ -411,21 +476,19 @@ struct ProjectNotice: View {
             }
             if let run, run.projectSetup {
                 Button("Return to setup") {
+                    guard current() else { return }
                     guard model.preparation === run else { model.showError(DesktopError.stale.localizedDescription); return }
                     model.openOverview(.projects, revision: revision, project: run.projectID)
                     if run.selected(model) { run.advance(model) }
                 }.desktopAction(.navigation)
             } else if let run, !run.taskID.isEmpty {
                 Button("Open task") {
+                    guard current(), model.preparation === run else { return }
                     model.openOverview(.inbox, revision: revision, project: run.projectID, task: run.taskID)
                 }.desktopAction(.navigation)
             } else if !target.isNull {
                 Button(action) {
-                    guard revision == model.state["revision"].text else {
-                        model.showError(DesktopError.stale.localizedDescription)
-                        return
-                    }
-                    model.openAttention(target, id: item.id)
+                    model.openCurrentAttention(item, origin: origin, identity: identity, revision: revision)
                 }.desktopAction(focused ? .primary : .navigation)
             }
             HeldTasks(model: model, item: item, revision: revision)
@@ -454,12 +517,14 @@ struct HeldTasks: View {
     let revision: String
 
     var body: some View {
+        let origin = model.binding
         ForEach(item["held_tasks"].items, id: \.heldTaskID) { held in
             let task = model.state.row("tasks", held.heldTaskID)
             Button(task.isNull ? held.heldTaskID : task["title"].text + " · " + task.prioritySummary) {
                 var target = held
                 target["kind"] = "task"
-                guard model.state.row("attention", item.id) == item, model.state.resolves(target) else {
+                guard origin == model.binding, origin.revision == revision, !model.readOnly,
+                      model.state.row("attention", item.id) == item, model.state.resolves(target) else {
                     model.showError(DesktopError.stale.localizedDescription)
                     return
                 }
