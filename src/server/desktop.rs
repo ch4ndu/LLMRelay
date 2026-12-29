@@ -586,6 +586,20 @@ fn post_json(
             Ok(execute_command(app, &command))
         }
         "/api/operation" => operation(app, features, body),
+        "/api/history/restarts" => {
+            require_feature(features, protocol::DESKTOP_FEATURE)?;
+            Ok(read_result(
+                crate::workflow::restart_history_page(
+                    &app.store, &app.paths.root_key(), app.service_boot_id(), typed(body)?,
+                ),
+                StatusCode::CONFLICT,
+            ))
+        }
+        "/api/restart/receipt" => {
+            require_feature(features, protocol::DESKTOP_FEATURE)?;
+            require_review_objects(&body["reviews"])?;
+            Ok(read_result(app.restart_receipt_page(typed(body)?), StatusCode::CONFLICT))
+        }
         "/api/ledger/read" => Ok(read_result(
             crate::ledger::read(&app.store, typed(body)?), StatusCode::CONFLICT,
         )),
@@ -727,12 +741,37 @@ fn knowledge(store: &Store, path: &str, body: Value) -> Result<Response, Respons
     })
 }
 
+fn require_review_objects(value: &Value) -> Result<(), Response> {
+    // Serde also accepts positional arrays for structs. Reviewed input must name both fields.
+    if !value
+        .as_array()
+        .is_some_and(|rows| rows.iter().all(Value::is_object))
+    {
+        return Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Review each selected session again.",
+        ));
+    }
+    Ok(())
+}
+
 fn operation(
     app: &Application,
     features: &[String],
     mut body: Value,
 ) -> Result<Response, Response> {
     let fields = body.as_object_mut().ok_or_else(invalid_request)?;
+    let reviews = if fields.get("kind").and_then(Value::as_str) == Some("restart_resume") {
+        if let Some(value) = fields.remove("reviews") {
+            require_feature(features, protocol::DESKTOP_FEATURE)?;
+            require_review_objects(&value)?;
+            Some(typed(value)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut epoch = fields.remove("expected_epoch");
     let mut candidate = fields.remove("expected_candidate_hash");
     let mut generation = fields.remove("expected_generation_id");
@@ -773,6 +812,15 @@ fn operation(
     };
     operation_features(features, &operation, workflow_id)?;
     let source = match &operation {
+        WebOperation::RestartResume { session_ids, .. } => match reviews {
+            Some(reviews) => {
+                if session_ids.is_none() {
+                    return Err(invalid_request());
+                }
+                OperationSource::DesktopRestart { reviews }
+            }
+            None => OperationSource::Desktop,
+        },
         WebOperation::RoleResume { .. } | WebOperation::CmuxView { .. } => match epoch.take() {
             Some(Value::String(expected_epoch)) if !expected_epoch.trim().is_empty() => {
                 OperationSource::DesktopSession { expected_epoch }
@@ -844,7 +892,6 @@ fn operation(
         | WebOperation::RuntimeProbeLaunch { .. }
         | WebOperation::RuntimeProbeResume { .. }
         | WebOperation::SwitchRoleRequest { .. }
-        | WebOperation::RestartResume { .. }
         | WebOperation::LegacyPreview { .. }
         | WebOperation::LegacyImport { .. }
         | WebOperation::Transcript { .. }
@@ -865,6 +912,11 @@ fn operation(
         return Err(invalid_request());
     }
     let checked = match &operation {
+        WebOperation::RestartResume { operation_id, .. }
+            if matches!(&source, OperationSource::DesktopRestart { .. }) =>
+        {
+            Some(operation_id.as_str())
+        }
         WebOperation::SwitchRoleRequest { operation_id, .. } => {
             if operation_id.trim().is_empty() {
                 return Err(invalid_request());

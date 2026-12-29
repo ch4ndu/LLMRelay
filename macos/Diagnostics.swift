@@ -133,8 +133,7 @@ private struct DiagnosticRead<Content: View>: View {
 }
 
 extension J {
-    // Restart records remain in history after they close. An open record can
-    // still need attention while the service has no action to offer.
+    // A closed restart can still belong to a current session awaiting a report.
     func isOpenRestart(for task: J, session: J) -> Bool {
         self["state"].recorded && !["resumed", "released_fresh_dispatch", "cancelled"].contains(self["state"].text)
             && !task["archived"].flag && !["done", "cancelled"].contains(task["lifecycle"].text)
@@ -185,7 +184,7 @@ struct DiagnosticsView: View {
                     StudioBadge(model.readOnly ? "Last known status" : "Service running", model.readOnly ? .pending : .success)
                 }
             }
-            if let saved = model.pending, !model.busy, !model.readOnly {
+            if let saved = model.pending, model.pendingRestart == nil, !model.busy, !model.readOnly {
                 requestGuidance(saved)
             }
             if model.state.isNull {
@@ -801,12 +800,18 @@ private struct RestartRow: Identifiable {
     let project: J
     let session: J
     let action: J
+    let decision: J
     var id: String { candidate["session_id"].text }
     let current: Bool
     var resumeLimit: String? { current ? task.reviewerResumeLimit(for: session) : nil }
-    var resumable: Bool { action["kind"] == "exact_resume" && action["operation"] == "restart_resume" && resumeLimit == nil }
+    var reviewed: Bool { candidate["historical"] == false && candidate["review_digest"].validWorkspaceKey }
+    var exactResume: Bool {
+        reviewed && current && action["kind"] == "exact_resume" && action["operation"] == "restart_resume" && resumeLimit == nil
+    }
+    var resumable: Bool { exactResume && candidate["state"].oneOf("parked", "failed") }
     var selectionKey: J {
-        ["binding": action["binding"], "transcript_epoch": session["transcript_epoch"],
+        ["binding": action["binding"], "review_digest": candidate["review_digest"],
+         "transcript_epoch": session["transcript_epoch"],
          "project": project["display_name"], "path": project["repository_path"],
          "repository": project["repository_identity"], "title": task["title"],
          "provider": session["provider"], "role": session["role"], "version": session["launch"]["executable_version"],
@@ -830,6 +835,9 @@ private struct RestartRow: Identifiable {
         let attempt = task["active_attempt"]
         let project = state["projects"].named(task["project_id"].text)
         self.project = project
+        decision = state["decisions"].items.first {
+            $0["subject"]["session_id"] == candidate["session_id"] && $0["reason_code"].text.hasPrefix("restart.")
+        } ?? .null
         current = !project.isNull && candidate.isOpenRestart(for: task, session: session)
         guard current else { action = .null; return }
         action = state["continuation_actions"].items.first { item in
@@ -848,7 +856,7 @@ private struct RestartRow: Identifiable {
             case "exact_resume":
                 return item["operation"] == "restart_resume" && state.restoreHold == nil
                     && session["status"] == "exited" && session["generation_status"] == "exited"
-                    && !session["has_newer_generation"].asserted && ["parked", "failed"].contains(candidate["state"].text)
+                    && !session["has_newer_generation"].asserted && candidate["state"].oneOf("parked", "failed", "queued_capacity")
                     && session["transcript_epoch"].recorded && session["provider_failure_holds"].items.isEmpty
                     && !session["failure_stop_fenced"].flag && session["validation_cell"].isNull
                     && !state.retiredExecution(for: task)
@@ -862,16 +870,21 @@ private struct RestartRow: Identifiable {
 
 private struct RestartSelection {
     static let limit = 200
+    static let pageSize = 40
     let chosen: [RestartRow]
+    let matches: [RestartRow]
+    let page: Int
+    let pages: Int
     let visible: [RestartRow]
     let hidden: Set<String>
     let linkUnavailable: Bool
-    let stale: Bool
+    let issues: [String: String]
+    var stale: Bool { !issues.isEmpty }
     let count: Int
 
     init(rows: [RestartRow], selection: [String: J], filter: String, linkedSession: String, linkValid: Bool,
-         project: String, task: String) {
-        let matches = rows.filter { row in
+         project: String, task: String, page requested: Int) {
+        matches = rows.filter { row in
             guard project.isEmpty || row.project.id == project,
                   task.isEmpty || row.task.id == task else { return false }
             guard linkedSession.isEmpty || (linkValid && row.id == linkedSession) else { return false }
@@ -882,14 +895,33 @@ private struct RestartSelection {
         let selected = rows.filter { selection[$0.id] != nil }
         count = selection.count
         chosen = selected
-        visible = matches
+        pages = max(1, (matches.count + Self.pageSize - 1) / Self.pageSize)
+        page = min(requested, pages - 1)
+        visible = Array(matches.dropFirst(page * Self.pageSize).prefix(Self.pageSize))
         linkUnavailable = !linkedSession.isEmpty && !linkValid
-        hidden = Set(selection.keys).subtracting(matches.map(\.id))
-        stale = selected.count != selection.count || Set(selected.map(\.id)) != Set(selection.keys)
-            || selected.contains { !$0.resumable || selection[$0.id] != $0.selectionKey }
+        let shown = visible.filter { $0.resumable && selection[$0.id] == $0.selectionKey }
+        hidden = Set(selection.keys).subtracting(shown.map(\.id))
+        let byID = Dictionary(grouping: selected, by: \.id)
+        var problems: [String: String] = [:]
+        for (id, original) in selection {
+            guard let group = byID[id], let row = group.first else {
+                problems[id] = "This session is no longer in the current list."
+                continue
+            }
+            if group.count != 1 || !row.reviewed {
+                problems[id] = "Can’t verify this session. Refresh diagnostics or update the service."
+            } else if row.exactResume && !row.resumable {
+                problems[id] = "This session now needs individual permission. Open Decisions to review it."
+            } else if !row.resumable {
+                problems[id] = "This session is no longer eligible."
+            } else if original != row.selectionKey {
+                problems[id] = "The session or its task changed since you selected it."
+            }
+        }
+        issues = problems
     }
 
-    var counts: String { "\(count) selected · \(count - hidden.count) visible · \(hidden.count) hidden" }
+    var counts: String { "\(count) selected · \(count - hidden.count) on this page · \(hidden.count) hidden" }
 
     var projects: [String] {
         let groups = Dictionary(grouping: chosen, by: { $0.project.id })
@@ -900,6 +932,32 @@ private struct RestartSelection {
             let location = path.isEmpty ? first.project.id : path
             return "\(first.projectName) · \(rows.count) selected · \(hiddenCount) hidden\n\(location)"
         }.sorted()
+    }
+}
+
+private struct RestartPages: View {
+    let title: String
+    let page: Int
+    let total: Int?
+    let canGoBack: Bool
+    let canAdvance: Bool
+    let move: (Int) -> Void
+
+    var body: some View {
+        HStack {
+            if page > 1 && !canGoBack {
+                Button("First page") { move(0) }.accessibilityLabel("First page of \(title)")
+            } else {
+                Button("Previous") { move(-1) }.disabled(!canGoBack)
+                    .accessibilityLabel("Previous page of \(title)")
+            }
+            Spacer()
+            let position = total.map { "Page \(page) of \($0)" } ?? "Page \(page)"
+            Text(verbatim: position).accessibilityLabel("\(title), \(position)")
+            Spacer()
+            Button("Next") { move(1) }.disabled(!canAdvance)
+                .accessibilityLabel("Next page of \(title)")
+        }.desktopAction(.navigation)
     }
 }
 
@@ -915,21 +973,34 @@ private struct RestartPanel: View {
     @State private var previewStamp: [String]?
     @State private var previewNumber = 0
     @State private var selection: [String: J] = [:]
-    @State private var receipt: J = .null
+    @State private var receiptID = ""
     @State private var receiptLabels: [String: String] = [:]
     @State private var filter = ""
+    @State private var stream = "current"
+    @State private var page = 0
+    private var search: String { filter.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var projectFilter: String { scoped ? model.projectID : "" }
+    private var taskFilter: String { scoped ? model.taskID : "" }
     private var revision: String { model.state["revision"].text }
     private var stamp: [String] { model.diagnosticSelection + [revision, String(refresh)] }
+    private var lastRequest: RestartRequestStatus? {
+        if model.pending != nil { return model.pendingRestart }
+        guard let result = model.lastResumeRequest, result.confirmed else { return nil }
+        return result
+    }
+
     private var scope: RestartSelection {
-        let rows = model.state["restart_candidates"].items.map { RestartRow($0, state: model.state) }
+        // The complete history reader includes the recent sample, even when only its summary matches.
+        let rows = model.state["restart_candidates"].items.filter { $0["historical"] != true }
+            .map { RestartRow($0, state: model.state) }
         let linked = rows.filter { $0.id == linkedSession }
         let valid = linkedSession == model.sessionID && linked.count == 1 && linked.allSatisfy { row in
             row.current && row.session.id == linkedSession
                 && (model.taskID.isEmpty || row.task == model.task)
                 && (model.projectID.isEmpty || row.project == model.project)
         }
-        return RestartSelection(rows: rows, selection: selection, filter: filter, linkedSession: linkedSession, linkValid: valid,
-                                project: scoped ? model.projectID : "", task: scoped ? model.taskID : "")
+        return RestartSelection(rows: rows, selection: selection, filter: search, linkedSession: linkedSession, linkValid: valid,
+                                project: projectFilter, task: taskFilter, page: page)
     }
 
     var body: some View {
@@ -943,14 +1014,26 @@ private struct RestartPanel: View {
                         Button("View recovery steps", action: recover).desktopAction(.navigation)
                     }
                     VStack(alignment: .leading, spacing: studio.gap) { autoResume }.studioCard()
-                    if !receipt.isNull { outcomes }
+                    if let status = lastRequest {
+                        DiagnosticCard(title: "Last resume request", symbol: "clock.arrow.circlepath") {
+                            Text("Includes every session in the request, regardless of the current filters.").font(studio.secondary)
+                            RestartRequestResults(status: status, state: model.state,
+                                                  labels: receiptID == status.operationID ? receiptLabels : [:])
+                                .id(status.operationID)
+                        }
+                    }
                     VStack(alignment: .leading, spacing: studio.gap) { restartPreview }.studioCard()
                     VStack(alignment: .leading, spacing: studio.gap) { restartList(scope) }.studioCard()
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            Divider()
-            reviewSelection(scope)
+            if stream == "current" {
+                Divider()
+                reviewSelection(scope)
+            }
         }
+        .onChange(of: [projectFilter, taskFilter, linkedSession, search]) { _ in page = 0 }
+        .onChange(of: [model.projectID, model.taskID]) { _ in allSessions = false }
+        .onChange(of: scope.pages) { _ in page = scope.page }
     }
 
     @ViewBuilder private var restartPreview: some View {
@@ -975,14 +1058,14 @@ private struct RestartPanel: View {
     }
 
     @ViewBuilder private func restartList(_ scope: RestartSelection) -> some View {
-        let active = scope.visible.filter(\.current)
-        let earlier = scope.visible.filter { !$0.current }
-        let eligible = active.filter(\.resumable)
-        let additions = eligible.filter { selection[$0.id] == nil }
-        let overLimit = selection.count + additions.count > RestartSelection.limit
+        Picker("Restart records", selection: $stream) {
+            Text("Current").tag("current")
+            Text("Earlier sessions").tag("candidates")
+            Text("Refusals & reservations").tag("refusals")
+        }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Restart records")
         HStack {
-            let heading = scoped ? (model.taskID.isEmpty ? "This project" : "This task") : "Sessions across all projects"
-            Text(linkedSession.isEmpty ? heading : "Selected session").font(.headline)
+            let heading = scoped ? (taskFilter.isEmpty ? "This project" : "This task") : "All projects"
+            StudioBadge(linkedSession.isEmpty ? heading : "Linked session")
             DesktopHelp("Restart", "A session keeps its original provider and command-line tool. After an upgrade, check compatibility in AI tools. A new session requires a separate decision. Filtering keeps all selections.")
             Spacer()
             if scoped || !linkedSession.isEmpty || !filter.isEmpty {
@@ -995,33 +1078,88 @@ private struct RestartPanel: View {
                 Button("Return to selection") { allSessions = false }.desktopAction(.navigation)
             }
         }
-        if !linkedSession.isEmpty {
-            if scope.linkUnavailable {
+        if scoped {
+            Text(verbatim: [model.project["display_name"].text, model.task["title"].text]
+                .filter { !$0.isEmpty }.joined(separator: " · ")).font(studio.secondary)
+        }
+        if linkedSession.isEmpty && !model.sessionID.isEmpty {
+            Button("Show linked session") {
+                allSessions = false
+                linkedSession = model.sessionID
+            }.desktopAction(.navigation).accessibilityLabel("Show linked session \(model.sessionID)")
+        } else if !linkedSession.isEmpty {
+            if stream == "current" && scope.linkUnavailable {
                 Text("The linked session changed or is unavailable. Reopen it from Sessions or choose Show all sessions to review the list.")
             }
-            DiagnosticDetails("Session " + linkedSession)
+            Text(verbatim: "Session " + linkedSession).font(studio.secondary).textSelection(.enabled)
         }
-        Text("Filter sessions").font(.headline)
-        TextField("Project, folder, task, role or session", text: $filter).desktopFind()
+        TextField("Project, folder, task, role or session", text: $filter)
+            .desktopFind().accessibilityLabel("Filter restart records")
+        if stream == "current" {
+            currentSessions(scope)
+        } else {
+            Text("Read only · \(selection.count) selected in Current. History can’t change the selection.")
+                .font(studio.secondary)
+            if search.utf8.count > 256 || search.utf8.contains(0) {
+                Text("Shorten the search to 256 bytes or fewer and remove any null characters.")
+            } else {
+                RestartHistory(model: model, stream: stream, project: projectFilter, task: taskFilter,
+                               session: linkedSession, search: search)
+                    .id([stream, projectFilter, taskFilter, linkedSession, search, String(refresh)].map { Data($0.utf8) })
+            }
+        }
+    }
+
+    @ViewBuilder private func currentSessions(_ scope: RestartSelection) -> some View {
+        let eligible = scope.matches.filter(\.resumable)
+        let additions = eligible.filter { selection[$0.id] == nil }
+        let overLimit = selection.count + additions.count > RestartSelection.limit
         HStack {
-            Text("\(scope.visible.count) matching · \(eligible.count) eligible to resume")
+            Text("\(scope.matches.count) matching · \(eligible.count) eligible across all pages")
             Spacer()
             Button("Select eligible sessions") {
-                for row in additions { selection[row.id] = row.selectionKey }
+                guard stream == "current", selection.count + additions.count <= RestartSelection.limit else { return }
+                for row in additions where selection[row.id] == nil { selection[row.id] = row.selectionKey }
             }.desktopAction(.secondary).disabled(additions.isEmpty || overLimit || scope.stale)
+                .accessibilityLabel("Select eligible sessions, add \(additions.count) across all matching pages")
         }
         if overLimit { Text("Narrow the filter or clear some selections. You can request up to \(RestartSelection.limit) sessions.") }
+        if scope.stale {
+            staleSelections(scope)
+        } else if !scope.chosen.isEmpty {
+            StudioDisclosure("Selected projects and hidden counts") {
+                Text(verbatim: scope.projects.joined(separator: "\n")).textSelection(.enabled)
+            }
+        }
+        if scope.pages > 1 {
+            RestartPages(title: "current sessions", page: scope.page + 1, total: scope.pages,
+                         canGoBack: scope.page > 0, canAdvance: scope.page + 1 < scope.pages) {
+                page = scope.page + $0
+            }
+        }
         if scope.visible.isEmpty && linkedSession.isEmpty && filter.isEmpty {
             Text("No interrupted sessions here. Preview restart to check active sessions without stopping work.")
         } else if scope.visible.isEmpty && !filter.isEmpty {
             Text("No matches. Change the filter or choose Show all sessions.")
         }
-        ForEach(active) { row in restartRow(row) }
-        if !linkedSession.isEmpty || active.isEmpty {
-            ForEach(earlier) { row in restartRow(row) }
-        } else if !earlier.isEmpty {
-            StudioDisclosure("Other restart records (\(earlier.count))") {
-                ForEach(earlier) { row in restartRow(row) }
+        ForEach(scope.visible) { row in restartRow(row) }
+    }
+
+    @ViewBuilder private func staleSelections(_ scope: RestartSelection) -> some View {
+        StudioBadge(scope.issues.count == 1 ? "1 selection needs review" : "\(scope.issues.count) selections need review", .pending)
+        ForEach(scope.issues.keys.sorted(), id: \.self) { id in
+            let original = selection[id] ?? .null
+            let label = [original["project"].text, original["title"].text, original["role"].words, id]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+            HStack {
+                VStack(alignment: .leading) {
+                    Text(verbatim: label).font(.headline)
+                    Text(verbatim: scope.issues[id] ?? "")
+                }
+                Spacer()
+                Button("Remove selection") {
+                    if selection[id] == original { selection[id] = nil }
+                }.desktopAction(.secondary).accessibilityLabel("Remove selection for \(label)")
             }
         }
     }
@@ -1029,15 +1167,9 @@ private struct RestartPanel: View {
     @ViewBuilder private func reviewSelection(_ scope: RestartSelection) -> some View {
         Text(verbatim: scope.counts).font(.headline)
         if scope.stale {
-            Text("A selected session changed or disappeared. Clear the selection and review the current list.")
-        } else if !scope.chosen.isEmpty {
-            ScrollView {
-                Text(verbatim: scope.projects.joined(separator: "\n"))
-                    .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-            }.frame(maxHeight: studio.bodySize * 6)
-        }
-        if !scope.hidden.isEmpty && !scope.stale {
-            Text("Hidden sessions are also selected. Choose Show all sessions to review them.").font(studio.secondary.bold())
+            Text("Review the changed selections above. Remove them before you continue.").font(studio.secondary)
+        } else if !scope.hidden.isEmpty {
+            Text("Review includes selected sessions on other pages and outside the filter.").font(studio.secondary.bold())
         }
         Text("Argus Prime checks one session now or queues up to four if you select several. Resuming can use credits.")
             .font(studio.secondary)
@@ -1046,8 +1178,9 @@ private struct RestartPanel: View {
             Spacer()
             Button("Resume selected (\(scope.count))…") { resume(scope) }
                 .desktopAction(.primary)
-                .disabled(scope.stale || scope.linkUnavailable || scope.chosen.isEmpty
-                          || scope.count > RestartSelection.limit || model.pending != nil)
+                .accessibilityLabel("Review resume request, \(scope.count) selected, \(scope.hidden.count) hidden")
+                .disabled(scope.stale || scope.linkUnavailable || scope.chosen.isEmpty || model.readOnly
+                          || scope.count > RestartSelection.limit || model.pending != nil || model.busy)
         }
     }
 
@@ -1145,12 +1278,19 @@ private struct RestartPanel: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 if row.resumable {
-                    Toggle(row.label, isOn: Binding(get: { selection[row.id] != nil }, set: { check in
-                        guard !check || selection.count < RestartSelection.limit else { return }
-                        selection[row.id] = check ? row.selectionKey : nil
+                    let key = row.selectionKey
+                    let changed = selection[row.id] != nil && selection[row.id] != key
+                    Toggle(row.label, isOn: Binding(get: { selection[row.id] == key }, set: { check in
+                        if check {
+                            guard selection[row.id] == nil, selection.count < RestartSelection.limit else { return }
+                            selection[row.id] = key
+                        } else if selection[row.id] == key {
+                            selection[row.id] = nil
+                        }
                     })).toggleStyle(.checkbox)
-                        .disabled(selection[row.id] == nil && selection.count >= RestartSelection.limit)
+                        .disabled(changed || (selection[row.id] == nil && selection.count >= RestartSelection.limit))
                         .accessibilityLabel("Select \(row.label), session \(row.id)")
+                        .accessibilityValue(changed ? "Selection changed" : selection[row.id] == key ? "Selected" : "Not selected")
                 } else { Text(verbatim: row.label).font(.headline) }
                 Spacer()
                 if row.task["active_attempt"]["id"].recorded && row.task["active_attempt"]["id"] == row.candidate["attempt_id"] {
@@ -1160,28 +1300,35 @@ private struct RestartPanel: View {
                 }
             }
             Text(verbatim: row.project["repository_path"].text).font(.callout).textSelection(.enabled)
-            if let issue = row.resumeLimit, row.candidate["state"].oneOf("parked", "failed") {
+            if row.decision["reason_code"].oneOf("restart.metadata_malformed", "restart.ownership_reconciliation_required") {
+                Text("The service can’t verify this restart record. Check Recovery before continuing.")
+            } else if !row.reviewed && row.candidate["state"].oneOf("parked", "failed", "queued_capacity") {
+                Text("Can’t verify this session for resume. Refresh diagnostics or update the service.")
+            } else if let issue = row.resumeLimit, row.candidate["state"].oneOf("parked", "failed", "queued_capacity") {
                 Text(verbatim: issue)
             } else if row.resumable {
                 Text("Eligible for another check. Resume continues this session with its original provider.")
+            } else if row.exactResume && row.candidate["state"] == "queued_capacity" {
+                Text("Full access was revoked. To resume this session with prompts, choose Open Decisions, then Resume after restart.")
+            } else if row.decision["reason_code"] == "restart.complete" || row.candidate["state"].oneOf("resumed", "released_fresh_dispatch", "cancelled") {
+                Text("The restart request is closed. Check Sessions for current progress and Decisions for any remaining steps.")
             } else if row.candidate["state"] == "skipped" {
                 Text("This skipped session can’t resume. If it still blocks work, see the recovery instructions for stale sessions in Operations.")
-            } else if !row.session["provider_failure_holds"].items.isEmpty {
-                Text("A provider pause blocks this session. Review the provider hold before lifting it.")
-                Button("Review provider hold") { reviewHold(row) }.desktopAction(.navigation)
-                    .accessibilityLabel("Review provider hold for \(row.label)")
-            } else if row.candidate["state"] == "queued_capacity" || row.candidate["state"] == "admitting" {
+            } else if row.decision["reason_code"].oneOf("restart.capacity_deferred", "restart.queued_due", "restart.admission_in_progress") {
                 Text("The service is checking or waiting to resume this session. Refresh diagnostics for its latest status.")
             } else if row.candidate["state"] == "pending_reconciliation" {
                 Text("The service must confirm the previous session stopped. Check Recovery before continuing.")
-            } else if ["resumed", "released_fresh_dispatch", "cancelled"].contains(row.candidate["state"].text) {
-                Text("This record is closed. Check History for the outcome.")
             } else if row.action["kind"] == "continue_fresh_dispatch" {
                 Text("This session can’t resume. Review a new start in Decisions.")
             } else if row.action["kind"] == "recover_ownership" {
                 Text("Open Decisions to review the recovery record first.")
-            } else {
+            } else if row.session["provider_failure_holds"].items.isEmpty {
                 Text("No resume is available. Preview restart to check current conditions.")
+            }
+            if !row.session["provider_failure_holds"].items.isEmpty {
+                Text("A provider pause blocks this session. Review the provider hold before lifting it.")
+                Button("Review provider hold") { reviewHold(row) }.desktopAction(.navigation)
+                    .accessibilityLabel("Review provider hold for \(row.label)")
             }
             DiagnosticDetails("Session " + row.id, row.action["reason"].text, row.candidate["state"].words,
                               row.candidate["reason"].text, row.candidate["updated_at"].localTime,
@@ -1226,8 +1373,8 @@ private struct RestartPanel: View {
         let chosen = reviewed.chosen
         let ids = chosen.map(\.id)
         let currentScope = scope
-        guard !reviewed.stale, !currentScope.stale, !reviewed.linkUnavailable, !currentScope.linkUnavailable,
-              currentScope.hidden == reviewed.hidden,
+        guard stream == "current", !reviewed.stale, !currentScope.stale, !reviewed.linkUnavailable, !currentScope.linkUnavailable,
+              currentScope.hidden == reviewed.hidden, currentScope.chosen.map(\.id) == ids,
               (1...RestartSelection.limit).contains(ids.count), Set(ids) == Set(selection.keys), Set(ids).count == ids.count,
               chosen.allSatisfy({ row in
                   let current = RestartRow(row.candidate, state: model.state)
@@ -1235,17 +1382,20 @@ private struct RestartPanel: View {
                       && current.resumable && current.session == row.session && current.selectionKey == row.selectionKey
                       && selection[row.id] == current.selectionKey
               }) else { return model.changedSelection() }
+        let reviews: [J] = ids.map { id in
+            ["session_id": .string(id), "review_digest": selection[id]?["review_digest"] ?? .null]
+        }
         let body: J = ["kind": "restart_resume", "operation_id": .string(UUID().uuidString),
-                       "session_ids": .array(ids.map(J.string))]
+                       "session_ids": .array(ids.map(J.string)), "reviews": .array(reviews)]
         let targets = chosen.map { row in
-            let visibility = reviewed.hidden.contains(row.id) ? "Hidden by filter" : "Visible"
+            let visibility = reviewed.hidden.contains(row.id) ? "Hidden by filter or page" : "On this page"
             return """
             \(visibility) · \(row.label)
             Project \(row.project.id) · Ticket \(row.task.id) · Run \(row.candidate["attempt_id"].text)
             Session \(row.id) · Epoch \(row.session["transcript_epoch"].text)
             """
         }
-        let effect = ids.count == 1 ? "Check this session now." : "Queue up to four selected sessions. The service lists any it skips."
+        let effect = ids.count == 1 ? "Check this session now." : "One request queues up to four sessions across all pages. The service lists any it skips."
         let detail = """
         \(reviewed.counts)
         \(effect) Eligible sessions can resume work and use provider quota.\(reviewed.hidden.isEmpty ? "" : " Hidden selections are included.")
@@ -1279,38 +1429,265 @@ private struct RestartPanel: View {
                 default: return false
                 }
             }
-        }, onSuccess: { reply in
+        }, onSuccess: { _ in
             receiptLabels = Dictionary(uniqueKeysWithValues: chosen.map { ($0.id, $0.label) })
-            receipt = reply["result"]
-            selection = [:]
+            receiptID = body["operation_id"].text
             previewStamp = nil
-            model.showError("Resume requested. Check Sessions for progress and Last resume request for details.")
+            model.showError("Resume request recorded. Check Sessions for progress and Last resume request for details.")
         })
     }
+}
 
-    private var outcomes: some View {
-        let results = receipt["outcomes"].items
-        return DiagnosticCard(title: "Last resume request", symbol: "clock.arrow.circlepath") {
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Queued \(receipt["queued_ids"].items.count) · Skipped \(receipt["omitted_count"].metric). The service checks each queued session again before it starts.")
-                ForEach(results.indices, id: \.self) { index in
-                    let outcome = results[index]
-                    let label = receiptLabels[outcome["session_id"].text] ?? "Session"
-                    Text(verbatim: "\(label) · \(outcome["state"].words)").font(.headline)
-                    if outcome["delivery"] == "uncertain_or_delivered" {
-                        Text("The session may already have resumed. Check Sessions and History before requesting more work.")
-                    } else if outcome["reason_code"] == "restart.provider_failure_hold" {
-                        Text("Open Recovery to review the provider hold.")
-                    } else if outcome["reason_code"] == "restart.trip_not_ready" {
-                        Text("Review this project in Project setup.")
-                    } else if receipt["omitted_ids"].items.contains(outcome["session_id"]) {
-                        Text("Preview restart and review the current conditions before trying again.")
-                    }
-                    if outcome["next_due_at"].recorded { Text("Next check \(outcome["next_due_at"].localTime)") }
-                    DiagnosticDetails(outcome["session_id"].text, outcome["reason"].text)
+struct RestartRequestResults: View {
+    @Environment(\.studio) private var studio
+    let status: RestartRequestStatus
+    let state: J
+    var labels: [String: String] = [:]
+    @State private var page = 0
+
+    var body: some View {
+        let outcomes = status.outcomes
+        let unresolved = Set(status.unresolvedIDs)
+        let pages = max(1, (outcomes.count + 4) / 5)
+        let index = min(page, pages - 1)
+        let rows = Array(outcomes.dropFirst(index * 5).prefix(5))
+        VStack(alignment: .leading, spacing: studio.rowGap) {
+            if status.confirmed {
+                StudioBadge(outcomes.count == 1 ? "Request confirmed · 1 result" : "Request confirmed · \(outcomes.count) results", .success)
+                Text("This shows what the service recorded. Check Sessions for current progress.")
+            } else {
+                StudioBadge("\(unresolved.count) unconfirmed", .pending)
+                if status.historical {
+                    Text("Saved during an earlier connection. Any results are historical. Check Sessions before requesting more work.")
+                } else if status.result.isNull {
+                    Text("No complete result is available. Work may have started. Refresh and choose Check request status.")
+                } else {
+                    Text("Work may have started. Check Sessions and choose Check request status again.")
                 }
-                DiagnosticDetails(receipt["operation_id"].text)
-            }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !status.result.isNull && outcomes.count > 1 {
+                Text("Queued \(status.result["queued_ids"].items.count) · Skipped or held \(status.result["omitted_ids"].items.count). The service checks queued sessions again before starting.")
+            }
+            DiagnosticDetails("Request " + status.operationID)
+            if pages > 1 {
+                RestartPages(title: "resume results", page: index + 1, total: pages,
+                             canGoBack: index > 0, canAdvance: index + 1 < pages) { page = index + $0 }
+            }
+            ForEach(rows.indices, id: \.self) { offset in
+                let row = rows[offset]
+                let id = row["session_id"].text
+                let result = description(row)
+                let prefix = status.historical ? "Historical · Unconfirmed" : "Unconfirmed"
+                let outcome = unresolved.contains(id) ? "\(prefix) · \(result)" : result
+                VStack(alignment: .leading, spacing: studio.rowGap) {
+                    Divider()
+                    Text(verbatim: label(id)).font(.headline)
+                    Text(verbatim: outcome)
+                    Text(verbatim: "Session " + id).font(studio.secondary).textSelection(.enabled)
+                    DiagnosticDetails(row["reason"].text)
+                }.id(id)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func label(_ id: String) -> String {
+        guard !status.historical else { return "Earlier session" }
+        if let original = labels[id] { return original }
+        let session = state.row("active_sessions", id)
+        let candidate = state["restart_candidates"].items.first { $0["session_id"].text == id }
+        let taskID = candidate?["task_id"].text ?? session["task_id"].text
+        let task = state.row("tasks", taskID)
+        let project = state.row("projects", task["project_id"].text)
+        guard !taskID.isEmpty else { return "Task unavailable" }
+        return [project["display_name"].text, task["title"].recorded ? task["title"].text : taskID,
+                session["role"].words].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func description(_ row: J) -> String {
+        if row["delivery"] == "uncertain_or_delivered" {
+            return "This session may already have resumed. Check Sessions and History."
+        }
+        switch row["reason_code"].text {
+        case "restart.review_changed": return "Skipped after a change. Refresh and review the session again."
+        case "restart.invalid_accounting": return "Skipped. Check Recovery before making a new request."
+        case "restart.provider_failure_hold": return "On hold. Open Recovery to review the provider pause."
+        case "restart.stop_pending": return "On hold until the session stops."
+        case "restart.workspace_held": return "On hold. Check Workspace recovery."
+        case "restart.trip_not_ready": return "Couldn’t resume. Review this project in Project setup."
+        default: break
+        }
+        switch row["state"].text {
+        case "queued": return "Queued · Position \(row["ordinal"].metric)"
+        case "queued_capacity": return "No slot was available. Check Decisions for the next step."
+        case "resumed": return "The service recorded a restart."
+        case "admitting": return "The service was still checking this session."
+        case "stale_outcome_ignored": return "The service couldn’t match the launch result."
+        case "held": return "On hold. Review Recovery."
+        case "blocked": return "Blocked. Check Decisions before continuing."
+        case "failed": return "The restart failed. Check Sessions and Recovery."
+        case "omitted":
+            if row["reason"] == "bounded restart batch capacity is four sessions" {
+                return "Skipped. This request already queued four sessions."
+            }
+            return "Skipped. Review the current session before requesting more work."
+        default: return "No verified result for this session."
+        }
+    }
+}
+
+@MainActor
+private struct RestartHistory: View {
+    private struct Load: Equatable {
+        let origin: DesktopBinding
+        let refreshing: Bool
+        let unavailable: Bool
+        let step: Int
+    }
+
+    private struct Position {
+        let cursor: J
+        let ids: Set<String>
+    }
+
+    @Environment(\.studio) private var studio
+    @ObservedObject var model: DesktopModel
+    let stream: String
+    let project: String
+    let task: String
+    let session: String
+    let search: String
+    @State private var source: DesktopBinding?
+    @State private var trail: [Position] = []
+    @State private var number = 1
+    @State private var step = 0
+    @State private var page: J = .null
+    @State private var conflict = false
+    @State private var failure = ""
+
+    private var load: Load {
+        Load(origin: model.binding, refreshing: model.refreshing || model.showingRefresh,
+             unavailable: model.readOnly || model.identity == nil, step: step)
+    }
+
+    var body: some View {
+        let request = load
+        let title = stream == "candidates" ? "Earlier restart records" : "Resume refusals and fresh session reservations"
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            if conflict {
+                Text("The list changed or a page couldn’t be verified. Review the first page again.")
+                    .font(studio.secondary)
+            }
+            if request.unavailable {
+                Text("Reconnect to read restart history.")
+            } else if source != request.origin || model.showingRefresh {
+                ProgressView("Refreshing restart history…")
+            } else if !failure.isEmpty {
+                StudioBadge("Couldn’t load restart history", .error)
+                Text(verbatim: failure)
+                Text("Choose Refresh diagnostics to read the first page again.")
+            } else if page.isNull {
+                ProgressView("Reading restart history…")
+            } else if page["rows"].items.isEmpty {
+                Text("No earlier records match these filters.")
+            } else {
+                RestartPages(title: "\(title), \(page["rows"].items.count) on this page", page: number, total: nil,
+                             canGoBack: number == 2 || trail.count > 1,
+                             canAdvance: !page["next_cursor"].isNull) { direction in
+                    guard load == request, source == request.origin, !page.isNull else { return }
+                    move(direction)
+                }.disabled(request.refreshing)
+                ForEach(page["rows"].items, id: \.id) { row in
+                    record(row, origin: request.origin)
+                }
+            }
+        }
+        .task(id: request) { await read(request) }
+    }
+
+    private func move(_ direction: Int) {
+        if direction > 0 {
+            trail.append(Position(cursor: page["next_cursor"], ids: Set(page["rows"].items.map(\.id))))
+            // Once the previous cursor falls out of this window, offer the first page instead.
+            if trail.count > 10 { trail.removeFirst() }
+            number += 1
+        } else if direction < 0 {
+            trail.removeLast()
+            number -= 1
+        } else {
+            reset()
+        }
+        page = .null
+        conflict = false
+        step += 1
+    }
+
+    private func reset() {
+        page = .null
+        trail = []
+        number = 1
+        failure = ""
+    }
+
+    private func read(_ request: Load) async {
+        guard !Task.isCancelled, load == request else { return }
+        if source != request.origin || model.showingRefresh || request.unavailable {
+            if source != nil && number > 1 { conflict = true }
+            reset()
+            source = request.origin
+        }
+        guard !request.unavailable, !request.refreshing, page.isNull, failure.isEmpty else { return }
+        let query: J = ["revision": .string(request.origin.revision), "stream": .string(stream),
+                        "all_projects": .bool(project.isEmpty), "project_id": project.isEmpty ? .null : .string(project),
+                        "task_id": task.isEmpty ? .null : .string(task), "session_id": session.isEmpty ? .null : .string(session),
+                        "search": .string(search), "cursor": trail.last?.cursor ?? .null]
+        do {
+            let reply = try await model.restartHistory(query, excluding: Set(trail.flatMap(\.ids)))
+            guard !Task.isCancelled, load == request else { return }
+            guard !trail.contains(where: { $0.cursor == reply["next_cursor"] }) else { throw DesktopError.stale }
+            page = reply
+        } catch {
+            guard !Task.isCancelled, load == request else { return }
+            reset()
+            let problem = error as? DesktopError ?? .unavailable
+            switch problem {
+            case .stale, .invalid, .refused:
+                // Allow one fresh snapshot and first page. A second conflict needs an explicit refresh.
+                if !conflict {
+                    conflict = true
+                    step += 1
+                    model.refresh()
+                    return
+                }
+            default: break
+            }
+            failure = problem.localizedDescription
+        }
+    }
+
+    @ViewBuilder private func record(_ row: J, origin: DesktopBinding) -> some View {
+        let label = [row["project_name"].text, row["task_title"].text, row["role"].words,
+                     row["provider"].text, row["executable_version"].text].filter { !$0.isEmpty }.joined(separator: " · ")
+        let taskID = row["task_id"].text
+        let projectID = row["project_id"].text
+        Divider()
+        Text(verbatim: label).font(.headline)
+        if stream == "refusals" {
+            StudioBadge(row["kind"] == "session.resume.rejected" ? "Resume refused" : "Fresh session reserved")
+        }
+        Text(verbatim: row["summary"].text)
+        Text(verbatim: "\(row["recorded_at"].localTime) · Session \(row["session_id"].text)")
+            .font(studio.secondary).textSelection(.enabled)
+        if model.state.row("tasks", taskID)["project_id"] == row["project_id"],
+           !model.state.row("projects", projectID).isNull {
+            Button("Open task") {
+                guard model.binding == origin, source == origin, page["rows"].items.contains(row) else {
+                    return model.changedSelection()
+                }
+                model.openOverview(.inbox, revision: origin.revision, project: projectID, task: taskID)
+            }.desktopAction(.navigation).accessibilityLabel("Open task for \(label), session \(row["session_id"].text)")
+        } else {
+            Text("This task is no longer available in the current workspace.").font(studio.secondary)
         }
     }
 }

@@ -918,13 +918,16 @@ private struct StudioWorkspace: View {
 
     private func recovery(_ record: SavedMutation) -> some View {
         let checked = model.checkedRequest == record.id && model.checkedRevision == model.state["revision"].text
+        let restart = model.pending == record ? model.pendingRestart : nil
         return VStack(alignment: .leading, spacing: 6) {
             Label("Request unconfirmed · " + record.title, systemImage: "exclamationmark.triangle").font(.headline)
             StudioDisclosure("Details") {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
-                        if !record.projectID.isEmpty { Text(verbatim: "Project " + record.projectID) }
-                        if !record.taskID.isEmpty { Text(verbatim: "Task " + record.taskID) }
+                        if restart == nil {
+                            if !record.projectID.isEmpty { Text(verbatim: "Project " + record.projectID) }
+                            if !record.taskID.isEmpty { Text(verbatim: "Task " + record.taskID) }
+                        }
                         if !record.operationID.isEmpty { Text(verbatim: record.operationID) }
                         if let saved = record.savedAt {
                             Text("Saved on this Mac \(Date(timeIntervalSince1970: TimeInterval(saved)).formatted(date: .abbreviated, time: .shortened))")
@@ -943,6 +946,10 @@ private struct StudioWorkspace: View {
             }
             if offline {
                 Text("This action is saved in the original workspace. Reconnect to check it. Nothing is resent automatically.")
+            } else if let restart {
+                Text(restart.historical
+                     ? "This request belongs to an earlier connection. Check request status reads historical results only."
+                     : "Check request status reads the saved resume request without sending it again. Work may already have started.")
             } else if record.identity != model.identity {
                 Text("This request belongs to a previous service session. Inspect the current workspace before removing the record.")
             } else if record.request?.isTargetReview == true {
@@ -968,8 +975,15 @@ private struct StudioWorkspace: View {
                     Button("Check connection") { send(.refresh) }.disabled(workspace.busy)
                     CopyRecoveryDetails(model: workspace, pending: record)
                 } else {
-                    Button("Check request status") { model.checkRequestStatus() }
-                    if record.recovery == .inspect, record.identity == model.identity, !record.taskID.isEmpty, !record.projectID.isEmpty,
+                    Button("Check request status") {
+                        guard model.pending == record else { return }
+                        model.checkRequestStatus()
+                    }.accessibilityLabel(Text(verbatim: restart.map {
+                        let sessions = $0.sessionIDs.count == 1 ? "1 session" : "\($0.sessionIDs.count) sessions"
+                        return "Check request status for \(sessions) without resending"
+                    } ?? "Check request status"))
+                    if restart == nil, record.recovery == .inspect, record.identity == model.identity,
+                       !record.taskID.isEmpty, !record.projectID.isEmpty,
                        model.state.row("tasks", record.taskID)["project_id"].text == record.projectID {
                         Button("Inspect task") {
                             model.openOverview(.inbox, revision: model.state["revision"].text,
@@ -984,7 +998,7 @@ private struct StudioWorkspace: View {
                         }
                     }
                 }
-                if !offline && model.canRecover {
+                if restart == nil && !offline && model.canRecover {
                     Button(recoveryTitle(record.recovery)) {
                         model.reviewRecovery()
                     }
@@ -992,12 +1006,20 @@ private struct StudioWorkspace: View {
                 Spacer()
                 if !offline && model.storageAvailable {
                     Button("Remove saved request…") {
+                        guard model.pending == record else { return }
                         model.reviewRemoval()
-                    }.disabled(!checked && (record.request?.setsCapacity == true || record.request?.cleansWorkspace == true ||
+                    }.accessibilityHint(restart == nil ? "" : "Removes the local record only. Work can still continue.")
+                    .disabled(!checked && (record.request?.setsCapacity == true || record.request?.cleansWorkspace == true ||
                         record.request?.resumesReviewCommit == true || record.request?.isTargetReview == true ||
                         record.deliveryInspectionTarget != nil || record.request?.kind == "set_delivery_repository"))
                 }
             }.controlSize(.small)
+            if let restart {
+                Text("Removing the saved request can’t cancel work or prove the service never received it.")
+                StudioDisclosure("Session results · \(restart.unresolvedIDs.count) unconfirmed") {
+                    RestartRequestResults(status: restart, state: model.state)
+                }.id(record.id)
+            }
         }
         .font(studio.secondary).padding(studio.inset).frame(maxWidth: .infinity, alignment: .leading)
         .background(studio.colors.warningFill)

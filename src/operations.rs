@@ -190,6 +190,24 @@ impl ReworkReservation {
 const MAX_RESTART_SELECTION: usize = 200;
 const MAX_RESTART_BATCH: usize = 4;
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartReview {
+    pub session_id: String,
+    pub review_digest: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestartReceiptRequest {
+    operation_id: String,
+    session_ids: Vec<String>,
+    reviews: Vec<RestartReview>,
+    cursor: Option<String>,
+}
+
+const REVIEW_CHANGED: &str = "This session changed after review. Refresh and review it again.";
+
 pub(crate) const ROLE_CONTEXT_OUTPUT_BYTES: usize = 4096;
 const MAX_RESTART_REPLACEMENT_FAILURES: u8 = 3;
 const MAX_BLOCKING_OPERATIONS: usize = 16;
@@ -1779,11 +1797,16 @@ impl Application {
         operation_id: &str,
         selected: Option<&[String]>,
     ) -> Result<serde_json::Value> {
-        let _guard = self
-            .coordinator_lock
-            .lock()
-            .map_err(|_| anyhow!("coordinator mutex is poisoned"))?;
-        self.resume_restart_sessions_inner(operation_id, selected)
+        self.resume_restart_sessions_inner(operation_id, selected, None)
+    }
+
+    pub fn resume_reviewed_restart_sessions(
+        &self,
+        operation_id: &str,
+        selected: &[String],
+        reviews: &[RestartReview],
+    ) -> Result<serde_json::Value> {
+        self.resume_restart_sessions_inner(operation_id, Some(selected), Some(reviews))
     }
 
     pub(crate) fn auto_resume_one(
@@ -1905,7 +1928,7 @@ impl Application {
         };
         // Admission is one transaction; finishing it may already have resumed the session.
         let start = self
-            .start_restart_admission(&session, automatic, false, None)
+            .start_restart_admission(&session, automatic, false, None, None)
             .map_err(|error| auto_resume_failure(error, &session, &attempt, StepEffect::None))?;
         let result = self.finish_restart_admission(start).map_err(|error| {
             auto_resume_failure(error, &session, &attempt, StepEffect::Possible)
@@ -1915,16 +1938,11 @@ impl Application {
         ))
     }
 
-    fn resume_restart_sessions_inner(
-        &self,
+    fn restart_request(
         operation_id: &str,
         selected: Option<&[String]>,
-    ) -> Result<serde_json::Value> {
-        self.store
-            .require_execution_unheld("restart session resume")?;
-        if !self.dispatch_enabled() {
-            bail!("service is draining; restart resume is disabled")
-        }
+        reviews: Option<&[RestartReview]>,
+    ) -> Result<(Vec<String>, String)> {
         if selected.is_some_and(|sessions| sessions.is_empty()) {
             bail!("Resume selected requires at least one session")
         }
@@ -1946,19 +1964,130 @@ impl Application {
                 }
             }
         }
-        let request = if selected.is_some() {
+        let request = if let Some(reviews) = reviews {
+            if ids.is_empty()
+                || selected.is_none_or(|selection| selection.len() != ids.len())
+                || operation_id.contains('\0')
+                || reviews.len() != ids.len()
+                || reviews.iter().zip(&ids).any(|(review, id)| {
+                    review.session_id != *id
+                        || id.contains('\0')
+                        || review.review_digest.len() != 64
+                        || !review
+                            .review_digest
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+            {
+                bail!("Refresh the restart list and review each selected session again.")
+            }
+            serde_json::json!({"version":1,"mode":"selected","selected":ids,"reviews":reviews})
+        } else if selected.is_some() {
             serde_json::json!({"mode":"selected","selected":ids})
         } else {
             serde_json::json!({"mode":"eligible"})
         };
-        let request_hash = json_hash(&request)?;
-        if let Some(receipt) = self.store.operation_receipt(
-            operation_id,
-            "human_control",
-            "restart_resume",
-            &request_hash,
-        )? {
-            return Ok(receipt);
+        Ok((ids, json_hash(&request)?))
+    }
+
+    pub(crate) fn restart_receipt_page(
+        &self,
+        request: RestartReceiptRequest,
+    ) -> Result<serde_json::Value> {
+        let (ids, request_hash) = Self::restart_request(
+            &request.operation_id,
+            Some(&request.session_ids),
+            Some(&request.reviews),
+        )?;
+        let mut result = self
+            .store
+            .operation_receipt(
+                &request.operation_id,
+                "human_control",
+                "restart_resume",
+                &request_hash,
+            )?
+            .context("No matching restart receipt is available. Check again before retrying.")?;
+        validate_restart_receipt(&request.operation_id, &request.reviews, &result)?;
+        let digest = json_hash(&result)?;
+        let boot = self.service_boot_id();
+        let identity = serde_json::json!({
+            "operation_id":request.operation_id,"request_hash":request_hash,"receipt_digest":digest
+        });
+        // A receipt can settle while it is being inspected. Only that change or
+        // a service change invalidates this cursor, not an unrelated workspace edit.
+        let position =
+            crate::workflow::history_read_position(request.cursor.as_deref(), boot, 1, &identity)?;
+        let start = match position.as_slice() {
+            [] if request.cursor.is_none() => 0,
+            [ordinal] => {
+                let start = ordinal.parse::<usize>()?;
+                if start == 0
+                    || start >= ids.len()
+                    || start % 40 != 0
+                    || request.cursor.as_ref()
+                        != Some(&crate::workflow::history_cursor(
+                            boot,
+                            1,
+                            &identity,
+                            vec![start.to_string()],
+                        )?)
+                {
+                    bail!("Invalid restart receipt page. Check the request again.")
+                }
+                start
+            }
+            _ => bail!("Invalid restart receipt page. Check the request again."),
+        };
+        let end = (start + 40).min(ids.len());
+        let next = if end < ids.len() {
+            Some(crate::workflow::history_cursor(
+                boot,
+                1,
+                &identity,
+                vec![end.to_string()],
+            )?)
+        } else {
+            None
+        };
+        let outcomes = result["outcomes"]
+            .as_array_mut()
+            .context("Missing restart outcomes")?;
+        outcomes.truncate(end);
+        outcomes.drain(..start);
+        Ok(serde_json::json!({
+            "instance_key":self.paths.root_key(),"incarnation":boot,"request_hash":request_hash,
+            "receipt_digest":digest,"cursor":request.cursor,"next_cursor":next,
+            "start":start,"total":ids.len(),"result":result
+        }))
+    }
+
+    fn resume_restart_sessions_inner(
+        &self,
+        operation_id: &str,
+        selected: Option<&[String]>,
+        reviews: Option<&[RestartReview]>,
+    ) -> Result<serde_json::Value> {
+        let (ids, request_hash) = Self::restart_request(operation_id, selected, reviews)?;
+        // Drain must wait to capture desired-running sessions until direct launch and settlement finish.
+        let _coordinator = self
+            .coordinator_lock
+            .lock()
+            .map_err(|_| anyhow!("coordinator mutex is poisoned"))?;
+        if reviews.is_none() {
+            self.store
+                .require_execution_unheld("restart session resume")?;
+            if !self.dispatch_enabled() {
+                bail!("service is draining; restart resume is disabled")
+            }
+            if let Some(receipt) = self.store.operation_receipt(
+                operation_id,
+                "human_control",
+                "restart_resume",
+                &request_hash,
+            )? {
+                return Ok(receipt);
+            }
         }
         if selected.is_some() && ids.len() == 1 {
             let start = self.start_restart_admission(
@@ -1966,6 +2095,7 @@ impl Application {
                 false,
                 true,
                 Some((operation_id, &request_hash)),
+                reviews.map(|rows| &rows[0]),
             )?;
             return self.finish_restart_admission(start);
         }
@@ -1973,7 +2103,23 @@ impl Application {
             operation_id,
             &request_hash,
             selected.map(|_| ids.as_slice()),
+            reviews,
         )
+    }
+
+    fn require_reviewed_restart_dispatch(&self, tx: &Transaction<'_>) -> Result<()> {
+        if !self.dispatch_enabled() || self.is_draining() {
+            bail!("service is draining; restart resume is disabled")
+        }
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM recovery_records
+             WHERE id='database-restore-hold' AND state='attention_required')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            bail!("restart session resume is disabled by the database restore hold")
+        }
+        Ok(())
     }
 
     fn queue_restart_batch(
@@ -1981,30 +2127,40 @@ impl Application {
         operation_id: &str,
         request_hash: &str,
         selected: Option<&[String]>,
+        reviews: Option<&[RestartReview]>,
     ) -> Result<serde_json::Value> {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.store.lock()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if let Some(receipt) = restart_receipt_in(&tx, operation_id, request_hash)? {
+        if let Some(receipt) = restart_receipt_in(&tx, operation_id, request_hash, reviews)? {
             return Ok(receipt);
         }
-        let selected_set = selected.map(|ids| ids.iter().cloned().collect::<HashSet<_>>());
+        let changed = if let Some(rows) = reviews {
+            self.require_reviewed_restart_dispatch(&tx)?;
+            Some(changed_restart_reviews(&tx, rows)?)
+        } else {
+            None
+        };
         let candidates = {
-            let mut statement = tx.prepare(
-                "SELECT rc.session_id,rg.role,rc.state,rc.reason,rc.result_json,rc.created_at
+            let scope = if selected.is_some() {
+                "rc.session_id IN (SELECT value FROM json_each(?1))"
+            } else {
+                "?1 IS NULL"
+            };
+            let mut statement = tx.prepare(&format!(
+                "SELECT rc.session_id,rc.state,rc.reason,rc.result_json
                  FROM restart_candidates rc JOIN sessions s ON s.id=rc.session_id
                  JOIN role_generations rg ON rg.id=s.role_generation_id
+                 WHERE {scope}
                  ORDER BY CASE rg.role WHEN 'manager' THEN 0 ELSE 1 END,rc.created_at,rc.session_id",
-            )?;
+            ))?;
             let rows = statement
-                .query_map([], |row| {
+                .query_map([selected.map(serde_json::to_string).transpose()?], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2018,19 +2174,11 @@ impl Application {
         let mut omitted = Vec::new();
         let mut outcomes = Vec::new();
         let mut accepted = Vec::new();
-        for (session, _role, state, reason, raw_result, _created_at) in candidates {
-            if selected.is_none()
-                && !matches!(state.as_str(), "parked" | "queued_capacity" | "failed")
-            {
-                continue;
-            }
-            if selected_set
-                .as_ref()
-                .is_some_and(|selection| !selection.contains(&session))
-            {
-                continue;
-            }
+        for (session, state, reason, raw_result) in candidates {
             if !matches!(state.as_str(), "parked" | "queued_capacity" | "failed") {
+                if selected.is_none() {
+                    continue;
+                }
                 omitted.push(session.clone());
                 outcomes.push(serde_json::json!({
                     "session_id":session,
@@ -2045,10 +2193,41 @@ impl Application {
             let invalid = || {
                 format!("No sessions were queued by this request. Restart candidate {session} has invalid durable accounting. Review its recovery details before retrying Resume eligible.")
             };
-            let result = RestartCandidateResult::parse(&raw_result).with_context(invalid)?;
-            result
-                .validate_candidate_state(&state, &session)
-                .with_context(invalid)?;
+            let result = match checked_restart_result(&raw_result, &state, &session) {
+                Ok(result) => result,
+                Err(_) if reviews.is_some() => {
+                    // Nothing is written until every qualifying member has been checked.
+                    let ids = selected.context("Missing reviewed selection")?;
+                    let reason = invalid();
+                    let refused = ids.iter().map(|id| serde_json::json!({
+                        "session_id":id,"state":"omitted","reason_code":"restart.invalid_accounting",
+                        "reason":reason,"invalid_session_id":session
+                    })).collect();
+                    let result = restart_operation_result(
+                        Some(operation_id),
+                        "selected",
+                        ids,
+                        &[],
+                        ids,
+                        refused,
+                    );
+                    insert_restart_receipt_in(&tx, operation_id, request_hash, &result, &now)?;
+                    tx.commit()?;
+                    return Ok(result);
+                }
+                Err(error) => return Err(error.context(invalid())),
+            };
+            if changed
+                .as_ref()
+                .is_some_and(|ids| ids.contains(session.as_str()))
+            {
+                omitted.push(session.clone());
+                outcomes.push(serde_json::json!({
+                    "session_id":session,"state":"omitted","reason":REVIEW_CHANGED,
+                    "reason_code":"restart.review_changed"
+                }));
+                continue;
+            }
             if let Some(batch) = result.restart.active_batch() {
                 omitted.push(session.clone());
                 outcomes.push(serde_json::json!({
@@ -2056,6 +2235,13 @@ impl Application {
                     "state":"omitted",
                     "reason":"candidate already belongs to an active restart batch",
                     "batch_operation_id":batch.operation_id,
+                }));
+                continue;
+            }
+            if reviews.is_some() && state == "queued_capacity" {
+                omitted.push(session.clone());
+                outcomes.push(serde_json::json!({
+                    "session_id":session,"state":"omitted","reason":"This session is already queued."
                 }));
                 continue;
             }
@@ -2074,6 +2260,16 @@ impl Application {
                 outcomes.push(serde_json::json!({"session_id":session,"state":"omitted","reason":"session is not a durable restart candidate"}));
                 continue;
             };
+            if reviews.is_some()
+                && crate::store::failure_stop_fence(&tx, &facts.attempt_id)?.is_some()
+            {
+                omitted.push(session.clone());
+                outcomes.push(serde_json::json!({
+                    "session_id":session,"state":"held","reason_code":"restart.stop_pending",
+                    "reason":"The failed-session stop keeps this task paused."
+                }));
+                continue;
+            }
             if let Some(gate) = facts
                 .task_access_gate(true)
                 .or_else(|| facts.admission_gate(false))
@@ -2085,6 +2281,9 @@ impl Application {
                 continue;
             }
             if let Err(error) = crate::trip::require_attempt_ready(&tx, &facts.attempt_id, None) {
+                if reviews.is_some() && error.is::<rusqlite::Error>() {
+                    return Err(error);
+                }
                 omitted.push(session.clone());
                 outcomes.push(serde_json::json!({
                     "session_id":session,"state":"omitted","reason":format!("{error:#}"),"reason_code":"restart.trip_not_ready"
@@ -2096,6 +2295,9 @@ impl Application {
                 &facts.attempt_id,
                 &facts.role_generation_id,
             ) {
+                if reviews.is_some() && error.is::<rusqlite::Error>() {
+                    return Err(error);
+                }
                 omitted.push(session.clone());
                 outcomes.push(serde_json::json!({
                     "session_id":session,"state":"omitted","reason":error.to_string(),"reason_code":"restart.explorer_inactive"
@@ -2153,6 +2355,18 @@ impl Application {
                 "batch_operation_id":operation_id,"ordinal":index + 1
             }));
         }
+        if let Some(reviews) = reviews {
+            let order: HashMap<_, _> = reviews
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (row.session_id.as_str(), i))
+                .collect();
+            outcomes.sort_by_key(|row| {
+                row["session_id"]
+                    .as_str()
+                    .and_then(|id| order.get(id).copied())
+            });
+        }
         let result = restart_operation_result(
             Some(operation_id),
             if selected.is_some() {
@@ -2176,16 +2390,42 @@ impl Application {
         automatic: bool,
         bypass_capacity_delay: bool,
         receipt: Option<(&str, &str)>,
+        review: Option<&RestartReview>,
     ) -> Result<RestartAdmissionStart> {
         let now = Utc::now();
         let now_text = now.to_rfc3339();
         let mut connection = self.store.lock()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some((operation_id, request_hash)) = receipt {
-            if let Some(existing) = restart_receipt_in(&tx, operation_id, request_hash)? {
+            if let Some(existing) = restart_receipt_in(
+                &tx,
+                operation_id,
+                request_hash,
+                review.map(std::slice::from_ref),
+            )? {
                 return Ok(RestartAdmissionStart::Finished(existing));
             }
         }
+        if review.is_some() {
+            self.require_reviewed_restart_dispatch(&tx)?;
+        }
+        let finish =
+            |tx: Transaction<'_>, outcome: serde_json::Value| -> Result<RestartAdmissionStart> {
+                let ids = [session.to_owned()];
+                let result = restart_operation_result(
+                    receipt.map(|value| value.0),
+                    if automatic { "auto" } else { "selected" },
+                    &ids,
+                    &[],
+                    &ids,
+                    vec![outcome],
+                );
+                if let Some((operation_id, request_hash)) = receipt {
+                    insert_restart_receipt_in(&tx, operation_id, request_hash, &result, &now_text)?;
+                }
+                tx.commit()?;
+                Ok(RestartAdmissionStart::Finished(result))
+            };
         let candidate: Option<(String, String, String)> = tx
             .query_row(
                 "SELECT state,reason,result_json FROM restart_candidates WHERE session_id=?1",
@@ -2197,48 +2437,47 @@ impl Application {
             let outcome = serde_json::json!({
                 "session_id":session,"state":"omitted","reason":"session is not a durable restart candidate"
             });
-            let result = restart_operation_result(
-                receipt.map(|value| value.0),
-                if automatic { "auto" } else { "selected" },
-                &[session.to_owned()],
-                &[],
-                &[session.to_owned()],
-                vec![outcome],
-            );
-            if let Some((operation_id, request_hash)) = receipt {
-                insert_restart_receipt_in(&tx, operation_id, request_hash, &result, &now_text)?;
-            }
-            tx.commit()?;
-            return Ok(RestartAdmissionStart::Finished(result));
+            return finish(tx, outcome);
         };
-        let mut candidate_result =
-            RestartCandidateResult::parse(&raw_result).with_context(|| {
-                format!("restart candidate {session} has invalid durable accounting")
-            })?;
-        candidate_result
-            .validate_candidate_state(&candidate_state, session)
-            .with_context(|| {
-                format!("restart candidate {session} has invalid durable accounting")
-            })?;
+        let mut candidate_result = match checked_restart_result(
+            &raw_result,
+            &candidate_state,
+            session,
+        ) {
+            Ok(result) => result,
+            Err(_) if review.is_some() => {
+                return finish(
+                    tx,
+                    serde_json::json!({
+                        "session_id":session,"state":"omitted","reason_code":"restart.invalid_accounting",
+                        "reason":"This session has invalid durable accounting. Check recovery before trying again."
+                    }),
+                )
+            }
+            Err(error) => {
+                return Err(error.context(format!(
+                    "restart candidate {session} has invalid durable accounting"
+                )))
+            }
+        };
+        if let Some(row) = review {
+            if !changed_restart_reviews(&tx, std::slice::from_ref(row))?.is_empty() {
+                return finish(
+                    tx,
+                    serde_json::json!({
+                        "session_id":session,"state":"omitted","reason_code":"restart.review_changed",
+                        "reason":REVIEW_CHANGED
+                    }),
+                );
+            }
+        }
         if candidate_state == "admitting" {
             let outcome = serde_json::json!({
                 "session_id":session,
                 "state":"omitted",
                 "reason":"an existing serialized restart admission still owns this candidate"
             });
-            let result = restart_operation_result(
-                receipt.map(|value| value.0),
-                if automatic { "auto" } else { "selected" },
-                &[session.to_owned()],
-                &[],
-                &[session.to_owned()],
-                vec![outcome],
-            );
-            if let Some((operation_id, request_hash)) = receipt {
-                insert_restart_receipt_in(&tx, operation_id, request_hash, &result, &now_text)?;
-            }
-            tx.commit()?;
-            return Ok(RestartAdmissionStart::Finished(result));
+            return finish(tx, outcome);
         }
         if !matches!(
             candidate_state.as_str(),
@@ -2250,19 +2489,7 @@ impl Application {
                 "reason":candidate_reason,
                 "candidate_state":candidate_state
             });
-            let result = restart_operation_result(
-                receipt.map(|value| value.0),
-                if automatic { "auto" } else { "selected" },
-                &[session.to_owned()],
-                &[],
-                &[session.to_owned()],
-                vec![outcome],
-            );
-            if let Some((operation_id, request_hash)) = receipt {
-                insert_restart_receipt_in(&tx, operation_id, request_hash, &result, &now_text)?;
-            }
-            tx.commit()?;
-            return Ok(RestartAdmissionStart::Finished(result));
+            return finish(tx, outcome);
         }
         if !bypass_capacity_delay && !restart_due(&candidate_result.restart.next_due_at, &now)? {
             let outcome = serde_json::json!({
@@ -2279,8 +2506,9 @@ impl Application {
                 vec![outcome],
             )));
         }
+        let reviewed_queue = review.is_some() && candidate_state == "queued_capacity";
         if let Some((operation_id, _)) = receipt {
-            if candidate_result.restart.active_batch().is_none() {
+            if !reviewed_queue && candidate_result.restart.active_batch().is_none() {
                 candidate_result.restart.begin_batch(RestartBatchV1 {
                     operation_id: operation_id.to_owned(),
                     ordinal: 1,
@@ -2290,6 +2518,9 @@ impl Application {
             }
         }
         if let Some(held) = crate::store::provider_failure_hold_for_session(&tx, session)? {
+            if review.is_some() {
+                return finish(tx, held_restart_outcome(session, &held));
+            }
             return Ok(RestartAdmissionStart::Finished(restart_operation_result(
                 receipt.map(|value| value.0),
                 if automatic { "auto" } else { "selected" },
@@ -2304,10 +2535,45 @@ impl Application {
             &self.store.compatibility_bundles,
             Some(session),
         )?;
-        let facts = facts
-            .pop()
-            .ok_or_else(|| anyhow!("session is not a durable restart candidate"))?;
-        crate::store::require_failure_stop_released(&tx, &facts.attempt_id)?;
+        let Some(facts) = facts.pop() else {
+            if review.is_none() {
+                bail!("session is not a durable restart candidate")
+            }
+            return finish(
+                tx,
+                serde_json::json!({
+                    "session_id":session,"state":"omitted","reason":"This session is no longer a restart candidate."
+                }),
+            );
+        };
+        // Revocation stops the background worker. Only a fresh explicit request
+        // may resume that member, keeping its original batch and ordinal.
+        if reviewed_queue
+            && (facts.task_access_gate(true)
+                != Some(crate::recovery::RestartGate::ExplicitResumeRequired)
+                || candidate_result
+                    .get("native_resume_forbidden")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true))
+        {
+            return finish(
+                tx,
+                serde_json::json!({
+                    "session_id":session,"state":"omitted","reason":"This session is already queued or being admitted."
+                }),
+            );
+        }
+        if let Err(error) = crate::store::require_failure_stop_released(&tx, &facts.attempt_id) {
+            if review.is_none() || error.is::<rusqlite::Error>() {
+                return Err(error);
+            }
+            return finish(
+                tx,
+                serde_json::json!({
+                    "session_id":session,"state":"held","reason_code":"restart.stop_pending","reason":error.to_string()
+                }),
+            );
+        }
         // Recheck in the admission transaction. A preference or grant change
         // during selection must leave the candidate parked for manual resume.
         let held = if automatic
@@ -2326,40 +2592,42 @@ impl Application {
                 .map(|gate| (gate.reason_code(), gate.message()))
         };
         if let Some((code, reason)) = held {
-            let result = restart_operation_result(
-                receipt.map(|value| value.0),
-                if automatic { "auto" } else { "selected" },
-                &[session.to_owned()],
-                &[],
-                &[session.to_owned()],
-                vec![
-                    serde_json::json!({"session_id":session,"state":"omitted","reason":reason,"reason_code":code}),
-                ],
+            return finish(
+                tx,
+                serde_json::json!({
+                    "session_id":session,"state":"omitted","reason":reason,"reason_code":code
+                }),
             );
-            if let Some((operation_id, request_hash)) = receipt {
-                insert_restart_receipt_in(&tx, operation_id, request_hash, &result, &now_text)?;
-            }
-            tx.commit()?;
-            return Ok(RestartAdmissionStart::Finished(result));
         }
-        let refusal = facts
-            .admission_gate(automatic)
-            .map(|gate| (gate.reason_code().to_owned(), gate.message().to_owned()))
-            .or_else(|| {
-                crate::store::require_restart_role_authority(
-                    &tx,
-                    &facts.attempt_id,
-                    &facts.role_generation_id,
-                )
-                .err()
-                .map(|error| ("restart.explorer_inactive".to_owned(), error.to_string()))
-            })
-            .or_else(|| {
-                crate::trip::require_attempt_ready(&tx, &facts.attempt_id, None)
-                    .err()
-                    .map(|error| ("restart.trip_not_ready".to_owned(), format!("{error:#}")))
-            });
+        let refusal = if let Some(gate) = facts.admission_gate(automatic) {
+            Some((gate.reason_code(), gate.message().to_owned()))
+        } else if let Err(error) = crate::store::require_restart_role_authority(
+            &tx,
+            &facts.attempt_id,
+            &facts.role_generation_id,
+        ) {
+            if review.is_some() && error.is::<rusqlite::Error>() {
+                return Err(error);
+            }
+            Some(("restart.explorer_inactive", error.to_string()))
+        } else if let Err(error) = crate::trip::require_attempt_ready(&tx, &facts.attempt_id, None)
+        {
+            if review.is_some() && error.is::<rusqlite::Error>() {
+                return Err(error);
+            }
+            Some(("restart.trip_not_ready", format!("{error:#}")))
+        } else {
+            None
+        };
         if let Some((reason_code, reason)) = refusal {
+            if reviewed_queue {
+                return finish(
+                    tx,
+                    serde_json::json!({
+                        "session_id":session,"state":"omitted","reason_code":reason_code,"reason":reason
+                    }),
+                );
+            }
             candidate_result.restart.terminalize_batch();
             candidate_result.set(
                 "admission_rejection",
@@ -2384,21 +2652,20 @@ impl Application {
                 "session_id":session,"state":"blocked","reason":reason,"reason_code":reason_code,
                 "prior_reason":candidate_reason
             });
-            let result = restart_operation_result(
-                receipt.map(|value| value.0),
-                if automatic { "auto" } else { "selected" },
-                &[session.to_owned()],
-                &[],
-                &[session.to_owned()],
-                vec![outcome],
-            );
-            if let Some((operation_id, request_hash)) = receipt {
-                insert_restart_receipt_in(&tx, operation_id, request_hash, &result, &now_text)?;
-            }
-            tx.commit()?;
-            return Ok(RestartAdmissionStart::Finished(result));
+            return finish(tx, outcome);
         }
-        crate::scheduler::run_controls::reacquire(&tx, &facts.attempt_id)?;
+        if let Err(error) = crate::scheduler::run_controls::reacquire(&tx, &facts.attempt_id) {
+            if review.is_none() || error.is::<rusqlite::Error>() {
+                return Err(error);
+            }
+            return finish(
+                tx,
+                serde_json::json!({
+                    "session_id":session,"state":"held","reason_code":"restart.workspace_held",
+                    "reason":error.to_string()
+                }),
+            );
+        }
         let (prior_transcript_epoch, resume_count): (String, i64) = tx.query_row(
             "SELECT transcript_epoch,resume_count FROM sessions WHERE id=?1",
             rusqlite::params![session],
@@ -2459,16 +2726,10 @@ impl Application {
             rusqlite::params![now_text, facts.attempt_id],
         )?;
         if let Some((operation_id, request_hash)) = receipt {
-            let reserved = restart_operation_result(
-                Some(operation_id),
-                "selected",
-                &[session.to_owned()],
-                &[],
-                &[],
-                vec![serde_json::json!({
-                    "session_id":session,"state":"admitting","admission_id":admission_id
-                })],
-            );
+            let mut reserved = pending_restart_result(operation_id, session, &admission_id);
+            if let Some(row) = review {
+                reserved["outcomes"][0]["review_digest"] = row.review_digest.as_str().into();
+            }
             insert_restart_receipt_in(&tx, operation_id, request_hash, &reserved, &now_text)?;
         }
         tx.commit()?;
@@ -7003,6 +7264,256 @@ fn restart_capacity_delay(deferrals: u32) -> i64 {
     }
 }
 
+fn valid_restart_id(value: &serde_json::Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|id| !id.trim().is_empty() && id.len() <= 512 && !id.contains('\0'))
+}
+
+// The same refusal blocks direct admission but omits a member of an existing queue.
+fn restart_admission_refusal(code: &str) -> bool {
+    use crate::recovery::RestartGate;
+
+    let gates = [
+        RestartGate::FreshOnlyRole,
+        RestartGate::ReplacementLimitReached,
+        RestartGate::NativeBindingUnavailable,
+        RestartGate::NativeHistoryMissing,
+        RestartGate::CurrentCapabilityMissing,
+        RestartGate::IsolatedValidation,
+        RestartGate::CurrentAttemptMissing,
+        RestartGate::CurrentGenerationMissing,
+        RestartGate::CurrentConfigurationMissing,
+        RestartGate::QueueHeld,
+        RestartGate::ReviewDeliveryMissing,
+        RestartGate::ControlHeld,
+        RestartGate::AttentionHeld,
+    ];
+    matches!(code, "restart.explorer_inactive" | "restart.trip_not_ready")
+        || gates.iter().any(|gate| gate.reason_code() == code)
+}
+
+fn validate_restart_receipt(
+    operation_id: &str,
+    reviews: &[RestartReview],
+    result: &serde_json::Value,
+) -> Result<()> {
+    const INVALID: &str = "The restart receipt is inconsistent. Check the request again.";
+    let ids = reviews.iter().map(|r| &r.session_id).collect::<Vec<_>>();
+    let outcomes = result["outcomes"].as_array().context(INVALID)?;
+    let queued = result["queued_ids"].as_array().context(INVALID)?;
+    let omitted = result["omitted_ids"].as_array().context(INVALID)?;
+    if result.as_object().context(INVALID)?.len() != 8
+        || result["operation_id"] != operation_id
+        || result["mode"] != "selected"
+        || result["selected_ids"] != serde_json::json!(ids)
+        || outcomes.len() != ids.len()
+        || queued.len() > MAX_RESTART_BATCH
+        || result["omitted_count"] != omitted.len()
+    {
+        bail!(INVALID)
+    }
+    let single = ids.len() == 1;
+    // Invalid accounting refuses the entire batch, identifying the same selected member on every row.
+    let invalid_member = outcomes
+        .first()
+        .and_then(|row| row.get("invalid_session_id"));
+    if let Some(member) = invalid_member {
+        if single || !queued.is_empty() || !ids.iter().any(|id| member == id.as_str()) {
+            bail!(INVALID)
+        }
+    }
+    let mut state = "completed";
+    let mut accepted = 0_usize;
+    let mut rejected = 0_usize;
+    for (row, id) in outcomes.iter().zip(ids) {
+        let fields = row.as_object().context(INVALID)?.len();
+        if row["session_id"] != id.as_str()
+            || row.get("invalid_session_id") != invalid_member
+            || (row["state"] != "admitting"
+                && row["reason"].as_str().context(INVALID)?.trim().is_empty())
+        {
+            bail!(INVALID)
+        }
+        let valid_admission = valid_restart_id(&row["admission_id"]);
+        match row["state"].as_str() {
+            Some("admitting")
+                if single
+                    && valid_admission
+                    && fields == 4
+                    && row["review_digest"] == reviews[0].review_digest =>
+            {
+                state = "admitting"
+            }
+            Some(outcome @ ("resumed" | "queued_capacity")) if single => {
+                if fields != 5
+                    || row["replacement_failures"].as_u64().context(INVALID)?
+                        >= u64::from(MAX_RESTART_REPLACEMENT_FAILURES)
+                {
+                    bail!(INVALID)
+                }
+                match (outcome, row["delivery"].as_str()) {
+                    ("resumed", Some("running")) => state = "resumed",
+                    ("queued_capacity", Some("not_attempted_capacity"))
+                        if queued.first().is_some_and(|value| value == id.as_str()) =>
+                    {
+                        accepted += 1;
+                        state = "queued";
+                    }
+                    _ => bail!(INVALID),
+                }
+            }
+            Some("queued")
+                if !single && fields == 5 && row["batch_operation_id"] == operation_id =>
+            {
+                let index = queued
+                    .iter()
+                    .position(|value| value == id.as_str())
+                    .context(INVALID)?;
+                if row["ordinal"] != index + 1 {
+                    bail!(INVALID)
+                }
+                accepted += 1;
+                state = "queued";
+            }
+            Some("held") => {
+                match row["reason_code"].as_str() {
+                    Some("restart.provider_failure_hold")
+                        if fields == 5 && valid_restart_id(&row["hold_id"]) => {}
+                    Some("restart.stop_pending") if fields == 4 => {}
+                    Some("restart.workspace_held") if single && fields == 4 => {}
+                    _ => bail!(INVALID),
+                }
+                rejected += 1
+            }
+            Some("omitted") => {
+                use crate::recovery::RestartGate;
+
+                let valid = match fields {
+                    3 => true,
+                    4 if row.get("candidate_state").is_some() => {
+                        match row["candidate_state"].as_str() {
+                            Some(
+                                "pending_reconciliation"
+                                | "blocked"
+                                | "skipped"
+                                | "resumed"
+                                | "released_fresh_dispatch"
+                                | "cancelled",
+                            ) => true,
+                            Some("admitting") => !single,
+                            _ => false,
+                        }
+                    }
+                    4 if row.get("batch_operation_id").is_some() => {
+                        !single
+                            && valid_restart_id(&row["batch_operation_id"])
+                            && row["batch_operation_id"] != operation_id
+                    }
+                    4 => {
+                        let code = row["reason_code"].as_str().context(INVALID)?;
+                        code == "restart.review_changed"
+                            || (single && code == "restart.invalid_accounting")
+                            || code == RestartGate::TaskAccessChanged.reason_code()
+                            || (!single
+                                && code == RestartGate::ExplicitResumeRequired.reason_code())
+                            || restart_admission_refusal(code)
+                    }
+                    5 => {
+                        invalid_member.is_some()
+                            && row["reason_code"] == "restart.invalid_accounting"
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    bail!(INVALID)
+                }
+                rejected += 1
+            }
+            Some("stale_outcome_ignored") if single && valid_admission && fields == 4 => {
+                rejected += 1
+            }
+            Some("blocked") if single && row.get("delivery").is_none() => {
+                let code = row["reason_code"].as_str().context(INVALID)?;
+                if !restart_admission_refusal(code)
+                    || fields != 5
+                    || row["prior_reason"]
+                        .as_str()
+                        .context(INVALID)?
+                        .trim()
+                        .is_empty()
+                {
+                    bail!(INVALID)
+                }
+                rejected += 1
+            }
+            Some(outcome @ ("blocked" | "failed")) if single => {
+                let admission = row.get("admission_id");
+                if admission.is_some() && !valid_admission {
+                    bail!(INVALID)
+                }
+                let delivery = row["delivery"].as_str().context(INVALID)?;
+                let failures = row["replacement_failures"].as_u64().context(INVALID)?;
+                let cap = u64::from(MAX_RESTART_REPLACEMENT_FAILURES);
+                // A stale unreserved admission keeps its count. Reconciliation counts
+                // proved failures but can block below the cap when authority changed.
+                // A conflicting reservation is held without adding a failure.
+                let valid = match (outcome, delivery, admission.is_some()) {
+                    ("blocked", "uncertain_or_delivered", _)
+                    | ("blocked", "proven_nondelivery", true) => failures < cap,
+                    ("blocked", "preflight_failure" | "proven_nondelivery", false) => {
+                        failures == cap
+                    }
+                    ("blocked", "proven_nondelivery_or_preflight", true) => failures <= cap,
+                    ("failed", "preflight_failure" | "proven_nondelivery", false)
+                    | ("failed", "proven_nondelivery_or_preflight", true) => {
+                        (1..cap).contains(&failures)
+                    }
+                    _ => false,
+                };
+                if !valid || fields != 5 + usize::from(admission.is_some()) {
+                    bail!(INVALID)
+                }
+                rejected += 1
+            }
+            _ => bail!(INVALID),
+        }
+        if !matches!(
+            row["state"].as_str(),
+            Some("queued" | "queued_capacity" | "resumed" | "admitting")
+        ) && !omitted.iter().any(|value| value == id.as_str())
+        {
+            bail!(INVALID)
+        }
+    }
+    if result["state"] != state || accepted != queued.len() || rejected != omitted.len() {
+        bail!(INVALID)
+    }
+    Ok(())
+}
+
+fn changed_restart_reviews<'a>(
+    tx: &Transaction<'_>,
+    reviews: &'a [RestartReview],
+) -> Result<HashSet<&'a str>> {
+    let ids = reviews
+        .iter()
+        .map(|r| r.session_id.as_str())
+        .collect::<Vec<_>>();
+    let current = crate::recovery::restart_review_digests(tx, &ids)?;
+    Ok(reviews
+        .iter()
+        .filter(|r| current.get(&r.session_id) != Some(&r.review_digest))
+        .map(|r| r.session_id.as_str())
+        .collect())
+}
+
+fn checked_restart_result(raw: &str, state: &str, session: &str) -> Result<RestartCandidateResult> {
+    let result = RestartCandidateResult::parse(raw)?;
+    result.validate_candidate_state(state, session)?;
+    Ok(result)
+}
+
 fn restart_operation_result(
     operation_id: Option<&str>,
     mode: &str,
@@ -7052,22 +7563,19 @@ fn restart_receipt_in(
     tx: &Transaction<'_>,
     operation_id: &str,
     request_hash: &str,
+    reviews: Option<&[RestartReview]>,
 ) -> Result<Option<serde_json::Value>> {
-    let receipt: Option<(String, String)> = tx
-        .query_row(
-            "SELECT request_hash,result_json FROM operation_receipts
-             WHERE operation_id=?1 AND actor_key='human_control' AND operation_kind='restart_resume'",
-            rusqlite::params![operation_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((stored_hash, result_json)) = receipt else {
-        return Ok(None);
-    };
-    if stored_hash != request_hash {
-        bail!("operation ID was already used with different input")
+    let receipt = Store::operation_receipt_in(
+        tx,
+        operation_id,
+        "human_control",
+        "restart_resume",
+        request_hash,
+    )?;
+    if let (Some(reviews), Some(result)) = (reviews, &receipt) {
+        validate_restart_receipt(operation_id, reviews, result)?;
     }
-    Ok(Some(serde_json::from_str(&result_json)?))
+    Ok(receipt)
 }
 
 fn insert_restart_receipt_in(
@@ -7085,6 +7593,60 @@ fn insert_restart_receipt_in(
     Ok(())
 }
 
+fn pending_restart_result(
+    operation_id: &str,
+    session: &str,
+    admission_id: &str,
+) -> serde_json::Value {
+    restart_operation_result(
+        Some(operation_id),
+        "selected",
+        &[session.to_owned()],
+        &[],
+        &[],
+        vec![serde_json::json!({
+            "session_id":session,"state":"admitting","admission_id":admission_id
+        })],
+    )
+}
+
+fn validate_pending_restart_receipt(
+    operation_id: &str,
+    stored_hash: &str,
+    session: &str,
+    admission: &str,
+    raw: &str,
+) -> Result<()> {
+    let result: serde_json::Value = serde_json::from_str(raw)?;
+    let row = &result["outcomes"][0];
+    if result["state"] != "admitting" || row["admission_id"] != admission {
+        bail!("Invalid pending restart receipt")
+    }
+    let review = match row.get("review_digest") {
+        Some(value) => Some(RestartReview {
+            session_id: session.into(),
+            review_digest: value
+                .as_str()
+                .context("Invalid restart review digest")?
+                .into(),
+        }),
+        None => None,
+    };
+    // A missing digest is legacy only if the original hash proves the legacy request.
+    let reviews = review.as_ref().map(std::slice::from_ref);
+    let (_, hash) =
+        Application::restart_request(operation_id, Some(&[session.to_owned()]), reviews)?;
+    if hash != stored_hash {
+        bail!("Pending restart receipt does not match its original request")
+    }
+    if let Some(reviews) = reviews {
+        validate_restart_receipt(operation_id, reviews, &result)?;
+    } else if result != pending_restart_result(operation_id, session, admission) {
+        bail!("Invalid pending restart receipt")
+    }
+    Ok(())
+}
+
 pub(crate) fn settle_interrupted_restart_receipt(
     tx: &Transaction<'_>,
     session: &str,
@@ -7093,20 +7655,59 @@ pub(crate) fn settle_interrupted_restart_receipt(
 ) -> Result<()> {
     // A direct retry can belong to an older batch. Only its own pending
     // receipt carries the admission ID. Queued batch receipts stay unchanged.
-    let request_hash = json_hash(&serde_json::json!({"mode":"selected","selected":[session]}))?;
+    let pending = {
+        let mut query = tx.prepare(
+            "SELECT operation_id,request_hash,result_json FROM operation_receipts
+             WHERE actor_key='human_control' AND operation_kind='restart_resume'
+               AND CASE WHEN json_valid(result_json) THEN
+                 json_extract(result_json,'$.operation_id')=operation_id
+                 AND json_extract(result_json,'$.state')='admitting'
+                 AND json_extract(result_json,'$.outcomes[0].session_id')=?1
+                 AND json_extract(result_json,'$.outcomes[0].admission_id')=?2
+               ELSE 0 END LIMIT 2",
+        )?;
+        let rows = query
+            .query_map([session, admission], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let (operation_id, stored_hash, raw) = match pending.as_slice() {
+        [] => return Ok(()),
+        [row] => row,
+        _ => bail!("multiple restart receipts claim the same admission"),
+    };
+    if outcome["session_id"] != session || outcome["admission_id"] != admission {
+        bail!("Invalid pending restart receipt")
+    }
+    validate_pending_restart_receipt(operation_id, stored_hash, session, admission, raw)?;
     let changed = tx.execute(
         "UPDATE operation_receipts SET result_json=json_set(result_json,
             '$.state','completed','$.omitted_ids',json_array(?1),'$.omitted_count',1,
             '$.outcomes',json_array(json(?2)))
          WHERE actor_key='human_control' AND operation_kind='restart_resume' AND request_hash=?3
-           AND json_extract(result_json,'$.operation_id')=operation_id
-           AND json_extract(result_json,'$.state')='admitting'
-           AND json_extract(result_json,'$.outcomes[0].session_id')=?1
-           AND json_extract(result_json,'$.outcomes[0].admission_id')=?4",
-        rusqlite::params![session, outcome.to_string(), request_hash, admission],
+           AND operation_id=?5 AND CASE WHEN result_json=?6 THEN
+             json_extract(result_json,'$.operation_id')=operation_id
+             AND json_extract(result_json,'$.state')='admitting'
+             AND json_extract(result_json,'$.outcomes[0].session_id')=?1
+             AND json_extract(result_json,'$.outcomes[0].admission_id')=?4
+           ELSE 0 END",
+        rusqlite::params![
+            session,
+            outcome.to_string(),
+            stored_hash,
+            admission,
+            operation_id,
+            raw
+        ],
     )?;
-    if changed > 1 {
-        bail!("multiple restart receipts claim the same admission")
+    if changed != 1 {
+        bail!("Interrupted restart receipt changed before settlement")
     }
     Ok(())
 }
@@ -7119,11 +7720,35 @@ fn update_restart_receipt_in(
     let Some((operation_id, request_hash)) = ticket.receipt.as_ref() else {
         return Ok(());
     };
+    let raw: String = tx.query_row(
+        "SELECT result_json FROM operation_receipts
+         WHERE operation_id=?1 AND actor_key='human_control' AND operation_kind='restart_resume'
+           AND request_hash=?2",
+        rusqlite::params![operation_id, request_hash],
+        |row| row.get(0),
+    )?;
+    validate_pending_restart_receipt(
+        operation_id,
+        request_hash,
+        &ticket.session_id,
+        &ticket.admission_id,
+        &raw,
+    )?;
     let changed = tx.execute(
         "UPDATE operation_receipts SET result_json=?1
          WHERE operation_id=?2 AND actor_key='human_control' AND operation_kind='restart_resume'
-           AND request_hash=?3",
-        rusqlite::params![result.to_string(), operation_id, request_hash],
+           AND request_hash=?3 AND json_extract(result_json,'$.operation_id')=operation_id
+           AND json_extract(result_json,'$.state')='admitting'
+           AND json_extract(result_json,'$.outcomes[0].session_id')=?4
+           AND json_extract(result_json,'$.outcomes[0].admission_id')=?5 AND result_json=?6",
+        rusqlite::params![
+            result.to_string(),
+            operation_id,
+            request_hash,
+            ticket.session_id,
+            ticket.admission_id,
+            raw
+        ],
     )?;
     if changed != 1 {
         bail!("durable restart operation receipt changed before outcome publication")

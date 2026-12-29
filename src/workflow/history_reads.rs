@@ -276,6 +276,228 @@ pub(crate) fn evidence_page(
     )
 }
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RestartStream {
+    Candidates,
+    Refusals,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestartHistoryRequest {
+    revision: String,
+    stream: RestartStream,
+    all_projects: bool,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    session_id: Option<String>,
+    search: String,
+    cursor: Option<String>,
+}
+
+impl RestartHistoryRequest {
+    fn check_scope(&self, db: &Connection) -> Result<()> {
+        ensure!(
+            self.all_projects == self.project_id.is_none()
+                && self.search.len() <= 256
+                && !self.search.contains('\0')
+                && [&self.project_id, &self.task_id, &self.session_id]
+                    .into_iter()
+                    .flatten()
+                    .all(|id| !id.trim().is_empty() && !id.contains('\0') && id.len() <= 512),
+            "Select the project and restart filters again."
+        );
+        if self.all_projects && self.task_id.is_none() && self.session_id.is_none() {
+            return Ok(());
+        }
+        let owned: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects p
+             LEFT JOIN tasks t ON t.project_id=p.id
+             WHERE p.internal_purpose IS NULL AND (?1 IS NULL OR p.id=?1)
+               AND (?2 IS NULL OR t.id=?2)
+               AND (?3 IS NULL OR EXISTS(
+                 SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+                 JOIN attempts a ON a.id=g.attempt_id WHERE s.id=?3 AND a.task_id=t.id)))",
+            params![self.project_id, self.task_id, self.session_id],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            owned,
+            "The selected project, task or session changed. Refresh the list."
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn restart_history_page(
+    store: &Store,
+    instance: &str,
+    boot: &str,
+    mut request: RestartHistoryRequest,
+) -> Result<serde_json::Value> {
+    let reader = evidence_reader(store)?;
+    let mut connection = reader.lock()?;
+    let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    super::check_desktop_revision(&db, &request.revision)?;
+    request.check_scope(&db)?;
+    let revision = request.revision.parse::<i64>()?;
+    let cursor = request.cursor.take();
+    let filters = serde_json::to_value(&request)?;
+    let last = history_read_position(cursor.as_deref(), boot, revision, &filters)?;
+    if let Some(raw) = &cursor {
+        ensure!(
+            raw == &history_cursor(boot, revision, &filters, last.clone())?,
+            "Invalid restart page. Refresh the list."
+        );
+    }
+    let (stamp, key) = match last.as_slice() {
+        [] if cursor.is_none() => (None, None),
+        [stamp, id] if !stamp.is_empty() && !id.is_empty() => (Some(stamp), Some(id)),
+        _ => bail!("Invalid restart page. Refresh the list."),
+    };
+    // Only allowlisted summaries leave this reader. A stored rejection or launch
+    // reason can contain arbitrary provider output.
+    let (prefix, source) = match request.stream {
+        RestartStream::Candidates => (crate::recovery::RESTART_WINDOW,
+            "SELECT c.session_id AS id,c.session_id,c.updated_at AS stamp,c.state AS kind,
+                CASE WHEN length(CAST(c.reason AS BLOB))>1024 THEN 'Earlier details are too long to display.'
+                     WHEN c.state='resumed' THEN 'The session resumed.'
+                     WHEN c.state='released_fresh_dispatch' THEN 'The session was released for a fresh start.'
+                     WHEN c.state='cancelled' THEN 'The restart was cancelled.'
+                     ELSE 'The task ended and the session was skipped.' END AS summary
+             FROM settled_restart old JOIN restart_candidates c ON c.session_id=old.session_id"),
+        RestartStream::Refusals => ("",
+            "SELECT e.id,e.entity_id AS session_id,e.created_at AS stamp,e.event_code AS kind,
+                CASE WHEN length(CAST(e.detail_json AS BLOB))>8192 THEN 'Earlier details are too long to display.'
+                     WHEN e.event_code='session.resume.fresh_route.reserved' THEN 'A fresh session was reserved.'
+                     WHEN NOT json_valid(e.detail_json) THEN 'Earlier refusal details are unavailable.'
+                     WHEN json_extract(e.detail_json,'$.category')='native_history_unavailable' THEN 'Session history was unavailable.'
+                     WHEN json_extract(e.detail_json,'$.category')='frozen_runtime_identity_changed' THEN 'The saved agent configuration changed.'
+                     WHEN json_extract(e.detail_json,'$.category') IN ('provider_compatibility_unsupported',
+                         'provider_compatibility_contract_changed','provider_compatibility_invalid_manifest')
+                         THEN 'The provider compatibility check failed.'
+                     ELSE 'The session could not resume.' END AS summary
+             FROM audit_events e WHERE e.entity_kind='session'
+               AND e.event_code IN ('session.resume.rejected','session.resume.fresh_route.reserved')"),
+    };
+    let scope = format!(
+        "FROM ({source}) h JOIN sessions s ON s.id=h.session_id
+         JOIN role_generations g ON g.id=s.role_generation_id JOIN attempts a ON a.id=g.attempt_id
+         JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+         WHERE p.internal_purpose IS NULL AND (:project IS NULL OR p.id=:project)
+           AND (:task IS NULL OR t.id=:task) AND (:session IS NULL OR s.id=:session)
+           AND (:search='' OR instr(lower(replace(g.role,'_',' ')),lower(:search))>0
+             OR instr(lower(p.display_name||' '||t.title||' '||g.role||' '||s.provider||' '||
+                COALESCE(s.executable_version,'')||' '||p.repository_path||' '||s.id||' '||h.kind||' '||h.summary),lower(:search))>0)"
+    );
+    let mut bindings: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
+        (":project", &request.project_id),
+        (":task", &request.task_id),
+        (":session", &request.session_id),
+        (":search", &request.search),
+        (":stamp", &stamp),
+        (":key", &key),
+    ];
+    let excluded;
+    if matches!(request.stream, RestartStream::Candidates) {
+        excluded = serde_json::to_string(&crate::recovery::unproved_restart_ids(&db)?)?;
+        bindings.push((":unproved", &excluded));
+    }
+    let bindings = bindings.as_slice();
+    if cursor.is_some() {
+        let valid: bool = db.query_row(
+            &format!("{prefix} SELECT EXISTS(SELECT 1 {scope} AND (h.stamp,h.id)=(:stamp,:key))"),
+            bindings,
+            |r| r.get(0),
+        )?;
+        ensure!(
+            valid,
+            "The previous restart record changed. Refresh the list."
+        );
+    }
+    let mut statement = db.prepare(&format!(
+        "{prefix} SELECT json_object('id',substr(h.id,1,513),'recorded_at',substr(h.stamp,1,129),
+            'project_id',substr(p.id,1,513),'project_name',substr(p.display_name,1,256),
+            'task_id',substr(t.id,1,513),'task_title',substr(t.title,1,512),
+            'attempt_id',substr(a.id,1,513),'session_id',substr(s.id,1,513),
+            'role',substr(g.role,1,64),'provider',substr(s.provider,1,64),
+            'executable_version',substr(COALESCE(s.executable_version,''),1,128),
+            'kind',substr(h.kind,1,64),'summary',h.summary)
+         {scope} AND (:stamp IS NULL OR (h.stamp,h.id)<(:stamp,:key))
+         ORDER BY h.stamp DESC,h.id DESC LIMIT 41"
+    ))?;
+    let mut records = statement.query(bindings)?;
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    let mut more = false;
+    const LIMIT: usize = 128 * 1024;
+    while let Some(record) = records.next()? {
+        let encoded: String = record.get(0)?;
+        bytes += encoded.len() + 1;
+        if rows.len() == 40 || bytes > LIMIT {
+            more = true;
+            break;
+        }
+        let row: serde_json::Value = serde_json::from_str(&encoded)?;
+        ensure!(
+            [
+                "id",
+                "project_id",
+                "task_id",
+                "attempt_id",
+                "session_id",
+                "recorded_at"
+            ]
+            .iter()
+            .all(|&field| row[field].as_str().is_some_and(
+                |s| !s.is_empty() && s.len() <= if field == "recorded_at" { 128 } else { 512 }
+            )),
+            "An earlier restart record has an invalid identifier or date."
+        );
+        rows.push(row);
+    }
+    drop(records);
+    drop(statement);
+    db.commit()?;
+    ensure!(
+        cursor.is_none() || !rows.is_empty(),
+        "Restart history changed. Refresh the list."
+    );
+    loop {
+        let next = if more {
+            let row = rows
+                .last()
+                .ok_or_else(|| anyhow!("This restart record exceeds the page limit."))?;
+            let next = history_cursor(
+                boot,
+                revision,
+                &filters,
+                vec![
+                    row["recorded_at"].as_str().unwrap_or_default().into(),
+                    row["id"].as_str().unwrap_or_default().into(),
+                ],
+            )?;
+            ensure!(
+                next.len() <= 8192 && Some(&next) != cursor.as_ref(),
+                "Invalid restart page boundary."
+            );
+            Some(next)
+        } else {
+            None
+        };
+        let page = serde_json::json!({
+            "instance_key":instance,"incarnation":boot,"scope":filters,"cursor":cursor,
+            "next_cursor":next,"rows":rows
+        });
+        if serde_json::to_vec(&page)?.len() <= LIMIT {
+            return Ok(page);
+        }
+        rows.pop();
+        more = true;
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct HistoryReadCursor {
     incarnation: String,

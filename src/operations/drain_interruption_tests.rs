@@ -24,6 +24,15 @@ fn drain_fixture() -> (InstancePaths, Store) {
 
 #[test]
 fn interrupted_restart_settles_only_its_receipt_and_preserves_a_newer_pause() -> Result<()> {
+    check_interrupted_restart(None)?;
+    let request = serde_json::from_value(serde_json::json!({
+        "operation_id":"retry","session_ids":["s"],
+        "reviews":[{"session_id":"s","review_digest":"a".repeat(64)}]
+    }))?;
+    check_interrupted_restart(Some(request))
+}
+
+fn check_interrupted_restart(request: Option<RestartReceiptRequest>) -> Result<()> {
     let (paths, store) = drain_fixture();
     let hash = json_hash(&serde_json::json!({"mode":"selected","selected":["s"]}))?;
     {
@@ -45,6 +54,13 @@ fn interrupted_restart_settles_only_its_receipt_and_preserves_a_newer_pause() ->
             expected_resume_ordinal: 1,
             requested_by: "human".into(),
         });
+        if let Some(req) = &request {
+            let last = serde_json::json!({"id":"current","expected_resume_ordinal":1});
+            candidate.set("last_admission", last);
+            candidate.restart.batch = serde_json::from_value(serde_json::json!({
+                "operation_id":req.operation_id,"ordinal":1,"members":req.session_ids,"membership":"admitting"
+            }))?;
+        }
         tx.execute(
             "INSERT INTO restart_candidates(session_id,attempt_id,task_id,source,state,reason,
                 requested_by,result_json,created_at,updated_at)
@@ -52,7 +68,7 @@ fn interrupted_restart_settles_only_its_receipt_and_preserves_a_newer_pause() ->
             [candidate.encode()?],
         )?;
         for (operation, admission) in [("retry", "current"), ("other", "previous")] {
-            let pending = restart_operation_result(
+            let mut pending = restart_operation_result(
                 Some(operation),
                 "selected",
                 &["s".into()],
@@ -62,6 +78,12 @@ fn interrupted_restart_settles_only_its_receipt_and_preserves_a_newer_pause() ->
                     "session_id":"s","state":"admitting","admission_id":admission
                 })],
             );
+            let mut hash = hash.clone();
+            if let Some(req) = request.as_ref().filter(|r| r.operation_id == operation) {
+                let (ids, reviews) = (&req.session_ids, &req.reviews);
+                pending["outcomes"][0]["review_digest"] = reviews[0].review_digest.as_str().into();
+                hash = Application::restart_request(operation, Some(ids), Some(reviews))?.1;
+            }
             insert_restart_receipt_in(&tx, operation, &hash, &pending, "now")?;
         }
         tx.commit()?;
@@ -71,7 +93,15 @@ fn interrupted_restart_settles_only_its_receipt_and_preserves_a_newer_pause() ->
     crate::recovery::reconcile_prior_boot(&store)?;
     assert!(crate::recovery::reconcile_prior_boot(&store)?.is_empty());
     let app = Application::new(paths.clone(), store, std::env::current_exe()?)?;
-    let replay = app.resume_restart_sessions("retry", Some(&["s".into()]))?;
+    let replay = if let Some(req) = request {
+        let result =
+            app.resume_reviewed_restart_sessions("retry", &req.session_ids, &req.reviews)?;
+        assert_eq!(app.restart_receipt_page(req)?["result"], result);
+        result
+    } else {
+        app.resume_restart_sessions("retry", Some(&["s".into()]))?
+    };
+    assert_eq!(replay["outcomes"][0]["admission_id"], "current");
     assert_eq!(replay["state"], "completed");
     assert_eq!(replay["omitted_ids"], serde_json::json!(["s"]));
     assert_eq!(replay["outcomes"][0]["state"], "blocked");

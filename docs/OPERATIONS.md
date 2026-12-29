@@ -806,12 +806,31 @@ stopped before identifying its conversation, there may be no session to resume.
 
 Guidance that was being delivered when the service stopped is marked as uncertain at the next startup and is never sent again automatically. It becomes submitted only if the agent's own prompt-submit event for the same session and invocation later matches the recorded submitted form; otherwise it stays uncertain and is shown as such. Queued guidance that had not started delivery stays queued for the next safe boundary. A session whose launch never began is recorded as proven nondelivery and may be replaced; a session that had started but whose process ownership is unknown needs recovery before anything is delivered to it.
 
-Under **Diagnostics → Restart**, choose **Select eligible sessions**, review
-the selection across projects and choose **Resume selected**. Ordinary
-ineligible sessions can be skipped. If a selected session has inconsistent
-restart accounting, the service rejects the whole batch before queueing any
-of it. Refresh the list and inspect the affected session. Resolve the recovery
-record or select unaffected sessions separately.
+Open **Settings → Diagnostics → Restart** to review an interruption.
+
+1. Use **Current** to find sessions by project, folder, task, role or session.
+   Each page shows up to 40 matches. **Show all sessions** clears the scope
+   and search. **Earlier sessions** and **Refusals & reservations** are
+   read-only. Use **Open task** on a record to inspect the task as it is now.
+   If the list changes, start again from the first page.
+2. Select individual sessions or use **Select eligible sessions** to add
+   every eligible match across pages. Changing pages or filters keeps the
+   selection. Check the hidden count. If a session changed or disappeared,
+   use **Remove selection**, then review the current session before selecting
+   it again. **Clear selection** removes all choices.
+3. Choose **Resume selected** and check the projects and sessions, including
+   any hidden ones. Confirmation sends one request for the whole selection.
+   One session is checked immediately. A larger selection queues up to four
+   sessions in total. Check **Last resume request** for each outcome and
+   **Sessions** for progress. Resuming can use provider credits.
+
+If the response is incomplete, work may have started. In **Request
+unconfirmed**, choose **Check request status** to read the original outcomes
+without resending. Expand **Session results** for details. If the read is
+interrupted, check again. After a service restart, treat historical results
+as evidence about the earlier request. Check the current sessions before
+starting new work. **Remove saved request** only clears the local record.
+It cannot cancel work or establish that nothing ran.
 
 Automatic resume is off by default. **Diagnostics → Restart → Resume interrupted sessions automatically…** enables it across projects and service restarts. Eligible sessions can use provider quota. During a deliberate restart, stop with drain so the service records the exact running native bindings before it interrupts them:
 
@@ -944,14 +963,16 @@ does not approve a recovery or change any workflow state. The unscoped `state`
 command still returns the full workspace projection and has a 16 MiB response
 limit. Control requests remain limited to 1 MiB.
 
-Choose **Select eligible matches**, review the selection including hidden
-rows, then choose **Resume selected**. One selected session uses the direct
-resume path. The CLI's `--eligible` option and selections with two or more
-distinct sessions create a durable batch of at
-most four, ordered by manager role, candidate creation time and session ID.
-Responses distinguish queued work from resumed sessions and list every omitted
-session. Replaying an operation returns its original result without adding work.
-Selected input is limited to 200 distinct IDs.
+A selection can include up to 200 distinct session IDs. The Mac checks the
+reviewed sessions again when you confirm. If the evidence changed or restart
+accounting is inconsistent, refresh and review the affected sessions before
+trying again. A rejected batch queues nothing. Individual outcomes explain
+which sessions were skipped in an accepted batch.
+
+The CLI's `--eligible` option and selections of two or more sessions create
+a durable batch of at most four, ordered by manager role, candidate creation
+time and session ID. Replaying an operation returns its original result
+without adding work.
 
 The coordinator admits at most one due restoration per tick. Human batches take
 priority even when automatic restoration is off. Capacity delays persist at 2,

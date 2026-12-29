@@ -1678,6 +1678,9 @@ enum OperationSource {
     #[cfg(test)]
     Browser,
     Desktop,
+    DesktopRestart {
+        reviews: Vec<crate::operations::RestartReview>,
+    },
     DesktopSession {
         expected_epoch: String,
     },
@@ -1840,7 +1843,16 @@ fn execute_operation(
         WebOperation::RestartResume {
             operation_id,
             session_ids,
-        } => app.resume_restart_sessions(&operation_id, session_ids.as_deref()),
+        } => match source {
+            OperationSource::DesktopRestart { reviews } => app.resume_reviewed_restart_sessions(
+                &operation_id,
+                session_ids
+                    .as_deref()
+                    .context("Review the selected sessions again.")?,
+                &reviews,
+            ),
+            _ => app.resume_restart_sessions(&operation_id, session_ids.as_deref()),
+        },
         WebOperation::CheckRun {
             operation_id,
             attempt_id,
@@ -3111,10 +3123,10 @@ pub(crate) mod web_operation_tests {
         use serde_json::{json, Value};
         let (target, content) = tokio::task::spawn_blocking(|| -> Result<_> {
             let (root, app, session, _) = server_test_application();
-            let send = |method: &str, path: &str, body: Value| {
+            let dispatch = |features: &[String], method: &str, path: &str, body: Value| {
                 desktop::dispatch(
                     &app,
-                    &["desktop_target_v1".into()],
+                    features,
                     control::DesktopRequest {
                         incarnation: app.service_boot_id().into(),
                         method: method.into(),
@@ -3123,6 +3135,7 @@ pub(crate) mod web_operation_tests {
                     },
                 )
             };
+            let send = |method: &str, path: &str, body| dispatch(&["desktop_target_v1".into()], method, path, body);
             for path in ["/api/bootstrap", "/api/../state", "https://localhost/api/state"] {
                 assert_eq!(send("GET", path, Value::Null).status(), StatusCode::NOT_FOUND);
             }
@@ -3165,6 +3178,20 @@ pub(crate) mod web_operation_tests {
                 "SELECT count(*) FROM operation_receipts WHERE operation_id IN (?1,?2)",
                 params![view, resume], |row| row.get::<_, i64>(0),
             )?, 0);
+            let post = |path: &str, body| dispatch(&[protocol::DESKTOP_FEATURE.into()], "POST", path, body);
+            let decode = |reply| tokio::runtime::Handle::current().block_on(knowledge_response_json(reply));
+            let ids: Vec<_> = (0..41).map(|i| format!("missing-{i}")).collect();
+            let reviews: Vec<_> = ids.iter().map(|id| json!({"session_id":id,"review_digest":"a".repeat(64)})).collect();
+            let mut read = json!({"kind":"restart_resume","operation_id":"inspect","session_ids":ids,"reviews":reviews});
+            assert_eq!(post("/api/operation", read.clone()).status(), StatusCode::OK);
+            read.as_object_mut().unwrap().remove("kind");
+            let receipt = "/api/restart/receipt";
+            assert_eq!(send("POST", receipt, read.clone()).status(), StatusCode::CONFLICT);
+            let first = decode(post(receipt, read.clone()));
+            assert_eq!(first["result"]["outcomes"].as_array().unwrap().len(), 40);
+            read["cursor"] = first["next_cursor"].clone();
+            let last = decode(post(receipt, read));
+            assert_eq!(last["result"]["outcomes"][0]["session_id"], ids[40]);
             std::fs::remove_dir(&app.paths.socket_dir)?;
             std::fs::remove_dir_all(root)?;
             Ok((target, content))

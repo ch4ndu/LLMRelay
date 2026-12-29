@@ -39,7 +39,7 @@ pub(crate) mod task_access;
 pub use chat_plans::{chat_plan_status, ChatPlanStatus};
 pub(crate) use history_reads::{
     comparison_observed_usage, evidence_page, history_cursor, history_read_position,
-    usage_workflow_family, HistoryDateRange,
+    restart_history_page, usage_workflow_family, HistoryDateRange,
 };
 pub use history_reads::{historical_source, history_search, task_activity, usage_comparisons};
 
@@ -7613,6 +7613,92 @@ fn desktop_reader(store: &Store) -> Result<Store> {
     store.independent_reader()
 }
 
+fn projected_restarts(db: &Connection) -> Result<Vec<serde_json::Value>> {
+    let unproved = crate::recovery::unproved_restart_ids(db)?;
+    let mut candidates = json_rows(
+        db,
+        &format!(
+            "{} SELECT json_object('session_id',c.session_id,'attempt_id',c.attempt_id,'task_id',c.task_id,
+                'source',c.source,'state',c.state,'reason',c.reason,'requested_by',c.requested_by,
+                'result',c.result_json,'created_at',c.created_at,'updated_at',c.updated_at,
+                'historical',json(CASE WHEN c.session_id IN recent_restart THEN 'true' ELSE 'false' END))
+             FROM projected_restart r JOIN restart_candidates c ON c.session_id=r.session_id
+             ORDER BY c.updated_at DESC,c.session_id DESC",
+            crate::recovery::RESTART_WINDOW
+        ),
+        &serde_json::to_string(&unproved)?,
+    )?;
+    let ids = candidates
+        .iter()
+        .filter(|c| c["historical"] == false)
+        .filter_map(|c| c["session_id"].as_str())
+        .filter(|id| !unproved.contains(*id))
+        .collect::<Vec<_>>();
+    let digests = crate::recovery::restart_review_digests(db, &ids)?;
+    for candidate in &mut candidates {
+        // Decode separately so a malformed result stays visible as raw text
+        // without invalidating the enclosing row or another session's evidence.
+        // An exact admission hold already explains its damage, so it projects null.
+        if let serde_json::Value::String(raw) = candidate["result"].take() {
+            candidate["result"] = match serde_json::from_str(&raw) {
+                Ok(result) => result,
+                Err(_) => {
+                    let held = match (
+                        json_text(candidate, "state"),
+                        json_text(candidate, "attempt_id"),
+                        json_text(candidate, "session_id"),
+                    ) {
+                        (Some("admitting"), Some(attempt), Some(session)) => {
+                            Store::held_restart_admission(db, attempt, session)?
+                        }
+                        _ => false,
+                    };
+                    if held {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::Value::String(raw)
+                    }
+                }
+            };
+        }
+        if let Some(digest) = candidate["session_id"]
+            .as_str()
+            .and_then(|id| digests.get(id))
+        {
+            candidate["review_digest"] = digest.as_str().into();
+        }
+    }
+    Ok(candidates)
+}
+
+fn resume_evidence(db: &Connection, session_ids: &str) -> Result<Vec<serde_json::Value>> {
+    // Match before limiting, and test consumption only after selecting the newest match.
+    // JSON -> distinguishes an absent binding from an explicitly recorded null.
+    json_rows(db,
+        "SELECT json_object('id',e.id,'event_code',e.event_code,'entity_id',e.entity_id,
+            'detail',json(e.detail_json),'created_at',e.created_at,
+            'reserved',json(CASE WHEN e.id IN (
+                SELECT json_extract(route.detail_json,'$.rejection_event_id') FROM audit_events route
+                WHERE route.event_code='session.resume.fresh_route.reserved'
+            ) THEN 'true' ELSE 'false' END))
+         FROM json_each(?1) ids JOIN sessions s ON s.id=ids.value
+         JOIN role_generations g ON g.id=s.role_generation_id JOIN attempts a ON a.id=g.attempt_id
+         JOIN audit_events e ON e.rowid=(
+            SELECT r.rowid FROM audit_events r WHERE r.entity_kind='session' AND r.entity_id=s.id
+              AND r.event_code='session.resume.rejected'
+              AND (r.detail_json -> 'role_generation_id')=json_quote(g.id)
+              AND (r.detail_json -> 'transcript_epoch')=json_quote(s.transcript_epoch)
+              AND (r.detail_json -> 'resume_count')=json_quote(s.resume_count)
+              AND (r.detail_json -> 'attempt_id')=json_quote(a.id)
+              AND (r.detail_json -> 'role')=json_quote(g.role)
+              AND (r.detail_json -> 'config_revision')=json_quote(g.config_revision)
+              AND (r.detail_json -> 'attempt_phase')=json_quote(a.phase)
+              AND (r.detail_json -> 'candidate_hash')=json_quote(a.candidate_hash)
+              AND (r.detail_json -> 'plan_hash')=json_quote(a.plan_hash)
+            ORDER BY r.created_at DESC,r.id DESC LIMIT 1)
+         WHERE s.status='exited'", session_ids)
+}
+
 fn project_state(
     store: &Store,
     reader: &Store,
@@ -8057,7 +8143,14 @@ fn project_state(
         .filter(|task| !task.archived && !matches!(task.lifecycle.as_str(), "done" | "cancelled"))
         .filter_map(active_attempt_id)
         .collect::<Vec<_>>();
+    let restart_candidates = projected_restarts(&connection)?;
+    let restart_sessions = restart_candidates
+        .iter()
+        .filter(|c| c["historical"] == false)
+        .map(|c| &c["session_id"])
+        .collect::<Vec<_>>();
     let sources = serde_json::json!({"capacity":capacity_sessions, "attempts":current_attempts,
+        "restart":restart_sessions,
         "setup":actionable_setup_sessions(&trip_setups),"current":current});
     let active_sessions = json_rows(
         &connection,
@@ -8192,6 +8285,12 @@ fn project_state(
                          WHERE NOT json_extract(?1,'$.current') OR newest_attempt.setup_operation_id IS NULL
                          ORDER BY newest.created_at DESC,newest.id LIMIT 200)
            OR s.id IN (SELECT value FROM json_each(?1,'$.setup'))
+           OR (s.id IN (SELECT value FROM json_each(?1,'$.restart'))
+               AND a.setup_operation_id IS NULL AND s.validation_cell IS NULL
+               AND rg.role NOT IN ('single_agent','single_agent_reviewer')
+               AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=a.id)
+               AND NOT EXISTS(SELECT 1 FROM execution_bindings eb WHERE eb.role_generation_id=rg.id
+                   AND (eb.actor='single_agent_reviewer' OR eb.slot_key='single_agent_reviewer')))
            OR (a.setup_operation_id IS NOT NULL AND (
                  s.status NOT IN ('exited','launch_failed')
                  OR (s.status='exited' AND COALESCE(json_extract(s.exit_json,'$.process_group_quiescent'),0)!=1
@@ -8442,7 +8541,12 @@ fn project_state(
             record["retry_prerequisite"] = serde_json::json!(cause);
         }
     }
-    let history=json_rows_no_param(&connection,"SELECT json_object('id',id,'operation_id',operation_id,'actor_kind',actor_kind,'actor_id',actor_id,'event_code',event_code,'entity_kind',entity_kind,'entity_id',entity_id,'old_version',old_version,'new_version',new_version,'detail',json(detail_json),'created_at',created_at) FROM audit_events WHERE event_code IN ('session.resume.rejected','session.resume.fresh_route.reserved') OR rowid IN (SELECT rowid FROM audit_events ORDER BY created_at DESC LIMIT 500) ORDER BY created_at DESC")?;
+    let history = json_rows_no_param(&connection,
+        "SELECT json_object('id',id,'operation_id',operation_id,'actor_kind',actor_kind,'actor_id',actor_id,
+            'event_code',event_code,'entity_kind',entity_kind,'entity_id',entity_id,'old_version',old_version,
+            'new_version',new_version,'detail',json(detail_json),'created_at',created_at)
+         FROM (SELECT * FROM audit_events ORDER BY created_at DESC,id DESC LIMIT 500)
+         ORDER BY created_at DESC,id DESC")?;
     let process_observations = match process_sample {
         Some((recorded, sample)) => resource_observations(&connection, recorded, sample)?,
         None => Vec::new(),
@@ -8453,32 +8557,6 @@ fn project_state(
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let mut restart_candidates = json_rows_no_param(
-        &connection,
-        "SELECT json_object('session_id',session_id,'attempt_id',attempt_id,'task_id',task_id,
-            'source',source,'state',state,'reason',reason,'requested_by',requested_by,
-            'result',result_json,'created_at',created_at,'updated_at',updated_at)
-         FROM restart_candidates ORDER BY updated_at DESC",
-    )?;
-    for candidate in &mut restart_candidates {
-        let raw = candidate["result"]
-            .as_str()
-            .context("Missing restart accounting")?;
-        candidate["result"] = match serde_json::from_str(raw) {
-            Ok(result) => result,
-            Err(_)
-                if candidate["state"] == "admitting"
-                    && Store::held_restart_admission(
-                        &connection,
-                        json_text(candidate, "attempt_id").context("Missing restart attempt")?,
-                        json_text(candidate, "session_id").context("Missing restart session")?,
-                    )? =>
-            {
-                serde_json::Value::Null
-            }
-            Err(error) => return Err(error.into()),
-        };
-    }
     let (mut permission_requests, permission_rules) = crate::permissions::state_rows(&connection)?;
     if !permission_requests.is_empty() {
         let executable = std::env::current_exe().ok();
@@ -8669,6 +8747,16 @@ fn project_state(
             },
         });
     }
+    let session_ids =
+        serde_json::to_string(&active_sessions.iter().map(|s| &s["id"]).collect::<Vec<_>>())?;
+    let refusals = resume_evidence(&connection, &session_ids)?;
+    // A session outside the candidate sample still belongs to its restart owner.
+    let restart_fences = json_rows(
+        &connection,
+        "SELECT json_object('session_id',session_id,'state',state) FROM restart_candidates
+         WHERE session_id IN (SELECT value FROM json_each(?1))",
+        &session_ids,
+    )?;
     let mut continuation_actions = continuation_actions(
         &projects,
         &tasks,
@@ -8677,8 +8765,8 @@ fn project_state(
         &controls,
         &switches,
         &recovery,
-        &history,
-        &restart_candidates,
+        &refusals,
+        &restart_fences,
         &trip_setups,
         &trip_explorer,
         &trip_lanes,
@@ -10872,7 +10960,7 @@ fn continuation_actions(
     controls: &[serde_json::Value],
     switches: &[serde_json::Value],
     recovery: &[serde_json::Value],
-    history: &[serde_json::Value],
+    resume_refusals: &[serde_json::Value],
     restart_candidates: &[serde_json::Value],
     trip_setups: &[serde_json::Value],
     trip_explorer: &[serde_json::Value],
@@ -11307,6 +11395,11 @@ fn continuation_actions(
             ));
         }
     }
+    let malformed_restarts = decisions
+        .iter()
+        .filter(|d| d.reason_code == crate::recovery::RestartGate::MetadataMalformed.reason_code())
+        .filter_map(|d| d.subject.session_id.as_deref())
+        .collect::<HashSet<_>>();
     for session in sessions {
         let status = session.get("status").and_then(serde_json::Value::as_str);
         let id = session.get("id").and_then(serde_json::Value::as_str);
@@ -11360,6 +11453,7 @@ fn continuation_actions(
             // Finished, cancelled and archived tasks keep their sessions only as
             // history; nothing about them can be resumed.
             if native_resume_fenced
+                || id.is_some_and(|id| malformed_restarts.contains(id))
                 || ordinary_task.is_some_and(|task| {
                     task.archived || matches!(task.lifecycle.as_str(), "done" | "cancelled")
                 })
@@ -11401,7 +11495,7 @@ fn continuation_actions(
                 && (!session_generation_current
                     || unfinished_main_verification
                     || (!completed_main_verification && completed_turn));
-            let matching_rejection = history.iter().find(|event| {
+            let matching_rejection = resume_refusals.iter().find(|event| {
                 event.get("event_code").and_then(serde_json::Value::as_str)
                     == Some("session.resume.rejected")
                     && event.get("entity_id") == session.get("id")
@@ -11448,16 +11542,7 @@ fn continuation_actions(
                     event.get("created_at").and_then(serde_json::Value::as_str),
                     event.get("detail").unwrap_or(&serde_json::Value::Null),
                     session,
-                ) && !history.iter().any(|consumed| {
-                    consumed
-                        .get("event_code")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("session.resume.fresh_route.reserved")
-                        && consumed
-                            .get("detail")
-                            .and_then(|detail| detail.get("rejection_event_id"))
-                            == event.get("id")
-                })
+                ) && event["reserved"] != true
             });
             let rejection_authority_replaced =
                 matching_rejection.is_some() && !session_generation_current;

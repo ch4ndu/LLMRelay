@@ -528,6 +528,11 @@ struct DesktopRequest: Codable, Equatable {
             }
             return parts.count == 7 && route.hasPrefix("/api/providers/agy/sessions/") && parts.last == "startup"
         }
+        if path == "/api/history/restarts" { return body.restartHistoryScope != nil }
+        if path == "/api/restart/receipt" {
+            return body.validRestartSelection && body.validRestartCursor &&
+                Set(body.fields.keys).isSubset(of: ["operation_id", "session_ids", "reviews", "cursor"])
+        }
         if path == "/api/history/evidence" {
             guard body.fields.count == 6, body["project_id"].boundedIdentifier,
                   body["revision"].present, body.fields["cursor"] != nil,
@@ -747,6 +752,8 @@ struct DesktopRequest: Codable, Equatable {
                       command.has("project_id", "admission_id", "operation_id") else { throw DesktopError.invalid }
             }
             switch kind {
+            case "restart_resume":
+                guard body.fields.count == 4, body.validRestartSelection else { throw DesktopError.invalid }
             case "role_resume", "cmux_view":
                 guard body.has("session_id", "expected_epoch") else { throw DesktopError.stale }
             case "check_run":
@@ -760,7 +767,7 @@ struct DesktopRequest: Codable, Equatable {
             case "switch_role_request":
                 guard body["operation_id"].boundedIdentifier else { throw DesktopError.invalid }
             case "workflow", "trip_setup_dispatch", "runtime_probe_launch", "runtime_probe_resume",
-                 "cmux_set_keyboard_control", "cmux_discard_unknown", "restart_resume", "legacy_import",
+                 "cmux_set_keyboard_control", "cmux_discard_unknown", "legacy_import",
                  "history_pane_open", "provider_validation_start", "provider_validation_cancel",
                  "provider_validation_reconcile": break
             default: throw DesktopError.unsupported
@@ -785,6 +792,334 @@ struct DesktopRequest: Codable, Equatable {
         // Reserve space for the CLI's control envelope.
         guard data.count <= 1024 * 1024 - 4096 else { throw DesktopError.tooLarge }
         return data
+    }
+}
+
+extension DesktopRequest {
+    fileprivate var isRestartRead: Bool { path == "/api/history/restarts" || path == "/api/restart/receipt" }
+    var isRestartResume: Bool { path == "/api/operation" && kind == "restart_resume" }
+
+    // Pin once when staging confirmation. A later snapshot can only verify that same selection.
+    func reviewedRestart(in snapshot: J, original: J? = nil) throws -> DesktopRequest {
+        guard isRestartResume, var command = body, let ids = command["session_ids"].restartIDs, !ids.isEmpty,
+              !snapshot["decisions"].items.contains(where: { $0["subject"]["recovery_id"] == "database-restore-hold" })
+        else { throw DesktopError.stale }
+        let candidates = Dictionary(grouping: snapshot["restart_candidates"].items) { $0["session_id"].text }
+        let sessions = Dictionary(grouping: snapshot["active_sessions"].items, by: \.id)
+        let tasks = Dictionary(grouping: snapshot["tasks"].items, by: \.id)
+        let previous = Dictionary(grouping: original?["active_sessions"].items ?? [], by: \.id)
+        let actions = Dictionary(grouping: snapshot["continuation_actions"].items.filter {
+            $0["operation"] == "restart_resume" && $0["kind"] == "exact_resume" &&
+                $0["owner"] == "human" && $0["enabled"].flag
+        }) { $0["binding"]["session_id"].text }
+        let reviews = try ids.map { id -> J in
+            guard let rows = candidates[id], rows.count == 1, let row = rows.first,
+                  row["historical"] == false, row["review_digest"].validWorkspaceKey
+            else { throw DesktopError.invalid }
+            guard let linked = sessions[id], linked.count == 1, let session = linked.first,
+                  let owners = tasks[row["task_id"].text], owners.count == 1, let task = owners.first
+            else { throw DesktopError.stale }
+            let project = snapshot.row("projects", task["project_id"].text)
+            let attempt = task["active_attempt"]
+            guard let matches = actions[id], matches.count == 1, let binding = matches.first?["binding"],
+                  row["session_id"].sameRestartText(.string(id)), session["id"].sameRestartText(.string(id)),
+                  binding["session_id"].sameRestartText(.string(id)), row.has("task_id", "attempt_id"),
+                  row["state"].oneOf("parked", "failed") || (ids.count == 1 && row["state"] == "queued_capacity"),
+                  row.isOpenRestart(for: task, session: session),
+                  session.has("transcript_epoch", "role_generation_id"), session["resume_count"].nonnegative,
+                  session["status"] == "exited", session["generation_status"] == "exited",
+                  session.fields["validation_cell"] == .null, session["failure_stop_fenced"] == false,
+                  session["has_newer_generation"] == 0 || session["has_newer_generation"] == false,
+                  session["provider_failure_holds"] == [],
+                  task.reviewerResumeLimit(for: session) == nil, project["id"].present,
+                  project["version"].nonnegative, task["version"].nonnegative, attempt["selected_checks_revision"].nonnegative,
+                  binding.matches(row, "session_id", "task_id", "attempt_id"),
+                  binding.matches(session, "role_generation_id"), binding["project_id"] == project["id"],
+                  binding["candidate_state"] == row["state"], binding["expected_task_version"] == task["version"],
+                  binding["expected_project_version"] == project["version"],
+                  binding["settings_revision"] == session["config_revision"], session["config_revision"].nonnegative,
+                  binding["selected_checks_revision"] == attempt["selected_checks_revision"],
+                  binding["plan_hash"] == attempt["plan_hash"], binding["candidate_hash"] == attempt["candidate_hash"]
+            else { throw DesktopError.stale }
+            if original != nil {
+                guard let prior = previous[id]?.first, session.matches(prior, "transcript_epoch", "role_generation_id", "resume_count")
+                else { throw DesktopError.stale }
+            }
+            return ["session_id": .string(id), "review_digest": row["review_digest"]]
+        }
+        if let pinned = command.fields["reviews"] {
+            guard pinned == .array(reviews) else { throw DesktopError.stale }
+        } else {
+            guard original == nil else { throw DesktopError.stale }
+            command["reviews"] = .array(reviews)
+        }
+        let request = DesktopRequest(path: path, body: command)
+        try request.validateMutation()
+        return request
+    }
+}
+
+private extension J {
+    var restartID: Bool { present && text.utf8.count <= 512 && !text.utf8.contains(0) }
+
+    func sameRestartText(_ other: J) -> Bool {
+        (isNull && other.isNull) || (isString && other.isString && text.utf8.elementsEqual(other.text.utf8))
+    }
+
+    func matchesRestartFilters(_ expected: J) -> Bool {
+        fields.count == expected.fields.count && expected.fields.allSatisfy { key, value in
+            guard let actual = fields[key] else { return false }
+            return value.isString ? actual.sameRestartText(value) : actual == value
+        }
+    }
+
+    var restartIDs: [String]? {
+        guard case .array(let rows) = self, rows.count <= 200, rows.allSatisfy(\.restartID) else { return nil }
+        let ids = rows.map(\.text)
+        return Set(ids).count == ids.count ? ids : nil
+    }
+
+    var validRestartSelection: Bool {
+        guard self["operation_id"].restartID, let ids = self["session_ids"].restartIDs, !ids.isEmpty,
+              case .array(let reviews) = self["reviews"], reviews.count == ids.count else { return false }
+        return zip(ids, reviews).allSatisfy { id, review in
+            review.fields.count == 2 && review["session_id"].sameRestartText(.string(id)) &&
+                review["review_digest"].validWorkspaceKey
+        }
+    }
+
+    var validRestartCursor: Bool {
+        let cursor = self["cursor"]
+        return cursor.isNull || (cursor.present && cursor.text.utf8.count <= 8192)
+    }
+
+    var restartHistoryScope: J? {
+        guard let revision = Int64(self["revision"].text), revision >= 0, String(revision) == self["revision"].text,
+              self["stream"].oneOf("candidates", "refusals"), self["all_projects"].isBool,
+              self["all_projects"].flag == self["project_id"].isNull, validRestartCursor,
+              self["search"].isString, self["search"].text.utf8.count <= 256, !self["search"].text.utf8.contains(0)
+        else { return nil }
+        var scope = self
+        for key in ["project_id", "task_id", "session_id"] {
+            guard self[key].isNull || self[key].restartID else { return nil }
+            scope[key] = self[key]
+        }
+        scope["cursor"] = .null
+        return scope.fields.count == 8 ? scope : nil
+    }
+
+    // The host uses the same cursor format for both streams and receipt ordinals.
+    func restartPosition(boot: J, revision: Int64, filters: J) -> [J]? {
+        if isNull { return [] }
+        guard let cursor = try? JSONDecoder().decode(J.self, from: Data(text.utf8)),
+              cursor.fields.count == 4, cursor["incarnation"].sameRestartText(boot),
+              cursor["revision"].number == revision, cursor["filters"].matchesRestartFilters(filters),
+              case .array(let last) = cursor["last"], !last.isEmpty, last.allSatisfy(\.present)
+        else { return nil }
+        return last
+    }
+
+    func matchesRestartHistory(_ query: J) -> Bool {
+        guard fields.count == 6, let scope = query.restartHistoryScope, self["scope"].matchesRestartFilters(scope),
+              let revision = Int64(scope["revision"].text), case .array(let rows) = self["rows"], rows.count <= 40,
+              query["cursor"].isNull || !rows.isEmpty,
+              let previous = self["cursor"].restartPosition(boot: self["incarnation"], revision: revision, filters: scope),
+              let next = self["next_cursor"].restartPosition(boot: self["incarnation"], revision: revision, filters: scope),
+              previous.isEmpty || (previous.count == 2 && previous[0].text.utf8.count <= 128 && previous[1].restartID),
+              next.isEmpty || (!rows.isEmpty && next.count == 2)
+        else { return false }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        guard let bytes = try? encoder.encode(self), bytes.count <= 128 * 1024 else { return false }
+        var boundary = previous
+        var seen = Set(previous.last.map { [$0.text] } ?? [])
+        for row in rows {
+            guard row.validRestartHistoryRow(scope), seen.insert(row.id).inserted else { return false }
+            let stamp = row["recorded_at"]
+            if !boundary.isEmpty {
+                let older = stamp.sameRestartText(boundary[0])
+                    ? row.id.utf8.lexicographicallyPrecedes(boundary[1].text.utf8)
+                    : stamp.text.utf8.lexicographicallyPrecedes(boundary[0].text.utf8)
+                guard older else { return false }
+            }
+            boundary = [stamp, row["id"]]
+        }
+        return next.isEmpty || (next[0].sameRestartText(boundary[0]) && next[1].sameRestartText(boundary[1]))
+    }
+
+    func validRestartHistoryRow(_ scope: J) -> Bool {
+        guard fields.count == 13, self["id"].restartID, self["attempt_id"].restartID,
+              self["recorded_at"].present, self["recorded_at"].text.utf8.count <= 128,
+              self["summary"].present, self["summary"].text.utf8.count <= 256 else { return false }
+        for key in ["project_id", "task_id", "session_id"] {
+            guard self[key].restartID, scope[key].isNull || self[key].sameRestartText(scope[key]) else { return false }
+        }
+        for (key, limit) in [("project_name", 256), ("task_title", 512), ("role", 64),
+                             ("provider", 64), ("executable_version", 128)] {
+            guard self[key].isString, self[key].text.unicodeScalars.count <= limit else { return false }
+        }
+        if scope["stream"] == "candidates" {
+            return self["id"].sameRestartText(self["session_id"]) &&
+                self["kind"].oneOf("resumed", "released_fresh_dispatch", "cancelled", "skipped")
+        }
+        return self["kind"].oneOf("session.resume.rejected", "session.resume.fresh_route.reserved")
+    }
+}
+
+private extension J {
+    func matchesRestartPage(_ query: J) -> Bool {
+        let total = query["session_ids"].items.count
+        guard fields.count == 9, self["request_hash"].validWorkspaceKey, self["receipt_digest"].validWorkspaceKey,
+              self["total"].number == Int64(total), let start = self["start"].number,
+              start >= 0, start < Int64(total), start % 40 == 0 else { return false }
+        let filters: J = ["operation_id": query["operation_id"], "request_hash": self["request_hash"],
+                          "receipt_digest": self["receipt_digest"]]
+        let end = min(Int(start) + 40, total)
+        guard let previous = self["cursor"].restartPosition(boot: self["incarnation"], revision: 1, filters: filters),
+              let next = self["next_cursor"].restartPosition(boot: self["incarnation"], revision: 1, filters: filters)
+        else { return false }
+        return previous == (start == 0 ? [] : [J.string(String(start))]) &&
+            next == (end == total ? [] : [J.string(String(end))]) &&
+            self["result"].matchesRestartResult(query, range: Int(start)..<end)
+    }
+
+    // Selection order is the receipt order. Queue order is independent and has one-based ordinals.
+    func matchesRestartResult(_ request: J, range: Range<Int>? = nil) -> Bool {
+        guard request.validRestartSelection, fields.count == 8, self["mode"] == "selected",
+              self["operation_id"].sameRestartText(request["operation_id"]),
+              let ids = self["selected_ids"].restartIDs, ids.count == request["session_ids"].items.count,
+              zip(self["selected_ids"].items, request["session_ids"].items).allSatisfy({ $0.0.sameRestartText($0.1) }),
+              let queued = self["queued_ids"].restartIDs, queued.count <= 4,
+              let omitted = self["omitted_ids"].restartIDs, self["omitted_count"].number == Int64(omitted.count),
+              case .array(let outcomes) = self["outcomes"] else { return false }
+        let single = ids.count == 1
+        let slice = range ?? ids.indices
+        let direct = self["state"].oneOf("admitting", "resumed")
+        guard outcomes.count == slice.count, slice.lowerBound >= 0, slice.upperBound <= ids.count else { return false }
+        if direct {
+            guard single, queued.isEmpty, omitted.isEmpty else { return false }
+        } else {
+            guard self["state"] == (queued.isEmpty ? "completed" : "queued"),
+                  queued.count + omitted.count == ids.count,
+                  Set((queued + omitted).map { Data($0.utf8) }) == Set(ids.map { Data($0.utf8) }) else { return false }
+        }
+        let omittedIDs = Set(omitted)
+        let invalidMember = outcomes.first?["invalid_session_id"] ?? .null
+        for (index, row) in zip(slice, outcomes) {
+            let id = ids[index], state = row["state"]
+            let queueIndex = queued.firstIndex(of: id)
+            guard row["session_id"].sameRestartText(.string(id)),
+                  row.validRestartOutcome(single: single, operationID: request["operation_id"]),
+                  direct == state.oneOf("admitting", "resumed"),
+                  (queueIndex != nil) == state.oneOf("queued", "queued_capacity"),
+                  omittedIDs.contains(id) == (!direct && queueIndex == nil) else { return false }
+            if direct && state != self["state"] { return false }
+            if state == "admitting" && row["review_digest"] != request["reviews"].items[index]["review_digest"] { return false }
+            if state == "queued" {
+                guard let queueIndex, row["ordinal"].number == Int64(queueIndex + 1),
+                      row["batch_operation_id"].sameRestartText(request["operation_id"]) else { return false }
+            }
+            if !single {
+                guard row["invalid_session_id"].sameRestartText(invalidMember),
+                      (row["reason_code"] == "restart.invalid_accounting") == !invalidMember.isNull else { return false }
+            }
+        }
+        if !invalidMember.isNull {
+            guard !single, queued.isEmpty, self["selected_ids"].items.contains(where: { $0.sameRestartText(invalidMember) })
+            else { return false }
+        }
+        return true
+    }
+
+    var restartAdmissionRefusal: Bool {
+        oneOf("restart.fresh_only_role", "restart.replacement_limit_reached",
+              "restart.native_binding_unavailable", "restart.native_history_missing",
+              "restart.current_capability_missing", "restart.isolated_validation",
+              "restart.current_attempt_missing", "restart.current_generation_missing",
+              "restart.current_configuration_missing", "restart.project_queue_held",
+              "restart.review_delivery_missing", "restart.control_held", "restart.human_hold",
+              "restart.explorer_inactive", "restart.trip_not_ready")
+    }
+
+    func validRestartOutcome(single: Bool, operationID: J) -> Bool {
+        guard self["state"] == "admitting" || self["reason"].present else { return false }
+        let delivery = self["delivery"]
+        var allowed: Set<String> = ["session_id", "state", "reason"]
+        switch self["state"].text {
+        case "admitting":
+            guard single, fields.count == 4, self["admission_id"].restartID, self["review_digest"].validWorkspaceKey
+            else { return false }
+            allowed.formUnion(["admission_id", "review_digest"])
+        case "queued":
+            guard !single, fields.count == 5 else { return false }
+            allowed.formUnion(["batch_operation_id", "ordinal"])
+        case "omitted":
+            if let code = fields["reason_code"] {
+                allowed.insert("reason_code")
+                if code == "restart.invalid_accounting" {
+                    if !single {
+                        guard self["invalid_session_id"].restartID else { return false }
+                        allowed.insert("invalid_session_id")
+                    }
+                } else {
+                    guard code.oneOf("restart.review_changed", "restart.task_access_changed") ||
+                            (!single && code == "restart.explicit_resume_required") || code.restartAdmissionRefusal
+                    else { return false }
+                }
+            } else if let candidate = fields["candidate_state"] {
+                guard candidate.oneOf("pending_reconciliation", "blocked", "skipped", "resumed",
+                                      "released_fresh_dispatch", "cancelled") || (!single && candidate == "admitting")
+                else { return false }
+                allowed.insert("candidate_state")
+            } else if let batch = fields["batch_operation_id"] {
+                guard !single, !batch.sameRestartText(operationID) else { return false }
+                allowed.insert("batch_operation_id")
+            }
+        case "held":
+            allowed.insert("reason_code")
+            switch self["reason_code"].text {
+            case "restart.provider_failure_hold":
+                guard self["hold_id"].restartID else { return false }
+                allowed.insert("hold_id")
+            case "restart.stop_pending": break
+            case "restart.workspace_held" where single: break
+            default: return false
+            }
+        case "stale_outcome_ignored":
+            guard single, self["admission_id"].restartID else { return false }
+            allowed.insert("admission_id")
+        case "blocked" where fields["delivery"] == nil:
+            // Only a direct refusal before launch can omit delivery and failure accounting.
+            guard single, self["prior_reason"].present, self["reason_code"].restartAdmissionRefusal
+            else { return false }
+            allowed.formUnion(["reason_code", "prior_reason"])
+        case "resumed", "queued_capacity", "blocked", "failed":
+            guard single, let failures = self["replacement_failures"].number else { return false }
+            switch (self["state"].text, delivery.text, fields["admission_id"] != nil) {
+            case ("resumed", "running", false), ("queued_capacity", "not_attempted_capacity", false),
+                 ("blocked", "uncertain_or_delivered", _), ("blocked", "proven_nondelivery", true):
+                guard (0..<3).contains(failures) else { return false }
+            case ("blocked", "preflight_failure", false), ("blocked", "proven_nondelivery", false):
+                guard failures == 3 else { return false }
+            case ("blocked", "proven_nondelivery_or_preflight", true):
+                guard (0...3).contains(failures) else { return false }
+            case ("failed", "preflight_failure", false), ("failed", "proven_nondelivery", false),
+                 ("failed", "proven_nondelivery_or_preflight", true):
+                guard (1..<3).contains(failures) else { return false }
+            default: return false
+            }
+            allowed.formUnion(["delivery", "replacement_failures", "admission_id"])
+        default: return false
+        }
+        return fields.allSatisfy { key, value in
+            guard allowed.contains(key) else { return false }
+            switch key {
+            case "ordinal": return value.nonnegative
+            case "replacement_failures": return (0...3).contains(value.number ?? -1)
+            case "reason", "prior_reason": return value.isString
+            default: return value.restartID
+            }
+        }
     }
 }
 
@@ -950,6 +1285,40 @@ struct NativeClient: Sendable {
         return try await send(request)
     }
 
+    func restartReceipt(_ saved: SavedMutation) async throws -> J {
+        guard saved.identity.instanceKey.utf8.elementsEqual(identity.instanceKey.utf8) else { throw DesktopError.changed }
+        let request = try saved.restartRequest()
+        guard let command = request.body else { throw DesktopError.storage }
+        var query: J = ["operation_id": command["operation_id"], "session_ids": command["session_ids"],
+                        "reviews": command["reviews"], "cursor": .null]
+        var outcomes = [J]()
+        var header: J?
+        var receipt: J = .null
+        repeat {
+            try Task.checkCancellation()
+            let page = try await read("/api/restart/receipt", body: query)
+            try Task.checkCancellation()
+            var result = page["result"]
+            let rows = result["outcomes"].items
+            result["outcomes"] = []
+            // The host hashes the ordered request and the complete result separately.
+            // Neither hash is the local journal's SHA of the desktop envelope.
+            let current: J = ["request_hash": page["request_hash"], "receipt_digest": page["receipt_digest"],
+                              "result": result]
+            guard page["start"].number == Int64(outcomes.count), header == nil || header == current,
+                  !rows.isEmpty, outcomes.count + rows.count <= command["session_ids"].items.count
+            else { throw DesktopError.uncertain }
+            header = current
+            receipt = result
+            outcomes += rows
+            query["cursor"] = page["next_cursor"]
+        } while !query["cursor"].isNull
+        receipt["outcomes"] = .array(outcomes)
+        guard receipt.matchesRestartResult(command) else { throw DesktopError.uncertain }
+        try Task.checkCancellation()
+        return receipt
+    }
+
     func readPlan(_ thread: J, lookup: J) async throws -> J {
         try await read("/api/chat-plan/status", body: ["thread": thread, "lookup": lookup])
     }
@@ -1035,6 +1404,17 @@ struct NativeClient: Sendable {
               envelope["incarnation"].text == identity.incarnation, !identity.incarnation.isEmpty else {
             throw DesktopError.changed
         }
+        if request.isRestartRead || request.isRestartResume {
+            guard envelope.fields.count == 4, DesktopRequest.targetReviewIntegers(data),
+                  request.isRead || request.isRestartResume,
+                  envelope["instance_key"].text.utf8.elementsEqual(identity.instanceKey.utf8),
+                  envelope["incarnation"].text.utf8.elementsEqual(identity.incarnation.utf8)
+            else { throw DesktopError.invalid }
+            if status == 200 && request.isRestartRead {
+                guard body["instance_key"].sameRestartText(envelope["instance_key"]),
+                      body["incarnation"].sameRestartText(envelope["incarnation"]) else { throw DesktopError.changed }
+            }
+        }
         if request.path == "/api/chat/terminal" {
             guard status == 200, let frame = request.body, frame.validChatTerminal, body.fields.count == 5,
                   body.matches(frame, "kind", "chat_id", "epoch", "binding", "sequence") else { throw DesktopError.uncertain }
@@ -1051,8 +1431,12 @@ struct NativeClient: Sendable {
             if request.isRead {
                 if status == 404 || !body["protocol_error"].isNull { throw DesktopError.unsupported }
                 if [408, 429, 502, 503, 504].contains(status) { throw DesktopError.unavailable }
-                if request.path == "/api/ledger/lessons", status == 409 { throw DesktopError.stale }
+                if (request.path == "/api/ledger/lessons" || request.isRestartRead), status == 409 { throw DesktopError.stale }
                 throw DesktopError.refused(terminal: false)
+            }
+            if request.isRestartResume {
+                if status == 404 || status == 422 || !body["protocol_error"].isNull { throw DesktopError.unsupported }
+                throw DesktopError.uncertain
             }
             let id = body["operation_id"]
             let exact = id.present && id.text == request.operationID
@@ -1324,6 +1708,14 @@ private extension DesktopRequest {
     }
 
     func readMatches(_ value: J) -> Bool {
+        if isRestartRead, let body {
+            guard isRead, value.has("instance_key", "incarnation"), value.fields["cursor"] != nil,
+                  value.fields["next_cursor"] != nil, value["cursor"].sameRestartText(body["cursor"]),
+                  value["next_cursor"].isNull || (value["next_cursor"].present &&
+                    value["next_cursor"].text.utf8.count <= 8192 && value["next_cursor"] != value["cursor"])
+            else { return false }
+            return path == "/api/history/restarts" ? value.matchesRestartHistory(body) : value.matchesRestartPage(body)
+        }
         if path == "/api/history/evidence", let body {
             guard value["scope"].matches(body, "project_id", "task_id", "attempt_id", "revision", "kind"),
                   value.fields["cursor"] == body.fields["cursor"], value.fields["next_cursor"] != nil,
@@ -1467,6 +1859,7 @@ private extension DesktopRequest {
         guard let body, !response["outcome_unknown"].flag, response.fields["error"] == nil else {
             throw DesktopError.uncertain
         }
+        if isRestartResume && response.fields.count != 1 { throw DesktopError.uncertain }
         if isCompatibilityChange {
             guard response.validCompatibilityStatus,
                   path != "/api/compatibility/settings" ||
@@ -1562,19 +1955,7 @@ private extension DesktopRequest {
             let expected: J = kind == "runtime_probe_launch" ? "running" : "running_resumed_unverified"
             return status == expected && result["admission_id"].present && result.matches(request, "admission_id")
         case "restart_resume":
-            let selected = request["session_ids"]
-            let mode: J = selected.isNull ? "eligible" : "selected"
-            guard exact, result["mode"] == mode, state.oneOf("admitting", "resumed", "queued", "completed"),
-                  ["selected_ids", "queued_ids", "omitted_ids"].allSatisfy({ key in
-                    result[key].isArray && result[key].items.allSatisfy { $0.present }
-                  }), result["omitted_count"].nonnegative, result["outcomes"].isArray,
-                  result["outcomes"].items.allSatisfy({ $0.has("session_id", "state") }) else { return false }
-            if selected.isNull { return true }
-            let requested = Set(selected.items.map(\.text))
-            let included = Set(result["selected_ids"].items.map(\.text) + result["queued_ids"].items.map(\.text))
-                .union(result["outcomes"].items.map { $0["session_id"].text })
-            return selected.isArray && included.isSubset(of: requested)
-                && requested.isSubset(of: included.union(result["omitted_ids"].items.map(\.text)))
+            return request.fields.count == 4 && result.matchesRestartResult(request)
         case "legacy_import":
             return exact && result["imported"].flag && result.matches(request, "project_id")
                 && result["source_hash"].present && result["source_hash"] == request["expected_source_hash"]
@@ -2381,7 +2762,7 @@ extension DesktopRequest {
             case "check_run": return body["expected_candidate_hash"].present ? .resend : .inspect
             case "trip_setup_dispatch", "runtime_probe_launch", "runtime_probe_resume",
                  "role_resume", "legacy_import", "history_pane_open": return .resend
-            // A provider hold may end a restart before a durable receipt exists.
+            // Restart recovery can inspect a receipt but must never repeat admission.
             case "restart_resume": return .inspect
             default: return .inspect
             }
@@ -2920,6 +3301,19 @@ struct SavedMutation: Codable, Equatable {
                   draftVersion == nil, schedulePaused == nil, runtimeReview == nil, ticketReview == nil, paneGeneration == nil,
                   ReviewReplacement.matches(reviewerReplacement, command: command) else { throw DesktopError.storage }
         } else if reviewerReplacement != nil { throw DesktopError.storage }
+        if request?.kind == "restart_resume" { _ = try restartRequest() }
+    }
+
+    fileprivate func restartRequest() throws -> DesktopRequest {
+        guard let request, request.isRestartResume, request.operationID.utf8.elementsEqual(operationID.utf8),
+              requestHash?.count == 32, formID == nil, formPhase == nil, ticketReview == nil,
+              draftVersion == nil, schedulePaused == nil, runtimeReview == nil, paneGeneration == nil,
+              reviewerReplacement == nil, deliveryScope == nil,
+              let version = Int64(revision), version >= 0, String(version) == revision else { throw DesktopError.storage }
+        try request.validateMutation()
+        let envelope = try request.encoded(for: identity)
+        guard requestHash == Data(SHA256.hash(data: envelope)) else { throw DesktopError.storage }
+        return request
     }
 
     var recovery: DesktopRecovery {
@@ -2943,6 +3337,9 @@ struct SavedMutation: Codable, Equatable {
          reviewedStatus: J? = nil, creationMode: DeliveryCreationMode? = nil) throws {
         guard !request.isCompatibilityChange else { throw DesktopError.unsupported }
         try request.validateMutation()
+        if request.isRestartResume {
+            guard let version = Int64(revision), version >= 0, String(version) == revision else { throw DesktopError.stale }
+        }
         let payload = try request.encoded(for: identity)
         journalGeneration = JournalHeader.current
         id = UUID()
@@ -2984,8 +3381,8 @@ struct SavedMutation: Codable, Equatable {
                 self.detail = detail
             }
         }
-        let retainRequest = request.recovery != .inspect || request.setsRepository || request.setsStartingBranch ||
-            request.resumesReviewCommit || request.cleansWorkspace || request.setsCapacity || request.isTargetReview
+        let retainRequest = request.recovery != .inspect || request.isRestartResume || request.setsRepository ||
+            request.setsStartingBranch || request.resumesReviewCommit || request.cleansWorkspace || request.setsCapacity || request.isTargetReview
         self.request = retainRequest || request.closesChat ? request : nil
         requestHash = self.request == nil ? nil : Data(SHA256.hash(data: payload))
         let command = request.body ?? .null
@@ -4141,6 +4538,38 @@ private struct DesktopReturn {
     let projectPanel: String
 }
 
+struct RestartRequestStatus: Equatable {
+    fileprivate let mutationID: UUID
+    fileprivate let requestHash: Data?
+    let operationID: String
+    let sessionIDs: [String]
+    let historical: Bool
+    let result: J
+
+    fileprivate init(_ saved: SavedMutation, reader: DesktopIdentity?, result: J = .null) {
+        mutationID = saved.id
+        requestHash = saved.requestHash
+        operationID = saved.operationID
+        sessionIDs = saved.request?.body?["session_ids"].items.map(\.text) ?? []
+        historical = reader != nil && reader != saved.identity
+        self.result = result
+    }
+
+    var outcomes: [J] {
+        if result.isNull { return sessionIDs.map { ["session_id": .string($0), "state": "unconfirmed"] } }
+        return result["outcomes"].items
+    }
+
+    var unresolvedIDs: [String] {
+        if result.isNull || historical { return sessionIDs }
+        return outcomes.filter {
+            $0["state"].oneOf("admitting", "stale_outcome_ignored") || $0["delivery"] == "uncertain_or_delivered"
+        }.map { $0["session_id"].text }
+    }
+
+    var confirmed: Bool { !historical && !result.isNull && unresolvedIDs.isEmpty }
+}
+
 @MainActor
 final class DesktopModel: ObservableObject {
     @Published private(set) var savedProgress: [RunProgress] = []
@@ -4330,6 +4759,13 @@ final class DesktopModel: ObservableObject {
     }
     @Published private(set) var target: J = .null
     @Published private(set) var pending: SavedMutation?
+    @Published private(set) var lastResumeRequest: RestartRequestStatus?
+    var pendingRestart: RestartRequestStatus? {
+        guard let pending, pending.request?.isRestartResume == true else { return nil }
+        if let lastResumeRequest, lastResumeRequest.mutationID == pending.id,
+           lastResumeRequest.requestHash == pending.requestHash { return lastResumeRequest }
+        return RestartRequestStatus(pending, reader: identity)
+    }
     @Published private(set) var activeDeliveryStop: ActiveDeliveryStop?
     private var targetOffer: (route: DesktopBinding, identity: DesktopIdentity, pins: Data, digest: Data)?
     private var targetReadID = UUID()
@@ -5006,6 +5442,7 @@ final class DesktopModel: ObservableObject {
         confirmedForm = nil
         confirmation = nil
         pending = nil
+        lastResumeRequest = nil
         storageAvailable = false
         hasOlderJournal = false
         message = ""
@@ -5403,9 +5840,20 @@ final class DesktopModel: ObservableObject {
         }
     }
 
+    nonisolated func restartHistory(_ query: J, excluding earlierIDs: Set<String> = []) async throws -> J {
+        let page = try await read("/api/history/restarts", body: query)
+        try Task.checkCancellation()
+        guard page["rows"].items.allSatisfy({ !earlierIDs.contains($0.id) }) else { throw DesktopError.stale }
+        return page
+    }
+
     func read(_ path: String, body: J? = nil) async throws -> J {
         guard let client, !state.isNull, !readOnly else { throw DesktopError.unavailable }
         let origin = binding
+        if path == "/api/history/restarts" {
+            guard let body, body["revision"].text == origin.revision,
+                  body["all_projects"].flag || body["project_id"].text == origin.project else { throw DesktopError.stale }
+        }
         let instance = generation
         // A CLI inspection reads this installation, independent of incoming
         // session output. Keep all selection and instance guards in force.
@@ -6585,7 +7033,7 @@ final class DesktopModel: ObservableObject {
         guard let identity, !state.isNull, !readOnly, !busy, confirmation == nil else { return }
         guard storageAvailable else { showError(DesktopError.storage.localizedDescription); return }
         guard pending == nil else { showError(DesktopError.pending.localizedDescription); return }
-        let request = DesktopRequest(path: path, body: body)
+        var request = DesktopRequest(path: path, body: body)
         guard request.isDelivery == (delivery != nil),
               request.isTargetReview == (targetOffer != nil),
               !(request.isDelivery || request.isTargetReview || request.setsRepository) || (!approvedStep && form == nil && preparationRun == nil)
@@ -6620,6 +7068,11 @@ final class DesktopModel: ObservableObject {
             }
         }
         do {
+            if request.isRestartResume {
+                guard form == nil, preparationRun == nil, !approvedStep, identity.incarnation == state["incarnation"].text
+                else { throw DesktopError.stale }
+                request = try request.reviewedRestart(in: state)
+            }
             if request.kind == "replace_reviewer" {
                 guard form == nil, preparationRun == nil, !approvedStep else { throw DesktopError.unsupported }
             }
@@ -7053,6 +7506,33 @@ final class DesktopModel: ObservableObject {
         message = view.targetReviewStatus + (response == nil ? " Nothing was resent." : "")
     }
 
+    private func restartReaderCurrent(_ reader: DesktopIdentity, origin: DesktopBinding, inspecting: Bool) -> Bool {
+        var current = binding
+        // Receipt inspection is independent of later edits. Confirmation still pins the reviewed revision.
+        if inspecting { current.revision = origin.revision }
+        return current == origin && client?.identity == reader && !readOnly && !Task.isCancelled
+    }
+
+    private func finishRestart(_ saved: SavedMutation, result: J, reader: DesktopIdentity,
+                               origin: DesktopBinding, inspecting: Bool) async throws -> Bool {
+        guard pending == saved, restartReaderCurrent(reader, origin: origin, inspecting: inspecting),
+              saved.identity == reader || inspecting else { throw DesktopError.uncertain }
+        let status = RestartRequestStatus(saved, reader: reader, result: result)
+        if status.confirmed {
+            try await release(saved, resolution: .confirmed)
+            guard pending == nil, restartReaderCurrent(reader, origin: origin, inspecting: inspecting) else { return false }
+        }
+        lastResumeRequest = status
+        if status.historical {
+            message = "This receipt is from an earlier connection. Inspect the historical results and check Sessions. Nothing was resent."
+        } else if !status.confirmed {
+            message = "Resume delivery is still unconfirmed. Check Sessions and check request status again before requesting more work."
+        } else if inspecting {
+            receipt("Resume request recorded. Review each result in Last resume request and check Sessions for current progress. Nothing was resent.")
+        }
+        return status.confirmed
+    }
+
     // General commands have no read-only receipt endpoint. A snapshot can
     // establish the latest workspace state, never delivery or nondelivery.
     func checkRequestStatus() {
@@ -7071,6 +7551,18 @@ final class DesktopModel: ObservableObject {
                 }
             }
             do {
+                if saved.request?.isRestartResume == true {
+                    let key = client.identity.instanceKey
+                    guard saved.identity.instanceKey == key,
+                          try await journal.load(key, checkForms: true, finishTransitions: false) == saved,
+                          pending == saved, restartReaderCurrent(client.identity, origin: origin, inspecting: true)
+                    else { throw DesktopError.stale }
+                    let result = try await client.restartReceipt(saved)
+                    guard try await journal.load(key, checkForms: true, finishTransitions: false) == saved
+                    else { throw DesktopError.stale }
+                    _ = try await finishRestart(saved, result: result, reader: client.identity, origin: origin, inspecting: true)
+                    return
+                }
                 var closeResult: J?
                 var planResult: J?
                 if saved.planThread != nil {
@@ -7214,6 +7706,14 @@ final class DesktopModel: ObservableObject {
                 }
             } catch {
                 guard generation == origin.generation, !Task.isCancelled else { return }
+                if saved.request?.isRestartResume == true {
+                    guard pending == saved, restartReaderCurrent(client.identity, origin: origin, inspecting: true) else { return }
+                    if case DesktopError.changed = error { readFailed(.changed); return }
+                    lastResumeRequest = RestartRequestStatus(saved, reader: client.identity)
+                    let guidance = (error as? DesktopError)?.localizedDescription ?? DesktopError.unavailable.localizedDescription
+                    showError("The resume request is unconfirmed. Nothing was resent. \(guidance)")
+                    return
+                }
                 if case DesktopError.changed = error { readFailed(.changed) }
                 if let thread = saved.planThread {
                     guard pending == saved, self.client?.identity == client.identity,
@@ -7287,8 +7787,11 @@ final class DesktopModel: ObservableObject {
             return
         }
         let draft = pending.formID == nil ? "" : " The linked draft stays locked because its outcome is unknown."
+        let removal = pending.request?.isRestartResume == true
+            ? "Removing this local record cannot cancel work or prove the request was never delivered. A new request could repeat the action."
+            : "Check the affected item first. Removing this local record cannot stop work or undo changes. A new request could repeat the action."
         confirmation = DesktopConfirmation(title: "Remove saved request",
-            detail: "Check the affected item first. Removing this local record cannot stop work or undo changes. A new request could repeat the action." + draft + "\n\n" + pending.title + "\n" + pending.inspectionDetail,
+            detail: removal + draft + "\n\n" + pending.title + "\n" + pending.inspectionDetail,
             binding: binding, action: .remove(pending))
     }
 
@@ -7440,6 +7943,11 @@ final class DesktopModel: ObservableObject {
                         guard self.matchesWriter(review, in: self.state) else { throw DesktopError.stale }
                     }
                     let sameRevision = current["revision"].text == saved.revision && self.binding.revision == saved.revision
+                    if request.isRestartResume {
+                        guard sameRevision, self.identity == saved.identity, saved.request == request,
+                              try request.reviewedRestart(in: current, original: self.state) == request
+                        else { throw DesktopError.stale }
+                    }
                     if !sameRevision && !self.canRefreshAccessReview(review, in: current) {
                         // Recording a scheduler decision can advance the revision during a CLI check.
                         // Nothing was journaled or sent. Let the deferred refresh plan a new step
@@ -7645,6 +8153,7 @@ final class DesktopModel: ObservableObject {
                     }
                     guard self.binding == review.binding, saved.replacementCurrent(in: self.state),
                           !request.approvesWorkspace || self.workspaceSetup?.matches(request, model: self) == true else {
+                        if request.isRestartResume { throw DesktopError.stale }
                         try await self.release(saved, resolution: .refused)
                         if self.reconnecting, let run = self.preparation, run.requestID == review.id {
                             run.requestID = nil
@@ -7700,6 +8209,7 @@ final class DesktopModel: ObservableObject {
                               self.binding == review.binding else { throw DesktopError.stale }
                     }
                     try await self.release(saved)
+                    if self.lastResumeRequest?.mutationID == saved.id { self.lastResumeRequest = nil }
                     self.message = "Removed the local record. This did not change the service or confirm delivery."
                 }
             } catch {
@@ -7731,6 +8241,14 @@ final class DesktopModel: ObservableObject {
                         : review.title + " · Request unconfirmed. Refresh and choose Check request status. Nothing will be resent."
                     delivery.draft.invalidate(note)
                     self.showError(note)
+                } else if case .send(let request, let saved, _, _, _) = review.action, request.isRestartResume {
+                    guard self.binding == review.binding, self.client?.identity == saved.identity else { return }
+                    if self.pending == saved {
+                        self.lastResumeRequest = RestartRequestStatus(saved, reader: saved.identity)
+                        self.showError("Resume request unconfirmed. Check request status before requesting more work. " + problem.localizedDescription)
+                    } else if self.pending == nil {
+                        self.showError(problem.localizedDescription)
+                    }
                 } else if case .send(let request, _, _, _, _) = review.action, request.setsCapacity {
                     self.showError(self.pending == nil
                         ? problem.localizedDescription + " Refresh and review the current limits before changing them."
@@ -7877,6 +8395,11 @@ final class DesktopModel: ObservableObject {
                 body["kind"] = "provider_validation_reconcile"
                 response = try await client.send(DesktopRequest(path: request.path, body: body))
             case .resend, nil:
+                if request.isRestartResume {
+                    guard recovery == nil, saved.request == request, saved.identity == client.identity, pending == saved,
+                          restartReaderCurrent(client.identity, origin: review.binding, inspecting: false)
+                    else { throw DesktopError.uncertain }
+                }
                 if request.isTargetReview {
                     guard recovery == nil, review.targetOffer != nil, saved.request == request,
                           saved.identity == client.identity, pending == saved else { throw DesktopError.uncertain }
@@ -7895,6 +8418,7 @@ final class DesktopModel: ObservableObject {
             }
         } catch {
             try Task.checkCancellation()
+            if request.isRestartResume { throw error }
             if case DesktopError.unsupported = error, request.path == "/api/ledger/memory", recovery == nil {
                 try await release(saved, resolution: .refused)
                 throw error
@@ -7921,6 +8445,14 @@ final class DesktopModel: ObservableObject {
         guard review.binding == binding, saved.matchesReviewedResult(result, snapshot: state, replay: recovery == .resend),
               recovery != nil || matchesSnapshot(request, result: result),
               validate?(response) != false else { throw DesktopError.uncertain }
+        if request.isRestartResume {
+            if try await finishRestart(saved, result: result, reader: client.identity, origin: review.binding, inspecting: false),
+               review.binding == binding, identity == saved.identity, pending == nil, !Task.isCancelled,
+               lastResumeRequest?.mutationID == saved.id {
+                success?(response)
+            }
+            return nil
+        }
         if saved.planThread != nil {
             guard let status = try await client.planReceipt(saved), status["receipt"] == result else { throw DesktopError.uncertain }
             let latest = try await client.read("/api/state")

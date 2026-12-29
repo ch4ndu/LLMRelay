@@ -252,6 +252,8 @@ fn session_waits(
     waits: &mut Waits<'_>,
     mut current_permission: impl FnMut(&str) -> rusqlite::Result<bool>,
 ) -> Result<()> {
+    use serde::Deserialize;
+
     let id = json_text(session, "id").context("Missing session")?;
     let generation = json_text(session, "role_generation_id").context("Missing generation")?;
     let live = session["status"] == "running"
@@ -266,7 +268,7 @@ fn session_waits(
         .into_iter()
         .flatten()
     {
-        let hold: ProviderFailureHoldDto = serde_json::from_value(hold.clone())?;
+        let hold = ProviderFailureHoldDto::deserialize(hold)?;
         ensure!(
             hold.session_id == id
                 && hold.role_generation_id == generation
@@ -292,7 +294,7 @@ fn session_waits(
             .pointer("/native_turn/failure")
             .filter(|v| !v.is_null())
         {
-            let failure: NativeTurnFailureDto = serde_json::from_value(failure.clone())?;
+            let failure = NativeTurnFailureDto::deserialize(failure)?;
             waits.failure(task, generation, &failure.hook_event_id, failure.kind);
             provider_failed = true;
         }
@@ -360,7 +362,7 @@ fn session_waits(
             .into_iter()
             .flatten()
         {
-            let input: UnacceptedInputDto = serde_json::from_value(input.clone())?;
+            let input = UnacceptedInputDto::deserialize(input)?;
             let observation = match input.kind {
                 UnacceptedInputKind::Guidance => ObservationKind::GuidanceUnaccepted,
                 UnacceptedInputKind::Resume => ObservationKind::ProcessWithoutAcceptedTurn,

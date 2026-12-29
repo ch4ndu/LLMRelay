@@ -11,7 +11,7 @@ use crate::store::{ResumeHold, SessionGeneration, SessionMember, Store};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RestartGate {
@@ -594,14 +594,140 @@ fn restart_owner(db: &Connection, task: &str, attempt: &str, session: &str) -> R
     )?)
 }
 
+// SQLite's JSON object test cannot prove that the stored text parses with the
+// same namespace and batch ownership as admission. Retain only the exceptions.
+pub(crate) fn unproved_restart_ids(db: &Connection) -> Result<HashSet<String>> {
+    let mut statement = db.prepare(
+        "SELECT c.session_id,c.state,c.result_json,c.attempt_id,c.task_id,COALESCE(g.id,'')
+         FROM restart_candidates c LEFT JOIN sessions s ON s.id=c.session_id
+         LEFT JOIN attempts a ON a.id=c.attempt_id AND a.task_id=c.task_id
+         LEFT JOIN role_generations g ON g.id=s.role_generation_id AND g.attempt_id=a.id
+         WHERE c.session_id IS NOT NULL",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut unproved = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let session = row.get_ref(0)?.as_str()?;
+        let state = row.get_ref(1)?.as_str()?;
+        let raw = row.get_ref(2)?.as_str()?;
+        let attempt = row.get_ref(3)?.as_str()?;
+        let task = row.get_ref(4)?.as_str()?;
+        let generation = row.get_ref(5)?.as_str()?;
+        let valid = RestartCandidateResult::parse(raw).is_ok_and(|result| {
+            result.validate_candidate_state(state, session).is_ok()
+                && result.restart.admission.as_ref().is_none_or(|admission| {
+                    admission.attempt_id == attempt && admission.role_generation_id == generation
+                })
+        });
+        if !valid
+            || [session, attempt, task, generation]
+                .iter()
+                .any(|id| id.trim().is_empty())
+        {
+            unproved.insert(session.to_owned());
+        }
+    }
+    Ok(unproved)
+}
+
+// Only positive evidence of a settled exit can move a record out of the live set.
+// Keep the same historical sample for the dashboard and its restart decisions.
+pub(crate) const RESTART_WINDOW: &str = "
+    WITH settled_restart AS MATERIALIZED (
+        SELECT c.session_id,c.updated_at
+        FROM restart_candidates c JOIN sessions s ON s.id=c.session_id
+        JOIN role_generations g ON g.id=s.role_generation_id
+        JOIN attempts a ON a.id=g.attempt_id AND a.id=c.attempt_id
+        JOIN tasks t ON t.id=a.task_id AND t.id=c.task_id
+        WHERE a.setup_operation_id IS NULL AND s.validation_cell IS NULL AND s.setup_permit_id IS NULL
+          AND s.status='exited' AND g.status IN ('exited','replaced')
+          AND CASE WHEN json_valid(s.exit_json) THEN json_extract(s.exit_json,'$.process_group_quiescent')=1 ELSE 0 END
+          AND c.session_id NOT IN (SELECT value FROM json_each(:unproved))
+          AND (c.state IN ('resumed','released_fresh_dispatch','cancelled')
+               OR (c.state='skipped' AND (t.archived_at IS NOT NULL OR t.lifecycle IN ('done','cancelled'))))
+          -- An exited generation may still owe a report. Missing bindings alone
+          -- do not prove that another generation owns this role or lane.
+          AND (t.archived_at IS NOT NULL OR t.lifecycle IN ('done','cancelled')
+            OR g.status='replaced'
+            OR a.id<>(SELECT latest.id FROM attempts latest WHERE latest.task_id=t.id
+                      ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)
+            OR EXISTS(SELECT 1 FROM role_generations newer
+              WHERE newer.attempt_id=a.id AND newer.role=g.role AND newer.lane_id=g.lane_id
+                AND newer.generation>g.generation
+                AND newer.status IN ('launch_reserved','running','exited','stopping')
+                AND CASE WHEN newer.role='implementer' AND newer.lane_id!='default' THEN EXISTS(
+                    SELECT 1 FROM implementation_lanes l JOIN lane_generations lg ON lg.lane_id=l.id
+                    WHERE l.id=newer.lane_id AND l.attempt_id=a.id AND lg.effective_generation_id=newer.id)
+                  ELSE EXISTS(SELECT 1 FROM role_settings rs WHERE rs.task_id=t.id AND rs.role=newer.role
+                    AND rs.revision=newer.config_revision AND rs.effective_generation_id=newer.id)
+                  END))
+          AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.state='attention_required'
+              AND (r.session_id=s.id OR (r.session_id IS NULL AND r.attempt_id=a.id)))
+          AND NOT EXISTS(SELECT 1 FROM resume_invocations i WHERE i.session_id=s.id
+              AND i.state NOT IN ('exited','proven_nondelivery'))
+          AND NOT EXISTS(SELECT 1 FROM attention_observations o WHERE o.state='open' AND o.session_id=s.id)
+          AND NOT EXISTS(SELECT 1 FROM permission_requests p WHERE p.state='pending' AND p.session_id=s.id)
+          AND NOT EXISTS(SELECT 1 FROM provider_failure_holds h WHERE h.state='active' AND h.session_id=s.id)
+    ), recent_restart AS (
+        SELECT session_id FROM settled_restart ORDER BY updated_at DESC,session_id DESC LIMIT 40
+    ), projected_restart AS (
+        SELECT session_id FROM restart_candidates WHERE session_id NOT IN (SELECT session_id FROM settled_restart)
+        UNION ALL SELECT session_id FROM recent_restart
+    )";
+
+pub(crate) fn restart_review_digests(
+    db: &Connection,
+    ids: &[&str],
+) -> Result<HashMap<String, String>> {
+    // Use the stored result text verbatim. A digest must not normalize damaged accounting.
+    let mut query = db.prepare(
+        "SELECT s.id,json_array(p.id,p.version,p.display_name,p.repository_identity,p.repository_path,
+            t.id,t.version,t.title,a.id,a.phase,a.configuration_revision,a.configuration_hash,
+            a.selected_checks_revision,a.plan_hash,a.candidate_hash,g.id,g.role,g.lane_id,g.generation,
+            g.authority_generation,g.config_revision,rs.config_json,rs.effective_generation_id,
+            g.provider,s.provider,s.executable_version,s.launch_config_json,s.capability_identity_json,
+            s.id,s.transcript_epoch,s.resume_count,s.native_session_id,s.capability_key,
+            c.state,c.source,c.created_at,c.updated_at,c.requested_by,c.reason,c.result_json)
+         FROM json_each(?1) requested JOIN restart_candidates c ON c.session_id=requested.value
+         JOIN sessions s ON s.id=c.session_id JOIN role_generations g ON g.id=s.role_generation_id
+         JOIN attempts a ON a.id=g.attempt_id AND a.id=c.attempt_id
+         JOIN tasks t ON t.id=a.task_id AND t.id=c.task_id JOIN projects p ON p.id=t.project_id
+         LEFT JOIN role_settings rs ON rs.task_id=t.id AND rs.role=g.role AND rs.revision=g.config_revision",
+    )?;
+    let mut rows = query.query([serde_json::to_string(ids)?])?;
+    let mut digests = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let fields: String = row.get(1)?;
+        digests.insert(
+            row.get(0)?,
+            crate::store::json_hash(&("restart_review_v1", fields))?,
+        );
+    }
+    Ok(digests)
+}
+
 fn load_restart_session_facts(
     connection: &Connection,
     bundles: &crate::provider_compatibility::BundleSet,
     session_id: Option<&str>,
     candidates_only: bool,
 ) -> Result<Vec<RestartSessionFacts>> {
-    let mut statement = connection.prepare(
-        "SELECT s.id,rg.id,a.id,t.id,p.id,s.status,s.launch_state,s.desired_running,
+    let mut bindings: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":session", &session_id)];
+    let excluded;
+    let (window, filter, unproved) = if candidates_only {
+        let unproved = unproved_restart_ids(connection)?;
+        excluded = serde_json::to_string(&unproved)?;
+        bindings.push((":unproved", &excluded));
+        (
+            RESTART_WINDOW,
+            "AND s.id IN (SELECT session_id FROM projected_restart)",
+            unproved,
+        )
+    } else {
+        ("", "", HashSet::new())
+    };
+    let mut statement = connection.prepare(&format!(
+        "{window} SELECT s.id,rg.id,a.id,t.id,p.id,s.status,s.launch_state,s.desired_running,
                 s.validation_cell,s.native_session_id IS NOT NULL AND s.native_session_id!='',
                 s.capability_identity_json IS NOT NULL,rg.role,rg.status,a.status,a.phase,t.lifecycle,
                 t.attention,t.archived_at IS NOT NULL,
@@ -638,8 +764,8 @@ fn load_restart_session_facts(
          JOIN attempts a ON a.id=rg.attempt_id JOIN tasks t ON t.id=a.task_id
          JOIN projects p ON p.id=t.project_id
          LEFT JOIN restart_candidates restart ON restart.session_id=s.id
-         WHERE (?1 IS NULL OR s.id=?1)
-           AND (NOT ?2 OR restart.state IS NOT NULL)
+         WHERE (:session IS NULL OR s.id=:session)
+           {filter}
            AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=a.id)
            -- Single agent writers own their resume rule; reviewers are fresh-only.
            AND rg.role NOT IN ('single_agent','single_agent_reviewer')
@@ -647,9 +773,9 @@ fn load_restart_session_facts(
              WHERE eb.role_generation_id=rg.id
                AND (eb.actor='single_agent_reviewer' OR eb.slot_key='single_agent_reviewer'))
          ORDER BY s.created_at,s.id",
-    )?;
+    ))?;
     let mut rows = statement
-        .query_map(params![session_id, candidates_only], |row| {
+        .query_map(bindings.as_slice(), |row| {
             let session_id = row.get::<_, String>(0)?;
             let candidate_state = row.get::<_, Option<String>>(32)?;
             let candidate_result_raw = row.get::<_, Option<String>>(35)?;
@@ -657,6 +783,9 @@ fn load_restart_session_facts(
                 RestartCandidateResult::parse(raw).and_then(|result| {
                     if let Some(state) = candidate_state.as_deref() {
                         result.validate_candidate_state(state, &session_id)?;
+                    }
+                    if unproved.contains(&session_id) {
+                        bail!("restart candidate ownership does not match the recorded session")
                     }
                     Ok(result)
                 })
@@ -2512,15 +2641,11 @@ fn recorded_restart_decision(
         .map(chrono::DateTime::parse_from_rfc3339)
         .transpose()
         .map_err(|_| anyhow::anyhow!("restart candidate next_due_at is malformed"))?;
-    let replacement_failures = metadata
-        .map(|metadata| metadata.replacement_failures)
-        .unwrap_or_default();
+    let replacement_failures = metadata.map(|metadata| metadata.replacement_failures);
     let incident = result.and_then(|result| result.get("startup_admission_reconciliation"));
     let recovery_id = incident.and_then(|value| value["recovery_id"].as_str());
     let bound_recovery = valid_bound && facts.unresolved_recovery;
-    let capacity_deferrals = metadata
-        .map(|metadata| metadata.capacity_deferrals)
-        .unwrap_or_default();
+    let capacity_deferrals = metadata.map(|metadata| metadata.capacity_deferrals);
     let admission_gate = facts.admission_gate(false);
     // A pending Continue preserves the fresh route but disables another request.
     let fresh_dispatch_valid = facts.session_status == "exited"
@@ -2587,7 +2712,7 @@ fn recorded_restart_decision(
             "resolve_recovery",
             true,
         )
-    } else if replacement_failures >= 3 {
+    } else if replacement_failures.is_some_and(|count| count >= 3) {
         (
             RestartGate::ReplacementLimitReached.reason_code(),
             DecisionDisposition::Held,

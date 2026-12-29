@@ -16438,8 +16438,11 @@ fn session_recovery_fresh_route_is_exact_and_single_use() {
         "implementer",
         true,
     );
-
+    fixture.execute_batch("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<500)
+         INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+         SELECT 'later-'||n,'later','service','activity','task','t','{}','2099-01-01T00:00:00Z' FROM seq;");
     let projected = workflow::state(&fixture.store).unwrap();
+    assert_eq!(projected.history.len(), 500);
     let action = projected
         .continuation_actions
         .into_iter()
@@ -28274,6 +28277,15 @@ fn m5_restart_bulk_intent_is_bounded_atomic_and_replay_safe() {
         );
     }
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM restart_candidates", 201);
+    let state = workflow::state(&fixture.store).unwrap();
+    let rows = &state.restart_candidates;
+    let id = "bulk-session-6"; // Just beyond the newest 200 tied sessions.
+    let parked = rows.iter().find(|r| r["session_id"] == id).unwrap();
+    assert_eq!(parked["state"], "parked");
+    assert!(state.decisions.iter().any(|d| {
+        d.subject.session_id.as_deref() == Some(id) && d.reason_code == "restart.resumable_now"
+    }));
+    assert!(state.active_sessions.iter().any(|s| s["id"] == id), "{id}");
     let eligible = app
         .resume_restart_sessions("all-eligible-201", None)
         .unwrap();
@@ -28291,6 +28303,7 @@ fn m5_restart_bulk_intent_is_bounded_atomic_and_replay_safe() {
         .map(|index| format!("bulk-session-{index}"))
         .chain((9..=201).map(|index| format!("bulk-session-{index:03}")))
         .collect::<Vec<_>>();
+    let ids: Vec<_> = expected_omitted[4..45].iter().rev().cloned().collect();
     assert_eq!(
         omitted,
         &expected_omitted
@@ -28320,6 +28333,34 @@ fn m5_restart_bulk_intent_is_bounded_atomic_and_replay_safe() {
            AND json_extract(result_json,'$.agentpane_restart_v1.batch.operation_id')='all-eligible-201'",
         4,
     );
+    fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM resume_invocations", 0);
+    let mut reviews = Vec::new();
+    for id in &ids {
+        let row = rows.iter().find(|r| r["session_id"] == *id).unwrap();
+        reviews.push(agentpane::operations::RestartReview {
+            session_id: id.clone(),
+            review_digest: row["review_digest"].as_str().unwrap().into(),
+        });
+    }
+    fixture.execute_batch(
+        "UPDATE tasks SET title='Changed' WHERE id='bulk-task-009';
+         UPDATE restart_candidates SET result_json='[]' WHERE session_id='bulk-session-049';",
+    );
+    let submit = |op: &str, rows: &[_]| app.resume_reviewed_restart_sessions(op, &ids, rows);
+    let refused = submit("bad-last", &reviews).unwrap();
+    assert_eq!(refused["omitted_count"], 41);
+    assert_eq!(refused["outcomes"][0]["invalid_session_id"], ids[0]);
+    fixture.execute_batch(r#"UPDATE restart_candidates SET result_json='{"sentinel":49}' WHERE session_id='bulk-session-049';"#);
+    assert_eq!(submit("bad-last", &reviews).unwrap(), refused);
+    let batch = submit("reviewed", &reviews).unwrap();
+    let priority: Vec<_> = ids.iter().rev().skip(1).take(4).collect();
+    assert_eq!(batch["queued_ids"], serde_json::json!(priority));
+    let stale = &batch["outcomes"][40];
+    assert_eq!(stale["reason_code"], "restart.review_changed");
+    assert_eq!(submit("reviewed", &reviews).unwrap(), batch);
+    reviews[0].review_digest = reviews[1].review_digest.clone();
+    let conflict = submit("reviewed", &reviews).unwrap_err();
+    assert!(conflict.to_string().contains("different input"));
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM resume_invocations", 0);
     drop(app);
     let _ = std::fs::remove_dir_all(paths.socket_dir);
@@ -29480,6 +29521,27 @@ fn m4b_recorded_reserved_admission_counts_one_proven_failure() {
         case
     };
     let conflict = interrupted();
+    let selected = ["m4b-reserved-session".to_owned()];
+    let reviews = [agentpane::operations::RestartReview {
+        session_id: selected[0].clone(),
+        review_digest: "a".repeat(64),
+    }];
+    let request = serde_json::json!({
+        "version":1,"mode":"selected","selected":selected,"reviews":reviews
+    });
+    let pending = serde_json::json!({
+        "operation_id":"m4b-reserved-direct","mode":"selected","state":"admitting",
+        "selected_ids":selected,"queued_ids":[],"omitted_ids":[],"omitted_count":0,
+        "outcomes":[{
+            "session_id":selected[0],"state":"admitting","admission_id":"m4b-reserved-admission",
+            "review_digest":reviews[0].review_digest
+        }]
+    });
+    conflict.execute(
+        "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
+         VALUES('m4b-reserved-direct','human_control','restart_resume',?1,?2,'2026-01-01T00:00:00Z')",
+        params![agentpane::store::json_hash(&request).unwrap(), pending.to_string()],
+    );
     let held = recovery::reconcile_prior_boot(&conflict.store).unwrap();
     assert!(held.iter().any(|item| item["state"] == "blocked"
         && item["delivery"] == "proven_nondelivery_or_preflight"
@@ -29495,6 +29557,23 @@ fn m4b_recorded_reserved_admission_counts_one_proven_failure() {
            AND r.state='attention_required' AND (SELECT count(*) FROM recovery_records)=1
            AND json_type(r.detail_json,'$.exact_retry_allowed_after_positive_quiescence')='false'";
     let id = conflict.scalar::<String>(retained);
+    let receipt =
+        "SELECT result_json FROM operation_receipts WHERE operation_kind='restart_resume'";
+    let settled = conflict.scalar::<String>(receipt);
+    let saved: serde_json::Value = serde_json::from_str(&settled).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({
+            "operation_id":"m4b-reserved-direct","mode":"selected","state":"completed",
+            "selected_ids":selected,"queued_ids":[],"omitted_ids":selected,"omitted_count":1,
+            "outcomes":[{
+                "session_id":selected[0],"state":"blocked",
+                "reason":conflict.scalar::<String>("SELECT reason FROM restart_candidates"),
+                "delivery":"proven_nondelivery_or_preflight","replacement_failures":0,
+                "admission_id":"m4b-reserved-admission"
+            }]
+        })
+    );
     let reopened = Store::open(&conflict.database).unwrap();
     assert!(recovery::reconcile_prior_boot(&reopened)
         .unwrap()
@@ -29505,6 +29584,24 @@ fn m4b_recorded_reserved_admission_counts_one_proven_failure() {
         .unwrap_err()
         .to_string()
         .contains("Conflicting resume evidence"));
+    let mut paths = instance_paths(&conflict);
+    paths.database = conflict.database.clone();
+    let app = Application::new(paths, reopened, std::env::current_exe().unwrap()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            app.resume_reviewed_restart_sessions("m4b-reserved-direct", &selected, &reviews)
+                .unwrap(),
+            saved
+        );
+        conflict.assert_scalar::<String>(receipt, settled.clone());
+        conflict.assert_scalar::<String>(retained, id.clone());
+        conflict.assert_scalar::<i64>("SELECT count(*) FROM resume_invocations", 1);
+        conflict.assert_scalar::<i64>(
+            "SELECT count(*) FROM operation_receipts WHERE operation_kind='restart_resume'",
+            1,
+        );
+    }
+    drop(app);
 
     let retire = |case: &Fixture, confirm: bool| {
         let (raw, task, attempt, record): (String, String, String, String) = case
@@ -29649,6 +29746,29 @@ fn m4b_recorded_reserved_admission_counts_one_proven_failure() {
                 "UPDATE recovery_records SET process_identity_json=?1",
                 [identity],
             );
+            let state = workflow::state(&case.store).unwrap();
+            let candidate = state
+                .restart_candidates
+                .iter()
+                .find(|row| row["session_id"] == "m4b-reserved-session")
+                .unwrap();
+            assert_eq!(candidate.get("result"), Some(&serde_json::Value::Null));
+            assert_eq!(candidate["state"], "admitting");
+            assert_eq!(candidate["historical"], false);
+            assert!(candidate.get("review_digest").is_none());
+            assert!(candidate
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|value| value.as_str() != Some(raw.as_str())));
+            assert!(!state.decisions.iter().any(|decision| {
+                decision.subject.session_id.as_deref() == Some("m4b-reserved-session")
+                    && decision.reason_code.starts_with("restart.")
+                    && decision
+                        .next_action
+                        .as_ref()
+                        .is_some_and(|action| action.enabled)
+            }));
         }
         case.assert_scalar::<String>(
             "SELECT result_json FROM restart_candidates WHERE state='admitting'",
@@ -63688,6 +63808,15 @@ fn provider_failure_hold_leaves_its_restart_candidate_for_a_later_one_and_tells_
         "SELECT COUNT(*) FROM operation_receipts WHERE operation_id='held-single'",
         0,
     );
+    let rows = workflow::state(&fixture.store).unwrap().restart_candidates;
+    let held = rows.iter().find(|r| r["session_id"] == "s-held").unwrap();
+    let reviews = [agentpane::operations::RestartReview {
+        session_id: "s-held".into(),
+        review_digest: held["review_digest"].as_str().unwrap().into(),
+    }];
+    let reviewed = || app.resume_reviewed_restart_sessions("hold", &["s-held".into()], &reviews);
+    let saved = reviewed().unwrap();
+    assert_eq!(saved["outcomes"][0]["state"], "held");
     assert_eq!(fixture.scalar::<String>(held_candidate), untouched);
     // Once the hold ends, the same candidate is eligible again.
     fixture.execute(
@@ -63695,6 +63824,7 @@ fn provider_failure_hold_leaves_its_restart_candidate_for_a_later_one_and_tells_
            resolution_kind='human_release',resolution_ref='fixture-release' WHERE id='held-restart'",
         [],
     );
+    assert_eq!(reviewed().unwrap(), saved);
     let after = app.coordinator_tick().unwrap();
     assert_eq!(
         after["result"]["outcomes"][0]["session_id"], "s-held",
