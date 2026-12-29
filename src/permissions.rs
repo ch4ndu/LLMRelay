@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 
 fn structured_codex_transport(payload: &serde_json::Value) -> bool {
     matches!(
@@ -543,7 +544,408 @@ pub fn begin_actor_request(
     service_boot_id: &str,
     connection_nonce: &str,
 ) -> Result<BridgeStart> {
+    begin_permission(
+        store,
+        context,
+        payload,
+        service_boot_id,
+        connection_nonce,
+        None,
+        None,
+    )
+}
+
+pub(crate) struct SavedPermissionHook<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) credential: &'a str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HookTrust {
+    Eligible,
+    DenialOnly,
+}
+
+impl SavedPermissionHook<'_> {
+    fn trust(
+        &self,
+        db: &Connection,
+        actor: &PermissionActor,
+        payload_json: &str,
+    ) -> Result<HookTrust> {
+        let (event, superseded): (String, bool) = db
+            .query_row(
+                "SELECT h.event_name,EXISTS(SELECT 1 FROM hook_events start
+                     WHERE start.session_id=h.session_id AND start.provider=h.provider
+                       AND start.role_generation_id=h.role_generation_id
+                       AND start.event_name='SessionStart'
+                       AND start.native_session_id=s.native_session_id AND start.rowid>h.rowid)
+                 FROM hook_events h
+                 JOIN sessions s ON s.id=h.session_id AND s.role_generation_id=h.role_generation_id
+                 JOIN role_credentials c ON c.role_generation_id=h.role_generation_id
+                   AND c.id=?7 AND c.token_hash=?8 AND c.revoked_at IS NULL
+                 LEFT JOIN resume_invocations ri ON ri.session_id=s.id
+                   AND ri.transcript_epoch=s.transcript_epoch
+                 WHERE h.id=?1 AND h.session_id=?2 AND h.role_generation_id=?3
+                   AND s.transcript_epoch=?4 AND h.provider=?5 AND h.payload_json=?6
+                   AND h.rowid>coalesce(ri.hook_event_boundary_rowid,
+                                        s.initial_hook_event_boundary_rowid)",
+                params![
+                    self.id,
+                    actor.session_id,
+                    actor.role_generation_id,
+                    actor.transcript_epoch,
+                    actor.provider.to_string(),
+                    payload_json,
+                    actor.credential_id,
+                    crate::auth::hash_secret(self.credential),
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .context("The saved permission hook could not be confirmed")?;
+        match event.as_str() {
+            "PermissionRequest" if superseded => {
+                bail!("The session restarted after this permission request")
+            }
+            "PermissionRequest" => Ok(HookTrust::Eligible),
+            "UntrustedNativeEvent" => Ok(HookTrust::DenialOnly),
+            _ => bail!("The saved permission hook has an unexpected classification"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RequestOrigin {
+    Owned,
+    Synchronous,
+}
+
+impl RequestOrigin {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Owned => "owned",
+            Self::Synchronous => "synchronous",
+        }
+    }
+}
+
+// Cancellation can win up to the claim for this transaction. A winning
+// commit still needs a join and settlement if the connection disappears.
+#[derive(Default)]
+struct Effect {
+    cancelled: bool,
+    claimed: bool,
+    inserted: bool,
+    reservation: Option<(i64, &'static str)>,
+}
+
+struct RequestIdentity {
+    actor: PermissionActor,
+    hook: Option<String>,
+    linked: bool,
+    // An untrusted hook can support only a denial.
+    denied_payload: Option<String>,
+    invocation: String,
+    binding: Option<String>,
+    digest: String,
+    boot: String,
+    nonce: String,
+    deadline: String,
+}
+
+type RegisteredCalls = std::collections::HashMap<String, Weak<PermissionCall>>;
+
+// Only the connection owns registration. A blocked decision cannot keep it alive.
+#[derive(Default)]
+pub(crate) struct PermissionOwners {
+    calls: Mutex<RegisteredCalls>,
+}
+
+impl PermissionOwners {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, RegisteredCalls>> {
+        self.calls.lock().map_err(|poisoned| {
+            drop(poisoned);
+            anyhow!("Permission ownership unavailable")
+        })
+    }
+
+    pub(crate) fn register(&self, call: &Arc<PermissionCall>) -> Result<()> {
+        let id = call.id.clone();
+        let weak = Arc::downgrade(call);
+        {
+            let mut calls = self.lock()?;
+            if calls.len() < crate::operations::MAX_PERMISSION_SESSIONS {
+                if let std::collections::hash_map::Entry::Vacant(slot) = calls.entry(id) {
+                    slot.insert(weak);
+                    return Ok(());
+                }
+            }
+        }
+        bail!("Permission registration unavailable")
+    }
+
+    pub(crate) fn remove(&self, call: &Arc<PermissionCall>) {
+        let mut calls = self.calls.lock().unwrap_or_else(|error| error.into_inner());
+        if calls
+            .get(&call.id)
+            .is_some_and(|weak| weak.as_ptr() == Arc::as_ptr(call))
+        {
+            calls.remove(&call.id);
+        }
+    }
+
+    fn get(&self, id: &str) -> Result<Option<Weak<PermissionCall>>> {
+        Ok(self.lock()?.get(id).cloned())
+    }
+}
+
+pub(crate) struct PermissionCall {
+    id: String,
+    identity: std::sync::OnceLock<RequestIdentity>,
+    effect: std::sync::Mutex<Effect>,
+    lost: tokio::sync::Notify,
+    draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) deadline: std::time::Instant,
+    pub(crate) transport: std::time::Instant,
+    _lifetime: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl PermissionCall {
+    fn effect(&self) -> std::sync::MutexGuard<'_, Effect> {
+        self.effect.lock().unwrap_or_else(|poisoned| {
+            let mut effect = poisoned.into_inner();
+            effect.cancelled = true;
+            self.lost.notify_waiters();
+            effect
+        })
+    }
+
+    pub(crate) fn new(
+        lifetime: tokio::sync::OwnedSemaphorePermit,
+        started: std::time::Instant,
+        draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let until = |seconds| started + std::time::Duration::from_secs(seconds);
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            identity: Default::default(),
+            effect: Default::default(),
+            lost: Default::default(),
+            draining,
+            deadline: until(APPLICATION_DECISION_SECONDS as u64),
+            transport: until(PROVIDER_PERMISSION_TIMEOUT_SECONDS)
+                .min(until(LOCAL_PERMISSION_TIMEOUT_SECONDS)),
+            _lifetime: lifetime,
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.effect().cancelled = true;
+        self.lost.notify_waiters();
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        !self.effect().cancelled && self.in_time()
+    }
+
+    fn in_time(&self) -> bool {
+        !self.draining.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < self.deadline
+    }
+
+    fn projected_deadline(
+        &self,
+        created: chrono::DateTime<Utc>,
+        policy: chrono::DateTime<Utc>,
+    ) -> Result<chrono::DateTime<Utc>> {
+        // Charge any delay between the samples against the remaining budget.
+        let wall = Utc::now();
+        let sampled = std::time::Instant::now();
+        let remaining = self
+            .deadline
+            .checked_duration_since(sampled)
+            .filter(|remaining| !remaining.is_zero())
+            .context("Permission request expired before insertion")?;
+        let remaining = Duration::from_std(remaining).context("Invalid permission duration")?;
+        anyhow::ensure!(
+            wall >= created && remaining <= Duration::seconds(APPLICATION_DECISION_SECONDS),
+            "Permission request clocks changed"
+        );
+        let deadline = wall
+            .checked_add_signed(remaining)
+            .context("Invalid permission deadline")?
+            .min(policy);
+        anyhow::ensure!(
+            deadline > wall && self.current(),
+            "Permission request ended"
+        );
+        Ok(deadline)
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        let lost = self.lost.notified();
+        if self.current() {
+            tokio::select! {
+                _ = lost => {}
+                _ = tokio::time::sleep_until(self.deadline.into()) => {}
+            }
+        }
+    }
+
+    pub(crate) fn start_phase(&self) -> Result<()> {
+        let mut effect = self.effect();
+        anyhow::ensure!(
+            !effect.cancelled && self.in_time(),
+            "Permission request ended"
+        );
+        effect.claimed = false;
+        Ok(())
+    }
+
+    fn check(call: Option<&Self>) -> Result<()> {
+        anyhow::ensure!(call.is_none_or(Self::current), "Permission request ended");
+        Ok(())
+    }
+
+    fn commit(
+        call: Option<&Self>,
+        tx: Transaction<'_>,
+        reserved: Option<&'static str>,
+    ) -> Result<()> {
+        if let Some(call) = call {
+            let reservation = if let Some(behavior) = reserved {
+                let row = call
+                    .delivery(&tx)?
+                    .context("Missing permission reservation")?;
+                anyhow::ensure!(
+                    !row.native
+                        && row.state == "reserved"
+                        && row.behavior.as_deref() == Some(behavior)
+                        && (behavior == "deny" || row.deadline > Utc::now().to_rfc3339()),
+                    "Permission reservation changed"
+                );
+                Some((row.revision, behavior))
+            } else {
+                None
+            };
+            let mut effect = call.effect();
+            anyhow::ensure!(
+                !effect.cancelled && !effect.claimed && call.in_time(),
+                "Permission request ended before commit"
+            );
+            effect.claimed = true;
+            effect.reservation = reservation;
+        }
+        tx.commit()?;
+        if let Some(call) = call {
+            call.effect().inserted = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn needs_settlement(&self) -> bool {
+        self.identity.get().is_some()
+    }
+}
+
+fn permission_invocation(
+    db: &Connection,
+    actor: &PermissionActor,
+    credential: Option<&str>,
+    request: &RequestContext,
+    profile: &str,
+) -> Result<String> {
+    crate::workflow::require_supported_attempt_execution(db, &actor.attempt_id)?;
+    let writer_policy = if actor.actor == crate::domain::ExecutionActor::SINGLE_AGENT_KEY {
+        let policy =
+            crate::provider_compatibility::ExecutionPolicy::single_agent_writer(actor.provider);
+        anyhow::ensure!(
+            actor.writer && policy.worktree_write && policy.channel_operations == actor.permissions,
+            "The Single agent permission channel changed"
+        );
+        Some(policy.content_hash())
+    } else {
+        anyhow::ensure!(
+            actor.writer == (actor.actor == "implementer"),
+            "The permission actor changed"
+        );
+        None
+    };
+    let facts: String = db.query_row(
+        "SELECT json_array(p.id,t.id,a.id,s.id,g.id,g.generation,g.authority_generation,
+                g.config_revision,g.lane_id,
+                c.id,c.permissions_json,s.executable_version,s.capability_identity_json,s.first_use_id,
+                s.schedule_occurrence_id,s.schedule_authorization_id,s.launch_config_json,
+                s.transcript_epoch,s.native_session_id,s.capability_key,s.provider,g.role,
+                e.policy_hash,e.session_contract,e.channel_operations_json,r.profile_revision_id,
+                r.admission_id,b.definition_hash,b.scope_hash,a.configuration_revision,
+                a.configuration_hash,a.status,t.attention,w.id,w.path,w.policy_json,
+                w.repository_identity,p.repository_path,
+                (SELECT max(h.rowid) FROM hook_events h WHERE h.session_id=s.id
+                   AND h.native_session_id=s.native_session_id AND h.event_name='SessionStart'))
+         FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+         JOIN role_credentials c ON c.role_generation_id=g.id
+         JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+         JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id
+         LEFT JOIN execution_bindings e ON e.role_generation_id=g.id AND e.attempt_id=a.id
+              AND e.actor=g.role AND e.slot_key=g.role
+         LEFT JOIN workflow_run_profiles r ON r.attempt_id=a.id AND r.slot_key=e.slot_key
+              AND r.policy_hash=e.policy_hash AND r.session_contract=e.session_contract
+         LEFT JOIN workflow_run_bindings b ON b.attempt_id=a.id AND b.family='single_agent'
+              AND b.definition_state='available'
+         WHERE s.id=?1 AND g.id=?2 AND s.transcript_epoch=?3 AND s.status='running'
+           AND s.native_session_id=?4 AND s.capability_key=?5 AND s.provider=?6
+           AND g.provider=s.provider AND g.role=?7 AND g.lane_id=?8 AND g.status='running'
+           AND c.id=?9 AND c.revoked_at IS NULL AND json(c.permissions_json)=json(?10)
+           AND a.id=?11 AND a.configuration_revision=?12 AND t.id=?13 AND p.id=?14
+           AND w.state='ready' AND w.repository_identity=p.repository_identity
+           AND p.repository_identity=?15 AND (?16 IS NULL OR c.token_hash=?16)
+           AND (?17 IS NULL OR (e.policy_hash=?17 AND json(e.channel_operations_json)=json(?10)
+               AND b.definition_hash IS NOT NULL AND EXISTS(
+                   SELECT 1 FROM agent_profile_revisions ar WHERE ar.id=r.profile_revision_id
+                     AND ar.purpose='workspace_writer' AND ar.policy_hash=e.policy_hash)))
+           AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE id='database-restore-hold'
+               AND state='attention_required')",
+        params![
+            actor.session_id, actor.role_generation_id, actor.transcript_epoch,
+            request.native_session_id, request.policy_fingerprint, actor.provider.to_string(),
+            actor.actor, actor.lane_id, actor.credential_id, serde_json::to_string(&actor.permissions)?,
+            actor.attempt_id, actor.configuration_revision, actor.task_id, actor.project_id,
+            request.repository_identity, credential.map(crate::auth::hash_secret), writer_policy,
+        ],
+        |row| row.get(0),
+    ).context("The permission request no longer matches the running session")?;
+    crate::store::json_hash(&(facts, profile, &request.workspace, &request.registered_root))
+}
+
+fn grant_context(db: &Connection, actor: &PermissionActor) -> Result<(bool, i64)> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_access_grants g
+           WHERE g.attempt_id=?2 OR g.reserved_attempt=?2
+              OR (g.task_id=t.id AND g.state IN ('queued','active'))),t.version
+         FROM tasks t WHERE t.id=?1",
+        params![actor.task_id, actor.attempt_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+pub(crate) fn begin_permission(
+    store: &Store,
+    context: &PermissionActor,
+    payload: &serde_json::Value,
+    service_boot_id: &str,
+    connection_nonce: &str,
+    saved_hook: Option<SavedPermissionHook<'_>>,
+    call: Option<&PermissionCall>,
+) -> Result<BridgeStart> {
+    anyhow::ensure!(
+        saved_hook.is_none() || call.is_some(),
+        "Missing permission owner"
+    );
+    PermissionCall::check(call)?;
     store.require_execution_unheld("permission requests")?;
+    PermissionCall::check(call)?;
     let ParsedRequest {
         tool_name,
         tool_name_complete,
@@ -555,27 +957,43 @@ pub fn begin_actor_request(
         reason,
         invocation_nonce,
     } = ParsedRequest::from_payload(payload)?;
-    let role_protocol_action = if !context.writer && raw_bytes.len() <= MAX_INPUT_BYTES {
-        let connection = store.lock()?;
+    let mut connection = store.admission_connection()?;
+    PermissionCall::check(call)?;
+    let reader = connection.transaction()?;
+    let payload_json = serde_json::to_string(payload)?;
+    let hook_trust = |db: &Connection| {
+        saved_hook
+            .as_ref()
+            .map(|hook| hook.trust(db, context, &payload_json))
+            .transpose()
+    };
+    let trust = hook_trust(&reader)?;
+    let role_action = |db: &Connection| {
         role_protocol_action(
-            &connection,
+            db,
             &context.session_id,
             context.provider,
             &context.actor,
             &tool_name,
             &raw_input,
-        )?
-    } else {
-        false
+        )
     };
+    let role_protocol_action =
+        !context.writer && raw_bytes.len() <= MAX_INPUT_BYTES && role_action(&reader)?;
     let (request_context, task_command, context_error) = if context.writer || role_protocol_action {
-        match request_context(store, context, payload) {
-            Ok((value, eligible)) => (Some(value), eligible, None),
+        match request_context_in(store, &reader, context, payload) {
+            Ok(_) if trust == Some(HookTrust::DenialOnly) => (
+                None,
+                false,
+                Some("The agent's folder and session could not be verified.".to_owned()),
+            ),
+            Ok((value, eligible, profile)) => (Some((value, profile)), eligible, None),
             Err(error) => (None, false, Some(format!("{error:#}"))),
         }
     } else {
         (None, false, None)
     };
+    let request_context = request_context.as_ref();
     let review_error = if !tool_name_complete {
         Some("Provider tool name was missing, empty, or too large to represent exactly".to_owned())
     } else if raw_input.is_null() {
@@ -590,7 +1008,7 @@ pub fn begin_actor_request(
         )
     } else if let Err(error) = validate_exact_action(context.provider, &tool_name, &raw_input) {
         Some(format!("{error:#}"))
-    } else if let Some(request_context) = request_context.as_ref() {
+    } else if let Some((request_context, _)) = request_context {
         validate_call_cwd(&raw_input, &request_context.workspace)
             .err()
             .map(|error| format!("{error:#}"))
@@ -607,7 +1025,7 @@ pub fn begin_actor_request(
             command_text(context.provider, &tool_name, &raw_input),
         )
     } else {
-        match (request_context.as_ref(), review_error.as_ref()) {
+        match (request_context, review_error.as_ref()) {
             (Some(_), None) if structured_codex_transport(payload) => (
                 None,
                 Some(
@@ -616,7 +1034,7 @@ pub fn begin_actor_request(
                 ),
                 command_text(context.provider, &tool_name, &raw_input),
             ),
-            (Some(request_context), None) => {
+            (Some((request_context, _)), None) => {
                 match classify_family(
                     context.provider,
                     &context.actor,
@@ -656,8 +1074,10 @@ pub fn begin_actor_request(
         command_display = None;
     }
     let now = Utc::now();
-    let deadline = now + Duration::seconds(APPLICATION_DECISION_SECONDS);
-    let request_id = uuid::Uuid::new_v4().to_string();
+    let policy_deadline = now
+        .checked_add_signed(Duration::seconds(APPLICATION_DECISION_SECONDS))
+        .context("Invalid permission deadline")?;
+    let request_id = call.map_or_else(|| uuid::Uuid::new_v4().to_string(), |call| call.id.clone());
     let actionable = (context.writer || role_protocol_action)
         && request_context.is_some()
         && review_error.is_none();
@@ -687,8 +1107,7 @@ pub fn begin_actor_request(
         None
     };
     let native_session_id = request_context
-        .as_ref()
-        .map(|value| value.native_session_id.clone())
+        .map(|(value, _)| value.native_session_id.clone())
         .or_else(|| {
             payload
                 .get("session_id")
@@ -697,24 +1116,56 @@ pub fn begin_actor_request(
         })
         .unwrap_or_default();
     let workspace = request_context
-        .as_ref()
-        .map(|value| value.workspace.to_string_lossy().into_owned())
+        .map(|(value, _)| value.workspace.to_string_lossy().into_owned())
         .unwrap_or_default();
     let policy = request_context
-        .as_ref()
-        .map(|value| value.policy_fingerprint.clone())
+        .map(|(value, _)| value.policy_fingerprint.clone())
         .unwrap_or_default();
-    let mut connection = store.admission_connection()?;
-    // Reserve the WAL writer before reading grants. A concurrent status update
-    // would otherwise make the later insert fail with SQLITE_BUSY_SNAPSHOT.
+    let credential = saved_hook.as_ref().map(|hook| hook.credential);
+    let inspected = if let Some((request, profile)) = request_context.filter(|_| actionable) {
+        let binding = permission_invocation(&reader, context, credential, request, profile)?;
+        let (had_grant, version) = grant_context(&reader, context)?;
+        // Failed grant evidence can leave a manual request, never a saved-rule match.
+        let grant = if had_grant {
+            crate::workflow::task_access::PermissionGrant::read(&reader, &context.attempt_id).ok()
+        } else {
+            None
+        };
+        Some((grant, had_grant, version, binding))
+    } else {
+        None
+    };
+    reader.commit()?;
+    PermissionCall::check(call)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // A paused or revoked task must not fall back to a broader saved rule.
-    let (family, family_error) = if family.is_some()
-        && transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_access_grants WHERE attempt_id=?1)",
-            [&context.attempt_id],
-            |row| row.get::<_, bool>(0),
-        )? {
+    PermissionCall::check(call)?;
+    anyhow::ensure!(
+        hook_trust(&transaction)? == trust,
+        "The saved permission hook changed"
+    );
+    let (grant, restricted, invocation) = match inspected {
+        Some((grant, had_grant, version, binding)) => {
+            let (has_grant, current_version) = grant_context(&transaction, context)?;
+            let restricted = had_grant || has_grant || version != current_version;
+            let grant = grant
+                .filter(|_| version == current_version)
+                .and_then(|proof| proof.current(&transaction).ok());
+            let (current, eligible, profile) =
+                request_context_in(store, &transaction, context, payload)?;
+            validate_call_cwd(&raw_input, &current.workspace)?;
+            let fresh =
+                permission_invocation(&transaction, context, credential, &current, &profile)?;
+            if fresh != binding
+                || eligible != task_command
+                || (role_protocol_action && !role_action(&transaction)?)
+            {
+                bail!("The session or workspace changed during the permission request")
+            }
+            (grant, restricted, Some(binding))
+        }
+        None => (None, false, None),
+    };
+    let (family, family_error) = if family.is_some() && restricted {
         (
             None,
             Some("This task only allows one-time command approvals.".to_owned()),
@@ -723,11 +1174,12 @@ pub fn begin_actor_request(
         (family, family_error)
     };
     let family_json = family.as_ref().map(serde_json::to_string).transpose()?;
-    let grant = if actionable {
-        crate::workflow::task_access::grant_id_in(&transaction, &context.attempt_id)?
-    } else {
-        None
+    PermissionCall::check(call)?;
+    let deadline = match call {
+        Some(call) => call.projected_deadline(now, policy_deadline)?,
+        None => policy_deadline,
     };
+    let deadline_text = deadline.to_rfc3339();
     transaction.execute(
         "INSERT INTO permission_requests(id,hook_invocation_nonce,connection_nonce,provider,project_id,task_id,attempt_id,session_id,role_generation_id,role,service_boot_id,native_session_id,cwd,policy_fingerprint,tool_name,input_digest,input_json,requested_access_json,reason,command_display,family_json,family_unavailable_reason,created_at,deadline_at,state,decision_reason,updated_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?23)",
@@ -755,7 +1207,7 @@ pub fn begin_actor_request(
             family_json,
             family_error,
             now.to_rfc3339(),
-            deadline.to_rfc3339(),
+            deadline_text,
             initial_state,
             initial_reason
         ],
@@ -786,17 +1238,61 @@ pub fn begin_actor_request(
             &now.to_rfc3339(),
         )?;
     }
-    let request_hook_event_id = if actionable {
+    let link = if actionable {
         link_request_hook(
             &transaction,
             context,
             &request_id,
             payload,
+            saved_hook.as_ref().map(|hook| hook.id),
             &now.to_rfc3339(),
         )?
     } else {
         None
     };
+    let denied_hook = saved_hook
+        .as_ref()
+        .filter(|_| trust == Some(HookTrust::DenialOnly))
+        .map(|hook| hook.id);
+    if let Some(call) = call {
+        call.identity
+            .set(RequestIdentity {
+                actor: context.clone(),
+                hook: saved_hook
+                    .as_ref()
+                    .map(|hook| hook.id.to_owned())
+                    .or_else(|| link.as_ref().map(|(id, _)| id.clone())),
+                linked: link.is_some(),
+                denied_payload: denied_hook.map(|_| payload_json.clone()),
+                invocation: invocation_nonce.clone(),
+                binding: invocation.clone(),
+                digest: input_digest.clone(),
+                boot: service_boot_id.to_owned(),
+                nonce: connection_nonce.to_owned(),
+                deadline: deadline_text,
+            })
+            .map_err(|_| anyhow!("Permission request already started"))?;
+    }
+    let mut detail = serde_json::json!({
+        "provider":context.provider,
+        "role":context.actor,
+        "tool_name":tool_name,
+        "input_digest":input_digest,
+        "request_hook_event_id":link.as_ref().map(|(id, _)| id.as_str()).or(denied_hook),
+        "invocation_binding":invocation,
+        "transcript_epoch":execution.0,
+        "role_generation_id":execution.1,
+        "occurrence_id":execution.2,
+        "authorization_id":execution.3
+    });
+    if actionable {
+        let origin = if call.is_some() {
+            RequestOrigin::Owned
+        } else {
+            RequestOrigin::Synchronous
+        };
+        detail["origin"] = origin.as_str().into();
+    }
     transaction.execute(
         "INSERT INTO audit_events(id,operation_id,actor_kind,actor_id,event_code,entity_kind,entity_id,detail_json,created_at)
          VALUES(?1,?2,'hook',?3,?4,'permission_request',?5,?6,?7)",
@@ -810,35 +1306,68 @@ pub fn begin_actor_request(
                 "permission.policy_denied"
             },
             request_id,
-            serde_json::json!({
-                "provider":context.provider,
-                "role":context.actor,
-                "tool_name":tool_name,
-                "input_digest":input_digest,
-                "request_hook_event_id":request_hook_event_id,
-                "transcript_epoch":execution.0,
-                "role_generation_id":execution.1,
-                "occurrence_id":execution.2,
-                "authorization_id":execution.3
-            })
-            .to_string(),
+            detail.to_string(),
             now.to_rfc3339()
         ],
     )?;
     if actionable {
-        if let Err(error) = require_scheduled_allow_in(store, &transaction, &request_id) {
+        let native = match &link {
+            Some((id, Some(start))) => correlate_native(
+                &transaction,
+                &crate::domain::HookInvocation {
+                    project_id: context.project_id.clone(),
+                    attempt_id: context.attempt_id.clone(),
+                    role_generation_id: context.role_generation_id.clone(),
+                    session_id: context.session_id.clone(),
+                    credential_id: context.credential_id.clone(),
+                    transcript_epoch: context.transcript_epoch.clone(),
+                    provider: context.provider,
+                },
+                id,
+                NativeSource::Request {
+                    boot: service_boot_id,
+                    binding: saved_hook.as_ref().and(invocation.as_deref()),
+                },
+                payload,
+                *start,
+                &Utc::now().to_rfc3339(),
+            )?,
+            _ => NativeOrder::Uncertain,
+        };
+        if matches!(native, NativeOrder::Resolved(_)) {
+            PermissionCall::commit(call, transaction, None)?;
+            return Ok(BridgeStart::Pending { request_id });
+        }
+        let automatic = saved_hook.is_none() || matches!(native, NativeOrder::Open);
+        let rule = match (&family, request_context) {
+            (Some(candidate), Some((request, _))) if automatic && !restricted => {
+                matching_rule(&transaction, context, request, candidate)?
+            }
+            _ => None,
+        };
+        if let Err(error) = require_allow_in(store, &transaction, &request_id) {
             expire_request(
                 &transaction,
                 &request_id,
                 &format!("{error:#}"),
+                &Utc::now().to_rfc3339(),
+                None,
+            )?;
+            PermissionCall::commit(call, transaction, None)?;
+            return Ok(BridgeStart::Pending { request_id });
+        }
+        // Both the grant inspection and project rule matching can outlast the request.
+        let now = Utc::now();
+        if now >= deadline {
+            expire_request(
+                &transaction,
+                &request_id,
+                "Permission request deadline elapsed",
                 &now.to_rfc3339(),
                 None,
             )?;
-            transaction.commit()?;
-            return Ok(BridgeStart::Pending { request_id });
-        }
-        if let Some(grant_id) = grant {
-            if task_command && request_hook_event_id.is_some() {
+        } else if let Some(grant_id) = grant {
+            if automatic && context.writer && task_command && link.is_some() {
                 let changed = transaction.execute(
                     "UPDATE permission_requests SET state='approved_once',decision_kind='task_access',
                        decision_actor='task_access',decision_reason='Allowed by Full access for this task',
@@ -857,31 +1386,26 @@ pub fn begin_actor_request(
                     &now.to_rfc3339(),
                 )?;
             }
-        } else if let (Some(candidate), Some(request_context)) =
-            (family.as_ref(), request_context.as_ref())
-        {
-            if let Some(rule_id) = matching_rule(&transaction, context, request_context, candidate)?
-            {
-                transaction.execute(
-                    "UPDATE permission_requests SET state='approved_rule',decision_kind='matching_rule',matching_rule_id=?1,decision_actor='human_rule',decision_reason='matched an active command-family rule you created',decided_at=?2,revision=revision+1,updated_at=?2 WHERE id=?3 AND state='pending'",
-                    params![rule_id,now.to_rfc3339(),request_id],
-                )?;
-                transaction.execute(
-                    "INSERT INTO audit_events(id,operation_id,actor_kind,actor_id,event_code,entity_kind,entity_id,detail_json,created_at)
-                     VALUES(?1,?2,'service',?3,'permission.rule.candidate_matched','permission_rule',?4,?5,?6)",
-                    params![
-                        uuid::Uuid::new_v4().to_string(),
-                        invocation_nonce,
-                        context.role_generation_id,
-                        rule_id,
-                        serde_json::json!({"permission_request_id":request_id,"input_digest":input_digest,"authorization_reserved":false}).to_string(),
-                        now.to_rfc3339()
-                    ],
-                )?;
-            }
+        } else if let Some(rule_id) = rule {
+            transaction.execute(
+                "UPDATE permission_requests SET state='approved_rule',decision_kind='matching_rule',matching_rule_id=?1,decision_actor='human_rule',decision_reason='matched an active command-family rule you created',decided_at=?2,revision=revision+1,updated_at=?2 WHERE id=?3 AND state='pending'",
+                params![rule_id,now.to_rfc3339(),request_id],
+            )?;
+            transaction.execute(
+                "INSERT INTO audit_events(id,operation_id,actor_kind,actor_id,event_code,entity_kind,entity_id,detail_json,created_at)
+                 VALUES(?1,?2,'service',?3,'permission.rule.candidate_matched','permission_rule',?4,?5,?6)",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    invocation_nonce,
+                    context.role_generation_id,
+                    rule_id,
+                    serde_json::json!({"permission_request_id":request_id,"input_digest":input_digest,"authorization_reserved":false}).to_string(),
+                    now.to_rfc3339()
+                ],
+            )?;
         }
     }
-    transaction.commit()?;
+    PermissionCall::commit(call, transaction, (!actionable).then_some("deny"))?;
     if !actionable {
         Ok(BridgeStart::Immediate(provider_response(
             false,
@@ -905,21 +1429,27 @@ fn link_request_hook(
     context: &PermissionActor,
     request_id: &str,
     payload: &serde_json::Value,
+    saved_id: Option<&str>,
     now: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, Option<i64>)>> {
     let candidates = {
         let mut statement = transaction.prepare(
-            "SELECT h.id FROM hook_events h
-             JOIN sessions s ON s.id=h.session_id AND s.role_generation_id=h.role_generation_id
-             LEFT JOIN resume_invocations ri
-               ON ri.session_id=s.id AND ri.transcript_epoch=s.transcript_epoch
-             WHERE h.session_id=?1 AND h.role_generation_id=?2 AND s.transcript_epoch=?3
+            "WITH invocation AS (
+                SELECT s.native_session_id,coalesce(ri.hook_event_boundary_rowid,
+                       s.initial_hook_event_boundary_rowid) AS boundary
+                FROM sessions s LEFT JOIN resume_invocations ri
+                  ON ri.session_id=s.id AND ri.transcript_epoch=s.transcript_epoch
+                WHERE s.id=?1 AND s.role_generation_id=?2 AND s.transcript_epoch=?3
+             ), started AS MATERIALIZED (
+                SELECT i.*, (SELECT max(start.rowid) FROM hook_events start
+                    WHERE start.session_id=?1 AND start.event_name='SessionStart'
+                      AND start.native_session_id=i.native_session_id
+                      AND start.rowid>i.boundary) AS first_row FROM invocation i
+             )
+             SELECT h.id,s.first_row FROM started s CROSS JOIN hook_events h
+             WHERE h.session_id=?1 AND h.role_generation_id=?2 AND h.provider=?5
                AND h.event_name='PermissionRequest' AND h.native_session_id=s.native_session_id
-               AND h.payload_json=?4
-               AND h.rowid>CASE
-                 WHEN ri.id IS NULL THEN s.initial_hook_event_boundary_rowid
-                 ELSE ri.hook_event_boundary_rowid
-               END
+               AND h.payload_json=?4 AND h.rowid>coalesce(s.first_row,s.boundary)
                AND NOT EXISTS(SELECT 1 FROM permission_request_hooks link
                               WHERE link.hook_event_id=h.id)
              LIMIT 2",
@@ -930,22 +1460,26 @@ fn link_request_hook(
                     context.session_id,
                     context.role_generation_id,
                     context.transcript_epoch,
-                    serde_json::to_string(payload)?
+                    serde_json::to_string(payload)?,
+                    context.provider.to_string(),
                 ],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
-    let [hook_event_id] = candidates.as_slice() else {
+    let [(hook_event_id, start)] = candidates.as_slice() else {
         return Ok(None);
     };
+    if saved_id.is_some_and(|id| id != hook_event_id.as_str() || start.is_none()) {
+        return Ok(None);
+    }
     transaction.execute(
         "INSERT INTO permission_request_hooks(permission_request_id,hook_event_id,created_at)
          VALUES(?1,?2,?3)",
         params![request_id, hook_event_id, now],
     )?;
-    Ok(Some(hook_event_id.clone()))
+    Ok(Some((hook_event_id.clone(), *start)))
 }
 
 /// The action a tool call performs, comparable across its PreToolUse,
@@ -969,12 +1503,197 @@ struct InvocationToolHook {
     event_name: String,
     tool_use_id: Option<String>,
     action: Option<String>,
+    turn: Option<String>,
+    scope: Option<(String, String)>,
+    delivered_allow: bool,
+    resolved_by: Option<String>,
+    completion: Option<CommandCompletion>,
 }
 
 impl InvocationToolHook {
     fn is_terminal(&self) -> bool {
         PermissionNativeResolutionKind::from_hook_event(&self.event_name).is_some()
     }
+}
+
+enum CommandCompletion {
+    Reviewed,
+    Ordinary,
+}
+
+impl CommandCompletion {
+    fn from_event(event: &serde_json::Value) -> Option<Self> {
+        if event["hook_event_name"] != "PostToolUse" || event.get("tool_input").is_some() {
+            return None;
+        }
+        match event["tool_name"].as_str()? {
+            "request_reviewed_command"
+                if event["status"] == "completed"
+                    && event["success"].is_boolean()
+                    && event.get("exit_code") == Some(&serde_json::Value::Null) =>
+            {
+                Some(Self::Reviewed)
+            }
+            "exec_command"
+                if matches!(event["status"].as_str(), Some("completed" | "failed"))
+                    && event.get("success") == Some(&serde_json::Value::Null)
+                    && event
+                        .get("exit_code")
+                        .is_some_and(|v| v.is_i64() || v.is_null()) =>
+            {
+                Some(Self::Ordinary)
+            }
+            _ => None,
+        }
+    }
+}
+
+enum NativeOrder {
+    Open,
+    Resolved(String),
+    Uncertain,
+}
+
+enum NativeSource<'a> {
+    Request {
+        boot: &'a str,
+        binding: Option<&'a str>,
+    },
+    Terminal(i64),
+}
+
+// Codex starts a reviewed command as exec_command but completes the dynamic
+// tool without an action. That post can retire only a previously settled call,
+// never answer the current request or disambiguate overlapping starts.
+fn reviewed_call(
+    hooks: &[InvocationToolHook],
+    request_index: usize,
+) -> Option<&InvocationToolHook> {
+    use std::collections::HashSet;
+
+    let request = &hooks[request_index];
+    let history = &hooks[..=request_index];
+    // Keep every event for a candidate ID, including a conflicting tool or action.
+    let ids = history
+        .iter()
+        .filter(|h| h.action == request.action)
+        .map(|h| h.tool_use_id.as_deref())
+        .collect::<Option<HashSet<_>>>()?;
+    let mut seen = HashSet::new();
+    let mut active: Option<&InvocationToolHook> = None;
+    let mut prior: Option<&InvocationToolHook> = None;
+    for hook in history {
+        if active.is_some()
+            && (hook.event_name == "UntrustedNativeEvent" || hook.tool_use_id.is_none())
+        {
+            return None;
+        }
+        let Some(id) = hook.tool_use_id.as_deref().filter(|id| ids.contains(id)) else {
+            continue;
+        };
+        let turn = hook.turn.as_deref()?;
+        if hook.event_name == "PreToolUse" {
+            if active.is_some() || !seen.insert(id) || hook.action != request.action {
+                return None;
+            }
+            active = Some(hook);
+            continue;
+        }
+        let call = active?;
+        if call.tool_use_id != hook.tool_use_id || call.turn.as_deref() != Some(turn) {
+            return None;
+        }
+        match hook.event_name.as_str() {
+            "PermissionRequest" if prior.is_none() && hook.action == request.action => {
+                if hook.scope.as_ref()? != request.scope.as_ref()? {
+                    return None;
+                }
+                if hook.rowid == request.rowid {
+                    return Some(call);
+                }
+                prior = Some(hook);
+            }
+            _ if hook.is_terminal() => {
+                let closed = match (prior.take(), &hook.completion) {
+                    (Some(p), Some(CommandCompletion::Reviewed)) => p.delivered_allow,
+                    (None, Some(CommandCompletion::Ordinary)) => true,
+                    (Some(p), None) => {
+                        hook.action == request.action && p.resolved_by.as_ref() == Some(&hook.id)
+                    }
+                    (None, None) => hook.action == request.action,
+                    _ => false,
+                };
+                if !closed {
+                    return None;
+                }
+                active = None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+// Only calls already in flight at the request can explain it. Later events
+// cannot invalidate or repair the evidence seen by the first terminal.
+fn native_call(
+    hooks: &[InvocationToolHook],
+    request_index: usize,
+    structured: bool,
+) -> Option<(&InvocationToolHook, Option<&InvocationToolHook>)> {
+    let request = &hooks[request_index];
+    let call = if structured {
+        reviewed_call(hooks, request_index)?
+    } else {
+        let before = &hooks[..request_index];
+        let finished = before
+            .iter()
+            .filter(|h| h.is_terminal())
+            .filter_map(|h| h.tool_use_id.as_deref())
+            .collect::<std::collections::HashSet<_>>();
+        let mut calls = before.iter().filter(|h| {
+            h.event_name == "PreToolUse"
+                && h.action == request.action
+                && h.tool_use_id
+                    .as_deref()
+                    .is_none_or(|id| !finished.contains(id))
+        });
+        let call = calls.next()?;
+        let id = call.tool_use_id.as_deref()?;
+        if calls.next().is_some()
+            || request
+                .tool_use_id
+                .as_deref()
+                .is_some_and(|other| other != id)
+        {
+            return None;
+        }
+        call
+    };
+    let terminal = hooks[request_index + 1..]
+        .iter()
+        .find(|h| h.is_terminal() && h.tool_use_id == call.tool_use_id);
+    let prior = hooks
+        .iter()
+        .take_while(|h| terminal.is_none_or(|end| h.rowid < end.rowid));
+    for hook in prior {
+        let duplicate_call = hook.event_name == "PreToolUse"
+            && hook.tool_use_id == call.tool_use_id
+            && hook.id != call.id;
+        let duplicate_request = hook.event_name == "PermissionRequest"
+            && (hook.action == request.action
+                || (structured && hook.tool_use_id == call.tool_use_id))
+            && hook.id != request.id;
+        if duplicate_call
+            || (hook.rowid > call.rowid
+                && (hook.event_name == "UntrustedNativeEvent"
+                    || duplicate_request
+                    || (structured && hook.tool_use_id.is_none())))
+        {
+            return None;
+        }
+    }
+    Some((call, terminal))
 }
 
 /// Records that an undelivered request's native prompt was answered, proven by
@@ -991,21 +1710,42 @@ pub(crate) fn record_native_resolution(
     invocation_start_rowid: i64,
     now: &str,
 ) -> Result<Option<String>> {
-    let Some(kind) = payload
+    if payload
         .get("hook_event_name")
         .and_then(serde_json::Value::as_str)
         .and_then(PermissionNativeResolutionKind::from_hook_event)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    match correlate_native(
+        transaction,
+        context,
+        terminal_hook_event_id,
+        NativeSource::Terminal(terminal_rowid),
+        payload,
+        invocation_start_rowid,
+        now,
+    )? {
+        NativeOrder::Resolved(id) => Ok(Some(id)),
+        _ => Ok(None),
+    }
+}
+
+fn correlate_native(
+    transaction: &Transaction<'_>,
+    context: &crate::domain::HookInvocation,
+    event_id: &str,
+    source: NativeSource<'_>,
+    payload: &serde_json::Value,
+    invocation_start_rowid: i64,
+    now: &str,
+) -> Result<NativeOrder> {
+    let Some(tool_name) = payload["tool_name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
     else {
-        return Ok(None);
-    };
-    let text = |field: &str| {
-        payload
-            .get(field)
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-    };
-    let (Some(tool_use_id), Some(tool_name)) = (text("tool_use_id"), text("tool_name")) else {
-        return Ok(None);
+        return Ok(NativeOrder::Uncertain);
     };
     let Some(action) = native_action_key(
         context.provider,
@@ -1014,20 +1754,51 @@ pub(crate) fn record_native_resolution(
             .get("tool_input")
             .unwrap_or(&serde_json::Value::Null),
     ) else {
-        return Ok(None);
+        return Ok(NativeOrder::Uncertain);
     };
+    let terminal_rowid = match source {
+        NativeSource::Terminal(rowid) => Some(rowid),
+        NativeSource::Request { .. } => None,
+    };
+    let structured = context.provider == Provider::Codex
+        && tool_name == "exec_command"
+        && structured_codex_transport(payload)
+        && !matches!(source, NativeSource::Request { binding: None, .. });
     let hooks = {
         let mut statement = transaction.prepare(
-            "SELECT h.rowid,h.id,h.event_name,h.payload_json FROM hook_events h
+            "SELECT h.rowid,h.id,h.event_name,h.payload_json,pr.service_boot_id,
+                    json_extract(a.detail_json,'$.invocation_binding'),
+                    pr.delivery_state='delivered' AND pr.reserved_behavior='allow'
+                      AND pr.state='approved_once' AND pr.decided_at IS NOT NULL
+                      AND pr.delivery_reserved_at IS NOT NULL AND pr.consumed_at IS NOT NULL
+                      AND pr.delivered_at IS NOT NULL AND pr.delivery_unknown_at IS NULL
+                      AND native.permission_request_id IS NULL,
+                    native.resolving_hook_event_id
+             FROM hook_events h
              JOIN sessions s ON s.id=h.session_id
+             LEFT JOIN permission_request_hooks link ON ?7 AND h.event_name='PermissionRequest'
+               AND link.hook_event_id=h.id
+             LEFT JOIN permission_requests pr ON pr.id=link.permission_request_id
+               AND pr.session_id=h.session_id AND pr.role_generation_id=h.role_generation_id
+               AND pr.provider=h.provider AND pr.native_session_id=s.native_session_id
+               AND pr.policy_fingerprint=s.capability_key AND pr.tool_name=?5
+               AND pr.hook_invocation_nonce=json_extract(h.payload_json,'$.hook_invocation_nonce')
+               AND pr.input_json=json_extract(h.payload_json,'$.tool_input')
+             LEFT JOIN audit_events a ON a.entity_kind='permission_request' AND a.entity_id=pr.id
+               AND a.event_code='permission.requested' AND a.actor_kind='hook'
+               AND a.actor_id=h.role_generation_id AND a.operation_id=pr.hook_invocation_nonce
+               AND json_extract(a.detail_json,'$.request_hook_event_id')=h.id
+               AND json_extract(a.detail_json,'$.input_digest')=pr.input_digest
+             LEFT JOIN permission_native_resolutions native ON native.permission_request_id=pr.id
+               AND native.request_hook_event_id=h.id AND native.transcript_epoch=s.transcript_epoch
              WHERE h.session_id=?1 AND h.role_generation_id=?2
-               AND h.rowid>?3 AND h.rowid<?4
+               AND h.rowid>?3 AND (?4 IS NULL OR h.rowid<=?4) AND h.provider=?6
                AND (h.event_name='UntrustedNativeEvent'
                  OR (h.native_session_id=s.native_session_id
                    AND h.event_name IN ('PreToolUse','PermissionRequest','PostToolUse',
                                         'PostToolUseFailure','PermissionDenied')
                    AND json_valid(h.payload_json)
-                   AND json_extract(h.payload_json,'$.tool_name')=?5))
+                   AND (?7 OR json_extract(h.payload_json,'$.tool_name')=?5)))
              ORDER BY h.rowid",
         )?;
         let rows = statement
@@ -1037,87 +1808,100 @@ pub(crate) fn record_native_resolution(
                     context.role_generation_id,
                     invocation_start_rowid,
                     terminal_rowid,
-                    tool_name
+                    tool_name,
+                    context.provider.to_string(),
+                    structured,
                 ],
                 |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
+                    let raw: String = row.get(3)?;
+                    let event: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                    let same_tool = event["tool_name"] == tool_name;
+                    let input = &event["tool_input"];
+                    let turn = event["turn_id"].as_str().filter(|turn| {
+                        structured
+                            && !turn.trim().is_empty()
+                            && turn.len() <= 256
+                            && event["transport"] == payload["transport"]
+                            && event["session_id"] == payload["session_id"]
+                            && event["cwd"] == payload["cwd"]
+                            && event["model"] == crate::providers::codex::structured_writer::MODEL
+                            && event["effort"]
+                                .as_str()
+                                .is_some_and(|v| !v.trim().is_empty())
+                            && event["effort"] == payload["effort"]
+                            && (event.get("tool_input").is_none()
+                                || (input["cwd"] == event["cwd"]
+                                    && input["command"].is_string()
+                                    && input.as_object().is_some_and(|fields| fields.len() == 2)))
+                    });
+                    Ok(InvocationToolHook {
+                        rowid: row.get(0)?,
+                        id: row.get(1)?,
+                        event_name: row.get(2)?,
+                        tool_use_id: event["tool_use_id"]
+                            .as_str()
+                            .filter(|id| !id.trim().is_empty())
+                            .map(str::to_owned),
+                        action: if same_tool {
+                            native_action_key(context.provider, tool_name, input)
+                        } else {
+                            None
+                        },
+                        turn: turn.map(str::to_owned),
+                        scope: row.get::<_, Option<String>>(4)?.zip(row.get(5)?),
+                        delivered_allow: row.get::<_, Option<bool>>(6)?.unwrap_or(false),
+                        resolved_by: row.get(7)?,
+                        completion: CommandCompletion::from_event(&event),
+                    })
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter()
-            .map(|(rowid, id, event_name, payload_json)| {
-                let hook_payload = serde_json::from_str::<serde_json::Value>(&payload_json)
-                    .unwrap_or(serde_json::Value::Null);
-                InvocationToolHook {
-                    rowid,
-                    id,
-                    event_name,
-                    tool_use_id: hook_payload
-                        .get("tool_use_id")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|value| !value.trim().is_empty())
-                        .map(str::to_owned),
-                    action: native_action_key(
-                        context.provider,
-                        tool_name,
-                        hook_payload
-                            .get("tool_input")
-                            .unwrap_or(&serde_json::Value::Null),
-                    ),
-                }
-            })
-            .collect::<Vec<_>>()
+        rows
     };
-    let same_action = |hook: &&InvocationToolHook| hook.action.as_deref() == Some(action.as_str());
-    let terminated_before = |call: &InvocationToolHook, rowid: i64| {
-        hooks.iter().any(|hook| {
-            hook.is_terminal() && hook.rowid < rowid && hook.tool_use_id == call.tool_use_id
-        })
+    let request_index = hooks.iter().rposition(|hook| {
+        hook.event_name == "PermissionRequest"
+            && hook.action.as_deref() == Some(action.as_str())
+            && (terminal_rowid.is_some() || hook.id == event_id)
+    });
+    let Some(index) = request_index else {
+        return Ok(NativeOrder::Uncertain);
     };
-    if hooks
-        .iter()
-        .any(|hook| hook.is_terminal() && hook.tool_use_id.as_deref() == Some(tool_use_id))
+    let request_hook = &hooks[index];
+    if let NativeSource::Request {
+        boot,
+        binding: Some(binding),
+    } = source
     {
-        return Ok(None);
+        if structured
+            && request_hook
+                .scope
+                .as_ref()
+                .is_none_or(|(saved_boot, saved_binding)| {
+                    saved_boot != boot || saved_binding != binding
+                })
+        {
+            return Ok(NativeOrder::Uncertain);
+        }
     }
-    let calls = hooks
-        .iter()
-        .filter(|hook| {
-            hook.event_name == "PreToolUse" && hook.tool_use_id.as_deref() == Some(tool_use_id)
-        })
-        .collect::<Vec<_>>();
-    let [call] = calls.as_slice() else {
-        return Ok(None);
+    let Some((call, terminal)) = native_call(&hooks, index, structured) else {
+        return Ok(NativeOrder::Uncertain);
     };
-    if call.action.as_deref() != Some(action.as_str())
-        || hooks
-            .iter()
-            .any(|hook| hook.event_name == "UntrustedNativeEvent" && hook.rowid > call.rowid)
+    let Some(terminal) = terminal else {
+        return Ok(NativeOrder::Open);
+    };
+    if terminal.action != request_hook.action
+        || (structured && terminal.turn != call.turn)
+        || (terminal_rowid.is_some() && terminal.id != event_id)
     {
-        return Ok(None);
+        return Ok(NativeOrder::Uncertain);
     }
-    let requests = hooks
-        .iter()
-        .filter(|hook| hook.event_name == "PermissionRequest" && hook.rowid > call.rowid)
-        .filter(same_action)
-        .collect::<Vec<_>>();
-    let [request_hook] = requests.as_slice() else {
-        return Ok(None);
+    let Some(kind) = PermissionNativeResolutionKind::from_hook_event(&terminal.event_name) else {
+        return Ok(NativeOrder::Uncertain);
     };
-    let in_flight_at_request = hooks
-        .iter()
-        .filter(|hook| hook.event_name == "PreToolUse" && hook.rowid < request_hook.rowid)
-        .filter(same_action)
-        .filter(|hook| hook.tool_use_id.is_none() || !terminated_before(*hook, request_hook.rowid))
-        .count();
-    if in_flight_at_request != 1 {
-        return Ok(None);
-    }
+    let terminal_hook_event_id = &terminal.id;
+    let Some(tool_use_id) = terminal.tool_use_id.as_deref() else {
+        return Ok(NativeOrder::Uncertain);
+    };
     // A request already decided in the app but not yet reserved is resolved too,
     // so its bridge is released instead of delivering a second response.
     let request: Option<(String, String)> = transaction
@@ -1143,13 +1927,13 @@ pub(crate) fn record_native_resolution(
         )
         .optional()?;
     let Some((request_id, input_json)) = request else {
-        return Ok(None);
+        return Ok(NativeOrder::Uncertain);
     };
     let requested_action = serde_json::from_str::<serde_json::Value>(&input_json)
         .ok()
         .and_then(|input| native_action_key(context.provider, tool_name, &input));
     if requested_action.as_deref() != Some(action.as_str()) {
-        return Ok(None);
+        return Ok(NativeOrder::Uncertain);
     }
     let changed = transaction.execute(
         "INSERT INTO permission_native_resolutions(permission_request_id,resolution_kind,
@@ -1176,7 +1960,7 @@ pub(crate) fn record_native_resolution(
         ],
     )?;
     if changed != 1 {
-        return Ok(None);
+        return Ok(NativeOrder::Uncertain);
     }
     permission_lifecycle_event(
         transaction,
@@ -1192,7 +1976,7 @@ pub(crate) fn record_native_resolution(
         }),
         now,
     )?;
-    Ok(Some(request_id))
+    Ok(NativeOrder::Resolved(request_id))
 }
 
 /// Ends the bridge wait for a request whose native prompt was answered in the
@@ -1241,11 +2025,25 @@ pub fn native_resolution_bridge_response(
     store: &Store,
     request_id: &str,
 ) -> Result<Option<serde_json::Value>> {
+    native_response(store, request_id, None)
+}
+
+pub(crate) fn native_response(
+    store: &Store,
+    request_id: &str,
+    call: Option<&PermissionCall>,
+) -> Result<Option<serde_json::Value>> {
+    PermissionCall::check(call)?;
     let now = Utc::now().to_rfc3339();
     let mut connection = store.lock()?;
+    PermissionCall::check(call)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    PermissionCall::check(call)?;
     let response = release_after_native_resolution(&transaction, request_id, &now)?;
-    transaction.commit()?;
+    if response.is_some() {
+        PermissionCall::require_native(call, &transaction)?;
+    }
+    PermissionCall::commit(call, transaction, None)?;
     Ok(response)
 }
 
@@ -1268,6 +2066,30 @@ pub(crate) fn invalidate_schedule_in(
     for id in ids {
         expire_request(connection, &id, reason, now, None)?;
     }
+    Ok(())
+}
+
+fn require_allow_in(store: &Store, connection: &Connection, request: &str) -> Result<()> {
+    require_no_immediate_control(connection, request)?;
+    require_scheduled_allow_in(store, connection, request)
+}
+
+// Plain `paused` is allowed: cooperative pauses and setup sessions still run in it.
+fn require_no_immediate_control(connection: &Connection, request: &str) -> Result<()> {
+    let stopping: bool = connection.query_row(
+        "SELECT t.attention='pause_requested' OR a.status='cancelled'
+            OR EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id
+                 AND c.kind IN ('pause_now','cancel')
+                 AND c.state NOT IN ('rejected','finished','cancelled','superseded'))
+         FROM permission_requests pr JOIN attempts a ON a.id=pr.attempt_id
+         JOIN tasks t ON t.id=a.task_id WHERE pr.id=?1",
+        [request],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !stopping,
+        "The task is pausing or was cancelled. No action was authorized."
+    );
     Ok(())
 }
 
@@ -1335,6 +2157,26 @@ fn require_scheduled_allow_in(store: &Store, connection: &Connection, request: &
     Ok(())
 }
 
+fn approved_grant_current(
+    db: &Connection,
+    request: &str,
+    attempt: &str,
+    digest: &str,
+) -> Result<bool> {
+    let Some(grant) = crate::workflow::task_access::grant_id_in(db, attempt)? else {
+        return Ok(false);
+    };
+    Ok(db.query_row(
+        "SELECT count(*)=1 AND count(*) FILTER (WHERE actor_kind='service'
+             AND json_extract(detail_json,'$.grant_id')=?2
+             AND json_extract(detail_json,'$.input_digest')=?3)=1
+         FROM audit_events WHERE entity_kind='permission_request' AND entity_id=?1
+           AND event_code='permission.task_access.approved'",
+        params![request, grant, digest],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn consume_ready_response(
     store: &Store,
     request_id: &str,
@@ -1361,24 +2203,49 @@ pub fn consume_actor_response(
     credential: &str,
     credential_context: &PermissionActor,
 ) -> Result<Option<serde_json::Value>> {
+    consume_permission(
+        store,
+        request_id,
+        service_boot_id,
+        connection_nonce,
+        credential,
+        credential_context,
+        None,
+    )
+}
+
+pub(crate) fn consume_permission(
+    store: &Store,
+    request_id: &str,
+    service_boot_id: &str,
+    connection_nonce: &str,
+    credential: &str,
+    credential_context: &PermissionActor,
+    call: Option<&PermissionCall>,
+) -> Result<Option<serde_json::Value>> {
+    PermissionCall::check(call)?;
     let mut connection = store.admission_connection()?;
+    PermissionCall::check(call)?;
     // Revalidate and reserve the one-shot response in one write transaction.
     // Never retry delivery after an uncertain write to the native hook.
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    PermissionCall::check(call)?;
     let now = Utc::now().to_rfc3339();
     // An application decision made before the native answer was observed is
     // kept as history but never delivered as a second response.
     if let Some(response) = release_after_native_resolution(&transaction, request_id, &now)? {
-        transaction.commit()?;
+        PermissionCall::require_native(call, &transaction)?;
+        PermissionCall::commit(call, transaction, None)?;
         return Ok(Some(response));
     }
     let credential_permissions: Option<String> = transaction
         .query_row(
             "SELECT permissions_json FROM role_credentials
-             WHERE token_hash=?1 AND role_generation_id=?2 AND revoked_at IS NULL",
+             WHERE token_hash=?1 AND role_generation_id=?2 AND id=?3 AND revoked_at IS NULL",
             params![
                 crate::auth::hash_secret(credential),
-                credential_context.role_generation_id
+                credential_context.role_generation_id,
+                credential_context.credential_id,
             ],
             |row| row.get(0),
         )
@@ -1488,7 +2355,7 @@ pub fn consume_actor_response(
         row.delivery_state.as_str(),
         "not_reserved" | "deny_required"
     ) {
-        transaction.commit()?;
+        PermissionCall::commit(call, transaction, None)?;
         return Ok(Some(provider_response(
             false,
             Some("Permission response was already reserved, delivered, or invalidated"),
@@ -1565,7 +2432,7 @@ pub fn consume_actor_response(
     if !invalid
         && row.task_access
         && (state != "approved_once"
-            || !crate::workflow::task_access::authorized_in(&transaction, &row.attempt)?)
+            || !approved_grant_current(&transaction, request_id, &row.attempt, &row.input_digest)?)
     {
         expire_request(
             &transaction,
@@ -1587,9 +2454,10 @@ pub fn consume_actor_response(
         )?;
     }
     if state == "pending" {
-        transaction.commit()?;
+        PermissionCall::commit(call, transaction, None)?;
         return Ok(None);
     }
+    let mut rule_revision = None;
     if matches!(state.as_str(), "approved_once" | "approved_rule") && !invalid {
         let canonical_workspace = canonical_text(Path::new(&row.workspace)).ok();
         let canonical_cwd = canonical_text(Path::new(&row.cwd)).ok();
@@ -1618,30 +2486,42 @@ pub fn consume_actor_response(
         };
         invalid = current_request_context.is_none();
         if state == "approved_rule" && !invalid {
-            invalid = match (
-                row.matching_rule.as_deref(),
-                row.family_json.as_deref(),
-                current_request_context.as_ref(),
-            ) {
-                (Some(rule_id), Some(family_json), Some(request_context)) => {
-                    match serde_json::from_str::<FamilyCandidate>(family_json) {
-                        Ok(family) => !matching_rule_current(
-                            &transaction,
-                            rule_id,
-                            credential_context.provider,
-                            &credential_context.actor,
-                            &credential_context.project_id,
-                            &credential_context.attempt_id,
-                            &credential_context.session_id,
-                            &credential_context.role_generation_id,
-                            request_context,
-                            &family,
-                        )?,
-                        Err(_) => true,
+            let (has_grant, _) = grant_context(&transaction, credential_context)?;
+            invalid = has_grant
+                || match (
+                    row.matching_rule.as_deref(),
+                    row.family_json.as_deref(),
+                    current_request_context.as_ref(),
+                ) {
+                    (Some(rule_id), Some(family_json), Some(request_context)) => {
+                        match serde_json::from_str::<FamilyCandidate>(family_json) {
+                            Ok(family) => !matching_rule_current(
+                                &transaction,
+                                rule_id,
+                                credential_context.provider,
+                                &credential_context.actor,
+                                &credential_context.project_id,
+                                &credential_context.attempt_id,
+                                &credential_context.session_id,
+                                &credential_context.role_generation_id,
+                                request_context,
+                                &family,
+                            )?,
+                            Err(_) => true,
+                        }
                     }
-                }
-                _ => true,
-            };
+                    _ => true,
+                };
+            if !invalid {
+                rule_revision = transaction
+                    .query_row(
+                        "SELECT revision FROM permission_rules WHERE id=?1 AND revoked_at IS NULL",
+                        params![row.matching_rule],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?;
+                invalid = rule_revision.is_none();
+            }
         }
         if invalid {
             transaction.execute(
@@ -1650,26 +2530,48 @@ pub fn consume_actor_response(
                 params![now, request_id],
             )?;
         }
-    }
-    if matches!(state.as_str(), "approved_once" | "approved_rule") && !invalid {
-        let authorized =
-            require_scheduled_allow_in(store, &transaction, request_id).and_then(|_| {
-                crate::providers::require_session_profile(
+        if let Some(current) = current_request_context.filter(|_| !invalid) {
+            let authorized = (|| -> Result<()> {
+                validate_call_cwd(&serde_json::from_str(&row.input_json)?, &current.workspace)?;
+                let profile = crate::providers::require_session_profile(
                     &transaction,
                     &store.compatibility_bundles,
                     &row.session,
                     &credential_context.transcript_epoch,
                     credential_context.provider,
-                )
-            });
-        if let Err(error) = authorized {
-            expire_request(&transaction, request_id, &format!("{error:#}"), &now, None)?;
-            invalid = true;
+                )?;
+                let binding = permission_invocation(
+                    &transaction,
+                    credential_context,
+                    Some(credential),
+                    &current,
+                    &profile,
+                )?;
+                let exact: bool = transaction.query_row(
+                    "SELECT count(*)=1 AND count(*) FILTER (WHERE actor_kind='hook' AND actor_id=?2
+                         AND operation_id=(SELECT hook_invocation_nonce FROM permission_requests WHERE id=?1)
+                         AND json_extract(detail_json,'$.invocation_binding')=?3
+                         AND json_extract(detail_json,'$.tool_name')=?4
+                         AND json_extract(detail_json,'$.input_digest')=?5)=1
+                     FROM audit_events WHERE entity_kind='permission_request' AND entity_id=?1
+                       AND event_code='permission.requested'",
+                    params![request_id, row.generation, binding, row.tool_name, row.input_digest],
+                    |r| r.get(0),
+                )?;
+                anyhow::ensure!(exact, "The original permission invocation changed");
+                require_allow_in(store, &transaction, request_id)
+            })();
+            if let Err(error) = authorized {
+                expire_request(&transaction, request_id, &format!("{error:#}"), &now, None)?;
+                invalid = true;
+            }
         }
     }
+    PermissionCall::check(call)?;
+    let now = Utc::now().to_rfc3339();
     let allow = matches!(state.as_str(), "approved_once" | "approved_rule")
         && !invalid
-        && row.deadline > Utc::now().to_rfc3339();
+        && row.deadline > now;
     let behavior = if allow { "allow" } else { "deny" };
     if allow && state == "approved_rule" {
         let rule_id = row.matching_rule.as_deref().ok_or_else(|| {
@@ -1677,8 +2579,8 @@ pub fn consume_actor_response(
         })?;
         if transaction.execute(
             "UPDATE permission_rules SET use_count=use_count+1,last_used_at=?1,revision=revision+1
-             WHERE id=?2 AND revoked_at IS NULL",
-            params![now, rule_id],
+             WHERE id=?2 AND revision=?3 AND revoked_at IS NULL",
+            params![now, rule_id, rule_revision],
         )? != 1
         {
             bail!("matching permission rule changed before response reservation")
@@ -1722,12 +2624,237 @@ pub fn consume_actor_response(
         }),
         &now,
     )?;
-    transaction.commit()?;
+    PermissionCall::commit(call, transaction, Some(behavior))?;
     Ok(Some(provider_response(
         allow,
         (!allow)
             .then_some("Permission was denied, expired, or invalidated; no action was authorized"),
     )))
+}
+
+struct Delivery {
+    state: String,
+    revision: i64,
+    behavior: Option<String>,
+    native: bool,
+    deadline: String,
+}
+
+enum RequestProof<'a> {
+    Delivery(&'a RequestIdentity),
+    OwnedApproval(&'a RequestIdentity),
+    SynchronousApproval,
+}
+
+impl PermissionCall {
+    fn require_native(call: Option<&Self>, db: &Connection) -> Result<()> {
+        if let Some(call) = call {
+            anyhow::ensure!(
+                call.delivery(db)?.is_some_and(|row| row.native),
+                "Native permission identity changed"
+            );
+        }
+        Ok(())
+    }
+
+    fn delivery(&self, db: &Connection) -> Result<Option<Delivery>> {
+        let key = self.identity.get().context("Missing permission identity")?;
+        match Self::read_delivery(db, &self.id, RequestProof::Delivery(key))? {
+            None if self.effect().inserted => bail!("Missing permission delivery"),
+            row => Ok(row),
+        }
+    }
+
+    fn read_delivery(
+        db: &Connection,
+        request: &str,
+        proof: RequestProof<'_>,
+    ) -> Result<Option<Delivery>> {
+        let (key, origin) = match proof {
+            RequestProof::Delivery(key) => (Some(key), None),
+            RequestProof::OwnedApproval(key) => (Some(key), Some(RequestOrigin::Owned)),
+            RequestProof::SynchronousApproval => (None, Some(RequestOrigin::Synchronous)),
+        };
+        let actor = key.map(|key| &key.actor);
+        // Without a registered owner, approval requires an explicit synchronous
+        // origin on the unique request audit.
+        let row = db.query_row(
+            "SELECT p.delivery_state,p.revision,p.reserved_behavior,
+                EXISTS(SELECT 1 FROM permission_native_resolutions n WHERE n.permission_request_id=p.id),
+                (?17 IS 'synchronous' OR (p.service_boot_id=?2 AND p.connection_nonce=?3 AND p.hook_invocation_nonce=?4
+                AND p.input_digest=?5 AND p.session_id=?6 AND p.role_generation_id=?7
+                AND p.attempt_id=?8 AND p.task_id=?9 AND p.project_id=?10 AND p.provider=?11 AND p.role=?12
+                AND (?13 IS NULL OR EXISTS(SELECT 1 FROM hook_events h WHERE h.id=?13
+                    AND h.session_id=p.session_id AND h.role_generation_id=p.role_generation_id
+                    AND h.provider=p.provider
+                    AND ((?18 IS NULL AND h.event_name='PermissionRequest')
+                      OR (h.event_name='UntrustedNativeEvent' AND h.payload_json=?18
+                        AND p.state='policy_denied' AND p.reserved_behavior='deny'))))
+                AND link.hook_event_id IS ?14
+                AND NOT EXISTS(SELECT 1 FROM permission_native_resolutions n
+                    WHERE n.permission_request_id=p.id AND n.request_hook_event_id IS NOT ?14)))
+                AND (SELECT count(*)=1 AND count(*) FILTER (WHERE actor_kind='hook'
+                    AND actor_id=p.role_generation_id AND operation_id=p.hook_invocation_nonce
+                    AND json_extract(detail_json,'$.input_digest')=p.input_digest
+                    AND json_extract(detail_json,'$.request_hook_event_id') IS
+                         CASE WHEN ?17 IS 'synchronous' THEN link.hook_event_id
+                              WHEN ?18 IS NOT NULL THEN ?13 ELSE ?14 END
+                    AND (?18 IS NULL OR event_code='permission.policy_denied')
+                    AND (?17 IS 'synchronous' OR (json_extract(detail_json,'$.transcript_epoch')=?15
+                         AND json_extract(detail_json,'$.invocation_binding') IS ?16))
+                    AND (?17 IS NULL OR (event_code='permission.requested'
+                         AND json_valid(detail_json) AND json_type(detail_json)='object'
+                         AND (SELECT count(*)=count(DISTINCT key) FROM json_each(detail_json))
+                         AND json_type(detail_json,'$.origin')='text'
+                         AND json_extract(detail_json,'$.origin')=?17
+                         AND json_extract(detail_json,'$.role_generation_id')=p.role_generation_id
+                         AND json_extract(detail_json,'$.role')=p.role
+                         AND json_extract(detail_json,'$.provider')=p.provider
+                         AND json_extract(detail_json,'$.tool_name')=p.tool_name
+                         AND json_type(detail_json,'$.invocation_binding')='text'
+                         AND length(json_extract(detail_json,'$.invocation_binding'))=64
+                         AND json_extract(detail_json,'$.invocation_binding') NOT GLOB '*[^0-9a-f]*'
+                         AND json_type(detail_json,'$.request_hook_event_id') IN ('null','text')
+                         AND json_type(detail_json,'$.transcript_epoch')='text'
+                         AND json_extract(detail_json,'$.transcript_epoch')=
+                             (SELECT transcript_epoch FROM sessions WHERE id=p.session_id
+                                AND role_generation_id=p.role_generation_id))))=1
+                  FROM audit_events WHERE entity_kind='permission_request' AND entity_id=p.id
+                    AND event_code IN ('permission.requested','permission.policy_denied')),p.deadline_at
+             FROM permission_requests p LEFT JOIN permission_request_hooks link ON link.permission_request_id=p.id
+             WHERE p.id=?1",
+            params![
+                request, key.map(|k| &k.boot), key.map(|k| &k.nonce), key.map(|k| &k.invocation),
+                key.map(|k| &k.digest), actor.map(|a| &a.session_id), actor.map(|a| &a.role_generation_id),
+                actor.map(|a| &a.attempt_id), actor.map(|a| &a.task_id), actor.map(|a| &a.project_id),
+                actor.map(|a| a.provider.to_string()), actor.map(|a| &a.actor),
+                key.and_then(|k| k.hook.as_ref()), key.filter(|k| k.linked).and_then(|k| k.hook.as_ref()),
+                actor.map(|a| &a.transcript_epoch), key.and_then(|k| k.binding.as_ref()),
+                origin.map(RequestOrigin::as_str), key.and_then(|k| k.denied_payload.as_ref()),
+            ],
+            |r| Ok((Delivery {
+                state: r.get(0)?, revision: r.get(1)?, behavior: r.get(2)?, native: r.get(3)?,
+                deadline: r.get(5)?,
+            }, r.get::<_, bool>(4)?)),
+        ).optional()?;
+        match row {
+            Some((row, true)) => {
+                if let (Some(key), Some(RequestOrigin::Owned)) = (key, origin) {
+                    anyhow::ensure!(key.deadline == row.deadline, "Permission deadline changed");
+                }
+                Ok(Some(row))
+            }
+            None => Ok(None),
+            _ => bail!("Permission delivery identity could not be confirmed"),
+        }
+    }
+
+    pub(crate) fn credential_denial(
+        &self,
+        store: &Store,
+        reason: &str,
+        message: &str,
+    ) -> Result<serde_json::Value> {
+        Self::check(Some(self))?;
+        let mut db = store.lock()?;
+        Self::check(Some(self))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::check(Some(self))?;
+        let row = self.delivery(&tx)?.context("Permission request missing")?;
+        let now = Utc::now().to_rfc3339();
+        if row.native {
+            let response = release_after_native_resolution(&tx, &self.id, &now)?
+                .context("Native permission already settled")?;
+            Self::commit(Some(self), tx, None)?;
+            return Ok(response);
+        }
+        anyhow::ensure!(
+            reserve_denial_in(&tx, &self.id, reason, &now)? == 1,
+            "Permission request already settled"
+        );
+        Self::commit(Some(self), tx, Some("deny"))?;
+        Ok(provider_response(false, Some(message)))
+    }
+
+    pub(crate) fn reservation(&self) -> Option<&'static str> {
+        self.effect().reservation.map(|(_, behavior)| behavior)
+    }
+
+    pub(crate) fn settle(&self, store: &Store, flushed: Option<&str>) -> Result<()> {
+        let mut db = store.admission_connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(row) = self.delivery(&tx)? else {
+            return Ok(());
+        };
+        let reserved = self.effect().reservation;
+        if row.state == "unknown" || row.state == "delivered" {
+            let (revision, behavior) = reserved.context("Unexpected prior permission delivery")?;
+            anyhow::ensure!(
+                row.revision == revision + 1
+                    && row.behavior.as_deref() == Some(behavior)
+                    && (row.state == "unknown" || flushed == Some(behavior)),
+                "Prior permission delivery changed"
+            );
+            return Ok(());
+        }
+        if row.native || matches!(row.state.as_str(), "expired" | "not_delivered") {
+            anyhow::ensure!(
+                row.behavior.is_none() && flushed.is_none(),
+                "Permission response already settled"
+            );
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let terminal = if row.state == "reserved" {
+            let (revision, behavior) = reserved.context("Unexpected permission reservation")?;
+            anyhow::ensure!(
+                revision == row.revision && row.behavior.as_deref() == Some(behavior),
+                "Permission reservation changed"
+            );
+            if flushed == Some(behavior) {
+                anyhow::ensure!(
+                    delivered_in(&tx, &self.id, behavior, &now)? == 1,
+                    "Permission acknowledgement lost"
+                );
+                "delivered"
+            } else {
+                "unknown"
+            }
+        } else {
+            anyhow::ensure!(
+                matches!(row.state.as_str(), "not_reserved" | "deny_required"),
+                "Unexpected permission delivery state"
+            );
+            "not_delivered"
+        };
+        if terminal != "delivered" {
+            anyhow::ensure!(
+                expire_request(
+                    &tx,
+                    &self.id,
+                    "Permission connection ended without confirmed delivery",
+                    &now,
+                    Some("not_delivered")
+                )? == 1,
+                "Permission settlement lost"
+            );
+        }
+        if tx.commit().is_err() {
+            drop(db);
+            let reader = store.independent_reader()?;
+            let db = reader.lock()?;
+            let after = self
+                .delivery(&db)?
+                .context("Missing permission settlement")?;
+            anyhow::ensure!(
+                after.state == terminal
+                    && after.revision == row.revision + 1
+                    && after.behavior == row.behavior,
+                "Unconfirmed permission settlement"
+            );
+        }
+        Ok(())
+    }
 }
 
 pub fn reserve_connection_denial(
@@ -1753,6 +2880,17 @@ pub fn reserve_connection_denial(
         transaction.commit()?;
         return Ok(0);
     };
+    let changed = reserve_denial_in(&transaction, &request_id, reason, &now)?;
+    transaction.commit()?;
+    Ok(changed)
+}
+
+fn reserve_denial_in(
+    transaction: &Transaction<'_>,
+    request_id: &str,
+    reason: &str,
+    now: &str,
+) -> Result<usize> {
     let changed = transaction.execute(
         "UPDATE permission_requests SET
            state=CASE WHEN state='pending' THEN 'expired' ELSE state END,
@@ -1780,7 +2918,6 @@ pub fn reserve_connection_denial(
             &now,
         )?;
     }
-    transaction.commit()?;
     Ok(changed)
 }
 
@@ -1801,6 +2938,17 @@ pub fn mark_response_delivered(store: &Store, connection_nonce: &str) -> Result<
         transaction.commit()?;
         return Ok(0);
     };
+    let changed = delivered_in(&transaction, &request_id, &behavior, &now)?;
+    transaction.commit()?;
+    Ok(changed)
+}
+
+fn delivered_in(
+    transaction: &Transaction<'_>,
+    request_id: &str,
+    behavior: &str,
+    now: &str,
+) -> Result<usize> {
     let changed = transaction.execute(
         "UPDATE permission_requests SET delivery_state='delivered',delivered_at=?1,
                 delivery_reason='response bytes written and flushed to the authenticated local hook connection; native command execution is not proven',
@@ -1820,7 +2968,6 @@ pub fn mark_response_delivered(store: &Store, connection_nonce: &str) -> Result<
             &now,
         )?;
     }
-    transaction.commit()?;
     Ok(changed)
 }
 
@@ -1950,6 +3097,256 @@ fn matching_rule_current(
         && project_scope_current(transaction, project_id, attempt_id, request, family)?)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The approval outcome is unconfirmed. Refresh and check before taking further action.")]
+pub(crate) struct ApprovalOutcomeUnknown;
+
+pub(crate) struct ApprovalCommit {
+    result: OperationResult,
+    hash: String,
+    binding: String,
+}
+
+#[derive(Clone, Copy)]
+enum DecisionBoundary {
+    Caller,
+    Workflow,
+}
+
+fn registered_owner(store: &Store, request: &str) -> Result<Option<Weak<PermissionCall>>> {
+    match &store.permission_owners {
+        Some(owners) => owners.get(request),
+        None => Ok(None),
+    }
+}
+
+// The owner is released before the slower provider inspection.
+fn owned_invocation(store: &Store, request: &str) -> Result<Option<(PermissionActor, String)>> {
+    let Some(owner) = registered_owner(store, request)? else {
+        return Ok(None);
+    };
+    let call = owner.upgrade().context("Permission owner unavailable")?;
+    let key = call.identity.get().context("Missing permission identity")?;
+    let binding = key
+        .binding
+        .clone()
+        .context("Missing permission invocation")?;
+    Ok(Some((key.actor.clone(), binding)))
+}
+
+// Git is inspected when reusable scope is staged and again before delivery.
+fn require_current_invocation(store: &Store, tx: &Transaction<'_>, request: &str) -> Result<()> {
+    let Some((actor, binding)) = owned_invocation(store, request)? else {
+        return Ok(());
+    };
+    let (native_session_id, workspace, policy_fingerprint, root, repository_identity): (
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = tx.query_row(
+        "SELECT pr.native_session_id,pr.cwd,pr.policy_fingerprint,p.repository_path,p.repository_identity
+         FROM permission_requests pr JOIN projects p ON p.id=pr.project_id WHERE pr.id=?1",
+        [request],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    )?;
+    let current = RequestContext {
+        native_session_id,
+        workspace: PathBuf::from(workspace),
+        registered_root: std::fs::canonicalize(root)
+            .context("canonicalize registered project root")?,
+        repository_identity,
+        policy_fingerprint,
+    };
+    let profile = crate::providers::require_session_profile(
+        tx,
+        &store.compatibility_bundles,
+        &actor.session_id,
+        &actor.transcript_epoch,
+        actor.provider,
+    )?;
+    anyhow::ensure!(
+        permission_invocation(tx, &actor, None, &current, &profile)? == binding,
+        "The session or task changed before this approval was saved. Refresh and check the request."
+    );
+    Ok(())
+}
+
+fn require_approval_authority(
+    tx: &Transaction<'_>,
+    request: &str,
+    revision: i64,
+    owner: Option<Weak<PermissionCall>>,
+) -> Result<()> {
+    let owner = owner
+        .map(|weak| weak.upgrade().context("Permission owner unavailable"))
+        .transpose()?;
+    let proof = match &owner {
+        Some(call) => {
+            anyhow::ensure!(call.id == request, "Permission owner changed");
+            let key = call.identity.get().context("Missing permission identity")?;
+            RequestProof::OwnedApproval(key)
+        }
+        None => RequestProof::SynchronousApproval,
+    };
+    let row =
+        PermissionCall::read_delivery(tx, request, proof)?.context("Missing permission request")?;
+    anyhow::ensure!(
+        !row.native
+            && row.state == "not_reserved"
+            && row.behavior.is_none()
+            && row.revision == revision,
+        "Permission request changed before approval"
+    );
+    let deadline = chrono::DateTime::parse_from_rfc3339(&row.deadline)
+        .map_err(|_| anyhow!("Invalid permission deadline"))?
+        .with_timezone(&Utc);
+    anyhow::ensure!(
+        deadline.to_rfc3339() == row.deadline,
+        "Invalid permission deadline"
+    );
+    let current = match owner {
+        Some(call) => call.authorize_approval(deadline),
+        None => Utc::now() < deadline,
+    };
+    anyhow::ensure!(current, "Permission request ended before approval");
+    Ok(())
+}
+
+impl PermissionCall {
+    // Serialize only the human authorization point with observed cancellation.
+    // The connection's commit claim and response reservation belong to its worker.
+    fn authorize_approval(&self, deadline: chrono::DateTime<Utc>) -> bool {
+        let Ok(effect) = self.effect.lock() else {
+            return false;
+        };
+        let wall = Utc::now();
+        let sampled = std::time::Instant::now();
+        !effect.cancelled
+            && wall < deadline
+            && sampled < self.deadline
+            && !self.draining.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl ApprovalCommit {
+    // Preserve immutable facts. Delivery and subsequent rule use or revocation
+    // can advance independently before a failed commit result is reconciled.
+    fn binding(db: &Connection, result: &OperationResult) -> Result<String> {
+        let rule = result.detail["matching_rule_id"]
+            .as_str()
+            .context("Missing approval rule")?;
+        Ok(db.query_row(
+            "SELECT json_array(p.id,p.service_boot_id,p.task_id,p.attempt_id,p.session_id,
+                p.role_generation_id,p.native_session_id,p.hook_invocation_nonce,p.connection_nonce,
+                p.cwd,p.tool_name,p.input_digest,p.family_json,p.deadline_at,p.decision_reason,
+                p.decided_at,r.id,r.provider,r.project_id,r.role,r.lifetime,r.session_id,
+                r.role_generation_id,r.native_session_id,r.worktree_path,r.registered_root,
+                r.repository_identity,r.executable_kind,r.executable_value,r.display_family,
+                r.policy_fingerprint,r.created_at)
+             FROM permission_requests p JOIN permission_rules r ON p.matching_rule_id=r.id
+             WHERE p.id=?1 AND r.id=?2 AND p.revision>=?3 AND p.state='approved_rule'
+               AND p.decision_actor='authenticated_human' AND p.decision_kind='always_approve'
+               AND r.created_by='authenticated_human' AND r.created_at=p.decided_at
+               AND r.provider=p.provider AND r.project_id=p.project_id AND r.role=p.role
+               AND r.policy_fingerprint=p.policy_fingerprint
+               AND ((r.lifetime='session' AND r.session_id=p.session_id
+                 AND r.role_generation_id=p.role_generation_id AND r.native_session_id=p.native_session_id
+                 AND r.worktree_path IS NOT NULL)
+                 OR (r.lifetime='project' AND r.session_id IS NULL AND r.role_generation_id IS NULL
+                   AND r.native_session_id IS NULL AND r.worktree_path IS NULL))",
+            params![result.entity_id, rule, result.version],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn prepare(
+        store: &Store,
+        tx: &Transaction<'_>,
+        command: &crate::domain::HumanCommand,
+        result: &OperationResult,
+        hash: String,
+    ) -> Result<Self> {
+        let crate::domain::HumanCommand::DecidePermission {
+            operation_id,
+            request_id,
+            expected_revision,
+            lifetime: Some(lifetime),
+            decision: PermissionDecision::AlwaysApprove,
+            ..
+        } = command
+        else {
+            bail!("Missing reusable approval")
+        };
+        anyhow::ensure!(
+            result.operation_id == *operation_id
+                && result.entity_kind == "permission_request"
+                && result.entity_id == *request_id
+                && result.version == Some(expected_revision + 1)
+                && result.state == "approved_rule"
+                && result.detail["human_only"] == true,
+            "Approval binding changed"
+        );
+        let candidate = Self {
+            result: result.clone(),
+            hash,
+            binding: Self::binding(tx, result)?,
+        };
+        require_allow_in(store, tx, request_id)?;
+        tx.query_row(
+            "SELECT 1 FROM permission_requests p JOIN permission_rules r ON r.id=p.matching_rule_id
+             WHERE p.id=?1 AND p.revision=?2 AND p.state='approved_rule' AND p.delivery_state='not_reserved'
+               AND r.id=?3 AND r.lifetime=?4 AND r.revoked_at IS NULL",
+            params![request_id, result.version, result.detail["matching_rule_id"].as_str(), lifetime.to_string()],
+            |_| Ok(()),
+        )?;
+        require_current_invocation(store, tx, request_id)?;
+        require_approval_authority(
+            tx,
+            request_id,
+            expected_revision + 1,
+            registered_owner(store, request_id)?,
+        )?;
+        Ok(candidate)
+    }
+
+    pub(crate) fn recover(&self, store: &Store) -> Result<OperationResult> {
+        let reader = store.independent_reader()?;
+        let mut db = reader.lock()?;
+        let tx = db.transaction()?;
+        let result = &self.result;
+        let receipt = Store::operation_receipt_in(
+            &tx,
+            &result.operation_id,
+            "human_control",
+            "human_command",
+            &self.hash,
+        )?;
+        let audit: bool = tx.query_row(
+            "SELECT count(*)=1 AND coalesce(sum(actor_kind='human' AND actor_id IS NULL
+                AND entity_kind='permission_request' AND entity_id=?2 AND new_version=?3
+                AND detail_json=?4),0)=1 FROM audit_events
+             WHERE operation_id=?1 AND event_code='human.command.applied'",
+            params![
+                result.operation_id,
+                result.entity_id,
+                result.version,
+                serde_json::to_string(result)?
+            ],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            audit
+                && receipt == Some(serde_json::to_value(result)?)
+                && Self::binding(&tx, result)? == self.binding,
+            ApprovalOutcomeUnknown
+        );
+        tx.commit()?;
+        Ok(result.clone())
+    }
+}
+
 pub fn apply_human_decision(
     store: &Store,
     transaction: &Transaction<'_>,
@@ -1959,6 +3356,52 @@ pub fn apply_human_decision(
     decision: PermissionDecision,
     lifetime: Option<PermissionLifetime>,
     reason: &str,
+) -> Result<OperationResult> {
+    apply_decision(
+        store,
+        transaction,
+        operation_id,
+        request_id,
+        expected_revision,
+        decision,
+        lifetime,
+        reason,
+        DecisionBoundary::Caller,
+    )
+}
+
+pub(crate) fn stage_reusable_approval(
+    store: &Store,
+    transaction: &Transaction<'_>,
+    operation_id: &str,
+    request_id: &str,
+    expected_revision: i64,
+    lifetime: Option<PermissionLifetime>,
+    reason: &str,
+) -> Result<OperationResult> {
+    apply_decision(
+        store,
+        transaction,
+        operation_id,
+        request_id,
+        expected_revision,
+        PermissionDecision::AlwaysApprove,
+        lifetime,
+        reason,
+        DecisionBoundary::Workflow,
+    )
+}
+
+fn apply_decision(
+    store: &Store,
+    transaction: &Transaction<'_>,
+    operation_id: &str,
+    request_id: &str,
+    expected_revision: i64,
+    decision: PermissionDecision,
+    lifetime: Option<PermissionLifetime>,
+    reason: &str,
+    boundary: DecisionBoundary,
 ) -> Result<OperationResult> {
     let held: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM recovery_records WHERE id='database-restore-hold' AND state='attention_required')",
@@ -2084,7 +3527,11 @@ pub fn apply_human_decision(
         }
     }
     if decision != PermissionDecision::Deny {
-        require_scheduled_allow_in(store, transaction, request_id)?;
+        require_allow_in(store, transaction, request_id)?;
+        // Reusable approval makes this check in ApprovalCommit::prepare.
+        if decision == PermissionDecision::ApproveOnce {
+            require_current_invocation(store, transaction, request_id)?;
+        }
         let provider_kind: Provider = provider.parse().map_err(|error: String| anyhow!(error))?;
         validate_stored_action(provider_kind, &tool_name, &input_json, &input_digest)?;
     }
@@ -2118,6 +3565,14 @@ pub fn apply_human_decision(
         if !project_scope_current(transaction, &project, &attempt, &current, &family)? {
             bail!("permission command family or managed-worktree identity changed before approval")
         }
+        // Only the workflow owns the later ApprovalCommit::prepare boundary.
+        if matches!(boundary, DecisionBoundary::Caller) {
+            anyhow::ensure!(
+                registered_owner(store, request_id)?.is_none(),
+                "This approval requires the service"
+            );
+            require_approval_authority(transaction, request_id, expected_revision, None)?;
+        }
         let id = uuid::Uuid::new_v4().to_string();
         transaction.execute(
             "INSERT INTO permission_rules(id,provider,project_id,role,lifetime,session_id,role_generation_id,native_session_id,registered_root,repository_identity,worktree_path,executable_kind,executable_value,display_family,policy_fingerprint,created_by,created_at)
@@ -2145,6 +3600,14 @@ pub fn apply_human_decision(
         rule_id = Some(id);
     } else if lifetime.is_some() {
         bail!("lifetime applies only to Always approve")
+    }
+    if decision == PermissionDecision::ApproveOnce {
+        require_approval_authority(
+            transaction,
+            request_id,
+            expected_revision,
+            registered_owner(store, request_id)?,
+        )?;
     }
     if transaction.execute(
         "UPDATE permission_requests SET state=?1,decision_kind=?2,decision_actor='authenticated_human',decision_reason=?3,matching_rule_id=?4,decided_at=?5,revision=revision+1,updated_at=?5
@@ -2352,11 +3815,12 @@ pub fn state_rows(
     Ok((requests, rules))
 }
 
-fn request_context(
+fn request_context_in(
     store: &Store,
+    connection: &Connection,
     context: &PermissionActor,
     payload: &serde_json::Value,
-) -> Result<(RequestContext, bool)> {
+) -> Result<(RequestContext, bool, String)> {
     let (
         native,
         status,
@@ -2376,7 +3840,6 @@ fn request_context(
         String,
         String,
     ) = {
-        let connection = store.lock()?;
         connection.query_row(
             "SELECT s.native_session_id,s.status,s.capability_key,COALESCE((SELECT materialization_path FROM single_agent_review_deliveries WHERE session_id=s.id AND role_generation_id=rg.id AND transcript_epoch=s.transcript_epoch AND state='launched'),w.path),w.state,p.repository_path,p.repository_identity,rg.status
              FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
@@ -2406,7 +3869,7 @@ fn request_context(
         )?
     };
     let profile = crate::providers::require_session_profile(
-        &*store.lock()?,
+        connection,
         &store.compatibility_bundles,
         &context.session_id,
         &context.transcript_epoch,
@@ -2483,6 +3946,7 @@ fn request_context(
             policy_fingerprint: capability,
         },
         task_command,
+        profile,
     ))
 }
 
@@ -4103,6 +5567,45 @@ mod tests {
     };
     use crate::domain::{parse_runtime_role_report_args, Provider};
     use std::path::Path;
+
+    #[test]
+    fn only_immediate_controls_on_the_same_attempt_block_authorization() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE tasks(id TEXT,attention TEXT);
+             CREATE TABLE attempts(id TEXT,task_id TEXT,status TEXT);
+             CREATE TABLE permission_requests(id TEXT,attempt_id TEXT);
+             CREATE TABLE controls(attempt_id TEXT,kind TEXT,state TEXT);
+             INSERT INTO tasks VALUES('t','none');
+             INSERT INTO attempts VALUES('a','t','running');
+             INSERT INTO permission_requests VALUES('request','a');
+             INSERT INTO controls VALUES('a','continue','finished');",
+        )
+        .unwrap();
+        for (attention, attempt, kind, state, allowed) in [
+            ("pause_requested", "a", "continue", "finished", false),
+            ("none", "a", "pause_now", "requested", false),
+            ("none", "a", "cancel", "draining", false),
+            ("none", "a", "pause_now", "recovery_required", false),
+            ("none", "a", "pause_after_role", "requested", true),
+            ("paused", "a", "pause_after_role", "finished", true),
+            ("none", "a", "pause_now", "superseded", true),
+            ("none", "other", "cancel", "requested", true),
+        ] {
+            db.execute("UPDATE tasks SET attention=?1", [attention])
+                .unwrap();
+            db.execute(
+                "UPDATE controls SET attempt_id=?1,kind=?2,state=?3",
+                [attempt, kind, state],
+            )
+            .unwrap();
+            assert_eq!(
+                super::require_no_immediate_control(&db, "request").is_ok(),
+                allowed,
+                "{attention} {attempt} {kind} {state}"
+            );
+        }
+    }
 
     #[test]
     fn local_task_commands_distinguish_direct_effects_from_arguments() {

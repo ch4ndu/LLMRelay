@@ -4162,6 +4162,7 @@ pub struct Store {
     // preparation cannot reconstruct a spent occurrence's monotonic origin.
     pub(crate) schedule_preparation_clocks:
         Option<Arc<Mutex<std::collections::HashMap<String, crate::operations::ScheduleClock>>>>,
+    pub(crate) permission_owners: Option<Arc<crate::permissions::PermissionOwners>>,
 }
 
 impl Store {
@@ -4316,6 +4317,7 @@ impl Store {
             compatibility_bundles: Arc::new(crate::provider_compatibility::BundleSet::embedded()),
             codex_usage_cache: Arc::new(Mutex::new(BTreeMap::new())),
             schedule_preparation_clocks: None,
+            permission_owners: None,
             root_preparation: Arc::new(Mutex::new(())),
             readers: Default::default(),
             cleanup: Arc::default(),

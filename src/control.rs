@@ -15,11 +15,12 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedSemaphorePermit, TryAcquireError};
 
 // Bounds apply to JSON payload bytes; the newline is framing.
 pub(crate) const MAX_CONTROL_REQUEST_BYTES: usize = 1024 * 1024;
@@ -29,6 +30,10 @@ pub(crate) const MAX_CONTROL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 // live route or input lease indefinitely.
 const CONTROL_IDLE_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
 const CONTROL_WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+// One additional accepted socket can wait for a handler, before peer admission.
+const MAX_CONTROL_CONNECTIONS: usize = 64;
+// Quit reuses Status for Stop, and Watch may return to the main queue before Attach.
+const IDLE_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn deserialize_legacy_capability_proof<'de, D>(
     deserializer: D,
@@ -59,6 +64,35 @@ pub struct DesktopRequest {
 }
 
 impl DesktopRequest {
+    fn queue_full(&self, instance_key: &str) -> Result<ControlResponse> {
+        if self.path == "/api/chat/command" && self.body["kind"] == "close" {
+            return self.unsent_close(instance_key).context(ControlQueueFull);
+        }
+        // Match the desktop journal's operation binding. This refusal covers
+        // only this attempt, never a previous submission of the same ID.
+        let source = match (self.path.as_str(), self.body["kind"].as_str()) {
+            ("/api/operation", Some("workflow")) => &self.body["command"],
+            ("/api/knowledge/command", Some("mutate"))
+            | ("/api/command", Some("prepare_next_run_knowledge")) => &self.body["request"],
+            _ => &self.body,
+        };
+        let mut body = serde_json::json!({"error":ControlQueueFull.to_string()});
+        let mut status = 503;
+        if self.method == "POST" {
+            if let Some(id) = source["operation_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty() && id.len() <= 128)
+            {
+                body["operation_id"] = id.into();
+                body["outcome_unknown"] = false.into();
+                status = 409;
+            }
+        }
+        ControlResponse::success(serde_json::json!({
+            "instance_key":instance_key, "incarnation":self.incarnation, "status":status, "body":body
+        }))
+    }
+
     // Only echo the caller's binding. This says nothing about previous attempts.
     pub(crate) fn unsent_close(&self, instance_key: &str) -> Option<ControlResponse> {
         if self.method != "POST"
@@ -1040,6 +1074,8 @@ pub async fn serve_bound(
 ) -> Result<()> {
     let mut stop = shutdown.subscribe();
     let mut connections = tokio::task::JoinSet::new();
+    let (demand, _) = watch::channel(AtomicBool::new(false));
+    let mut pending = None;
     let serving = loop {
         if *stop.borrow() {
             break Ok(());
@@ -1054,19 +1090,29 @@ pub async fn serve_bound(
                 if let Err(error) = result {
                     break Err(anyhow!("control connection task failed: {error}"));
                 }
-                continue
+                let Some(stream) = pending.take() else { continue };
+                demand.send_replace(AtomicBool::new(false));
+                stream
             }
-            accepted = accept_control_stream(&listener) => match accepted {
-                Ok(stream) => stream,
-                Err(error) => break Err(error),
-            },
+            accepted = accept_control_stream(&listener), if pending.is_none() => {
+                match accepted {
+                    Ok(stream) if connections.len() == MAX_CONTROL_CONNECTIONS => {
+                        pending = Some(stream);
+                        demand.send_replace(AtomicBool::new(true));
+                        continue
+                    }
+                    Ok(stream) => stream,
+                    Err(error) => break Err(error),
+                }
+            }
         };
+        let release = demand.subscribe();
         let app = app.clone();
         let diagnostic_app = app.clone();
         let shutdown = shutdown.clone();
         let instance = instance.clone();
         connections.spawn(async move {
-            if let Err(error) = handle(stream, app, shutdown, instance).await {
+            if let Err(error) = handle(stream, app, shutdown, instance, release).await {
                 tracing::warn!(error = %error, "control request failed");
                 if let Err(sink_error) = diagnostic_app.diagnostics.record(
                     "warn",
@@ -1084,6 +1130,9 @@ pub async fn serve_bound(
             }
         });
     };
+    app.close_permission_admission();
+    demand.send_replace(AtomicBool::new(false));
+    drop(pending);
     drop(listener);
     finish_control_connections(connections, &shutdown, serving).await
 }
@@ -1113,6 +1162,7 @@ async fn handle(
     app: Application,
     shutdown: watch::Sender<bool>,
     instance: serde_json::Value,
+    release: watch::Receiver<AtomicBool>,
 ) -> Result<()> {
     let admission_app = app.clone();
     let admission = Stage::ConnectionAdmission.start();
@@ -1132,20 +1182,18 @@ async fn handle(
     })
     .await?;
     let (stream, peer_admission, peer_identity) = admission.result(admitted)?;
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
     let connection = ConnectionState {
         admission: Some(peer_admission),
         peer_identity,
         attachment: None,
     };
     serve_connection(
-        &mut reader,
-        &mut writer,
+        stream,
         app,
         shutdown,
         instance,
         connection,
+        release,
         CONTROL_IDLE_READ_DEADLINE,
     )
     .await
@@ -1165,24 +1213,166 @@ fn admit_human_control<T>(
     after_admission(peer_identity)
 }
 
-async fn run_connection_operation<T: Send + 'static>(
-    app: &Application,
-    connection: &mut ConnectionState,
-    operation: impl FnOnce(&Application, &mut ConnectionState) -> T + Send + 'static,
-) -> Result<T> {
-    run_with_permit(app, connection, Stage::AttachmentPermit, operation).await
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ControlWork {
+    Ordinary,
+    TaskStop,
+    DesktopState,
+    // Replies and ordered attachment work must survive a full intake queue.
+    Required,
 }
 
-async fn run_with_permit<T: Send + 'static>(
+#[derive(Debug, thiserror::Error)]
+#[error("The control queue is full. This attempt did not start. Refresh and check the request.")]
+struct ControlQueueFull;
+
+impl ControlWork {
+    fn for_request(
+        request: &ControlRequest,
+        exact_fields: bool,
+        negotiated: &Declaration,
+        attached: bool,
+    ) -> Self {
+        match request {
+            ControlRequest::Status
+            | ControlRequest::AttentionSnapshot
+            | ControlRequest::DesktopWorkspace
+                if exact_fields
+                    && !attached
+                    && negotiated.client_kind == ClientKind::HumanCli
+                    && negotiated
+                        .required_features
+                        .iter()
+                        .any(|feature| feature == protocol::NATIVE_COMPANION_FEATURE) =>
+            {
+                Self::DesktopState
+            }
+            ControlRequest::Desktop { request, .. } if exact_fields => {
+                match (request.method.as_str(), request.path.as_str()) {
+                    ("GET", "/api/state") if request.body.is_null() => Self::DesktopState,
+                    ("POST", "/api/command")
+                        if request.body["kind"] == "control"
+                            && exact_control_fields(&request.body)
+                            && HumanCommand::deserialize(&request.body)
+                                .is_ok_and(|command| is_task_stop(&command)) =>
+                    {
+                        Self::TaskStop
+                    }
+                    _ => Self::Ordinary,
+                }
+            }
+            ControlRequest::HumanCommand { command } if exact_fields && is_task_stop(command) => {
+                Self::TaskStop
+            }
+            ControlRequest::Attach { .. } => Self::Ordinary,
+            ControlRequest::CapabilityReleaseInput { .. } => Self::Required,
+            _ if control_request_allowed(ClientKind::Attachment, request) => Self::Required,
+            _ => Self::Ordinary,
+        }
+    }
+
+    async fn acquire(self, app: &Application) -> Result<OwnedSemaphorePermit> {
+        let shared = &app.blocking_operations;
+        let permit = match self {
+            Self::TaskStop => Arc::clone(&app.task_stops).acquire_owned().await,
+            Self::Required => Arc::clone(shared).acquire_owned().await,
+            Self::Ordinary | Self::DesktopState => match Arc::clone(shared).try_acquire_owned() {
+                Ok(permit) => return Ok(permit),
+                Err(TryAcquireError::Closed) => {
+                    bail!("blocking operation admission is unavailable")
+                }
+                Err(TryAcquireError::NoPermits) if self == Self::DesktopState => {
+                    Arc::clone(&app.desktop_state_overflow)
+                        .acquire_owned()
+                        .await
+                }
+                Err(TryAcquireError::NoPermits) => {
+                    let _waiting = app
+                        .control_waiters
+                        .try_acquire()
+                        .map_err(|_| ControlQueueFull)?;
+                    Arc::clone(shared).acquire_owned().await
+                }
+            },
+        };
+        permit.context("blocking operation admission is unavailable")
+    }
+}
+
+struct Processing {
+    work: ControlWork,
+    approval: Option<watch::Receiver<bool>>,
+    stop: Option<Arc<crate::operations::StopIntent>>,
+}
+
+impl Processing {
+    fn new(app: &Application, work: ControlWork, approval: Option<watch::Receiver<bool>>) -> Self {
+        Self {
+            work,
+            approval,
+            stop: (work == ControlWork::TaskStop).then(|| app.task_stop_intent()),
+        }
+    }
+
+    async fn acquire(
+        &self,
+        app: &Application,
+    ) -> Result<(
+        OwnedSemaphorePermit,
+        Option<crate::operations::PermissionTurn>,
+    )> {
+        if let Some(stop) = &self.approval {
+            let mut shutdown = stop.clone();
+            let admitted = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|closed| *closed) => {
+                    bail!("Permission admission ended. Check the outcome before continuing.")
+                }
+                result = app.permission_turn(true, || !*stop.borrow()) => result?,
+            };
+            let (permit, turn) = admitted.ok_or(ControlQueueFull)?;
+            Ok((permit, Some(turn)))
+        } else {
+            Ok((self.work.acquire(app).await?, None))
+        }
+    }
+}
+
+// HumanCommand::Control has five required fields including kind, plus optional payload.
+fn exact_control_fields(body: &serde_json::Value) -> bool {
+    body.as_object()
+        .is_some_and(|fields| fields.len() == 5 + usize::from(fields.contains_key("payload")))
+}
+
+fn is_task_stop(command: &HumanCommand) -> bool {
+    matches!(command, HumanCommand::Control {
+        operation_id, task_id, action, payload, ..
+    } if matches!(action.as_str(), "pause_now" | "cancel")
+        && !operation_id.trim().is_empty() && !task_id.trim().is_empty()
+        && (payload.is_null() || payload.as_object().is_some_and(|fields| fields.is_empty())))
+}
+
+async fn run_attachment_operation<T: Send + 'static>(
     app: &Application,
     connection: &mut ConnectionState,
-    purpose: Stage,
+    work: ControlWork,
     operation: impl FnOnce(&Application, &mut ConnectionState) -> T + Send + 'static,
 ) -> Result<T> {
-    let permit = purpose
+    let permit = Stage::AttachmentPermit
         .start()
-        .result(Arc::clone(&app.blocking_operations).acquire_owned().await)
-        .context("blocking operation admission is unavailable")?;
+        .result(work.acquire(app).await)?;
+    run_on_connection(app, connection, move |app, connection| {
+        let _permit = permit;
+        operation(app, connection)
+    })
+    .await
+}
+
+async fn run_on_connection<T: Send + 'static>(
+    app: &Application,
+    connection: &mut ConnectionState,
+    operation: impl FnOnce(&Application, &mut ConnectionState) -> T + Send + 'static,
+) -> Result<T> {
     let app = app.clone();
     let mut worker = ConnectionState {
         admission: connection.admission.clone(),
@@ -1190,7 +1380,6 @@ async fn run_with_permit<T: Send + 'static>(
         attachment: connection.attachment.take(),
     };
     let (outcome, attachment) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         let outcome = operation(&app, &mut worker);
         (outcome, worker.attachment)
     })
@@ -1214,6 +1403,7 @@ enum DesktopDispatch {
         instance_key: String,
         incarnation: String,
         response: axum::response::Response,
+        reply_work: ControlWork,
     },
 }
 
@@ -1223,44 +1413,62 @@ async fn dispatch_desktop(
     declaration: &Declaration,
     instance_key: String,
     request: DesktopRequest,
+    processing: &Processing,
 ) -> Result<DesktopDispatch> {
+    let work = processing.work;
+    let stop = processing.stop.clone();
     let features = declaration.required_features.clone();
-    run_with_permit(
-        app,
-        connection,
-        Stage::DesktopPrePermit,
-        move |app, connection| {
-            if let Err(error) = connection.native_peer(app, Stage::DesktopPreInventory) {
-                if error.is::<crate::supervisor::ProcessInventoryUnavailable>() {
-                    if let Some(refusal) = request.unsent_close(&instance_key) {
-                        check_desktop_identity(app, &instance_key, &request.incarnation)?;
-                        connection
-                            .admission
-                            .as_mut()
-                            .context("Missing peer proof")?
-                            .revalidate_after_inventory()?;
-                        return Ok(DesktopDispatch::Refused(
-                            encode_control_response(&refusal)?.0,
-                        ));
-                    }
+    let permit = match Stage::DesktopPrePermit
+        .start()
+        .result(processing.acquire(app).await)
+    {
+        Ok(permit) => Some(permit),
+        Err(error) if error.is::<ControlQueueFull>() => None,
+        Err(error) => return Err(error),
+    };
+    // On overflow only the peer and binding checks run under listener admission.
+    run_on_connection(app, connection, move |app, connection| {
+        let _stop = stop;
+        if let Err(error) = connection.native_peer(app, Stage::DesktopPreInventory) {
+            if error.is::<crate::supervisor::ProcessInventoryUnavailable>() {
+                if let Some(refusal) = request.unsent_close(&instance_key) {
+                    check_desktop_identity(app, &instance_key, &request.incarnation)?;
+                    connection
+                        .admission
+                        .as_mut()
+                        .context("Missing peer proof")?
+                        .revalidate_after_inventory()?;
+                    return Ok(DesktopDispatch::Refused(
+                        encode_control_response(&refusal)?.0,
+                    ));
                 }
-                return Err(error);
             }
-            check_desktop_identity(app, &instance_key, &request.incarnation)?;
-            let incarnation = request.incarnation.clone();
-            let response = crate::server::desktop::authenticated(
-                app,
-                &features,
-                request,
-                DesktopPeer(&connection.peer_identity),
-            );
-            Ok(DesktopDispatch::Dispatched {
-                instance_key,
-                incarnation,
-                response,
-            })
-        },
-    )
+            return Err(error);
+        }
+        check_desktop_identity(app, &instance_key, &request.incarnation)?;
+        let Some(_permit) = permit else {
+            let refusal = request.queue_full(&instance_key)?;
+            return Ok(DesktopDispatch::Refused(
+                encode_control_response(&refusal)?.0,
+            ));
+        };
+        let incarnation = request.incarnation.clone();
+        let response = crate::server::desktop::authenticated(
+            app,
+            &features,
+            request,
+            DesktopPeer(&connection.peer_identity),
+        );
+        Ok(DesktopDispatch::Dispatched {
+            instance_key,
+            incarnation,
+            response,
+            reply_work: match work {
+                ControlWork::Ordinary => ControlWork::Required,
+                other => other,
+            },
+        })
+    })
     .await?
 }
 
@@ -1270,54 +1478,64 @@ async fn desktop_frame(
     declaration: &Declaration,
     instance_key: String,
     request: DesktopRequest,
+    processing: Processing,
 ) -> Result<(Vec<u8>, bool)> {
-    let dispatch = dispatch_desktop(app, connection, declaration, instance_key, request).await?;
-    desktop_reply(app, connection, dispatch).await
+    let dispatch = dispatch_desktop(
+        app,
+        connection,
+        declaration,
+        instance_key,
+        request,
+        &processing,
+    )
+    .await?;
+    desktop_reply(app, connection, dispatch, processing.stop).await
 }
 
 async fn desktop_reply(
     app: &Application,
     connection: &mut ConnectionState,
     dispatch: DesktopDispatch,
+    stop: Option<Arc<crate::operations::StopIntent>>,
 ) -> Result<(Vec<u8>, bool)> {
-    let (instance_key, incarnation, response) = match dispatch {
+    let (instance_key, incarnation, response, work) = match dispatch {
         DesktopDispatch::Refused(frame) => return Ok((frame, false)),
         DesktopDispatch::Dispatched {
             instance_key,
             incarnation,
             response,
-        } => (instance_key, incarnation, response),
+            reply_work,
+        } => (instance_key, incarnation, response, reply_work),
     };
     let status = response.status().as_u16();
     let bytes = axum::body::to_bytes(response.into_body(), MAX_CONTROL_RESPONSE_BYTES)
         .await
         .context("Desktop response unavailable. Refresh and check the outcome before retrying.")?;
-    run_with_permit(
-        app,
-        connection,
-        Stage::DesktopPostPermit,
-        move |app, connection| {
-            let body: serde_json::Value = serde_json::from_slice(&bytes).context(
-                "Invalid desktop response. Refresh and check the outcome before retrying.",
+    let permit = Stage::DesktopPostPermit
+        .start()
+        .result(work.acquire(app).await)?;
+    run_on_connection(app, connection, move |app, connection| {
+        let _stop = stop;
+        let _permit = permit;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)
+            .context("Invalid desktop response. Refresh and check the outcome before retrying.")?;
+        let mut result = serde_json::json!({
+            "instance_key":instance_key, "incarnation":incarnation, "status":status,
+        });
+        result["body"] = body;
+        let (frame, ok) = encode_control_response(&ControlResponse {
+            ok: true,
+            result,
+            error: None,
+        })?;
+        check_desktop_identity(app, &instance_key, &incarnation)?;
+        connection
+            .native_peer(app, Stage::DesktopPostInventory)
+            .context(
+                "Desktop result unconfirmed. Refresh and check the outcome before retrying.",
             )?;
-            let mut result = serde_json::json!({
-                "instance_key":instance_key, "incarnation":incarnation, "status":status,
-            });
-            result["body"] = body;
-            let (frame, ok) = encode_control_response(&ControlResponse {
-                ok: true,
-                result,
-                error: None,
-            })?;
-            check_desktop_identity(app, &instance_key, &incarnation)?;
-            connection
-                .native_peer(app, Stage::DesktopPostInventory)
-                .context(
-                    "Desktop result unconfirmed. Refresh and check the outcome before retrying.",
-                )?;
-            Ok((frame, ok && (200..300).contains(&status)))
-        },
-    )
+        Ok((frame, ok && (200..300).contains(&status)))
+    })
     .await?
 }
 
@@ -1331,8 +1549,8 @@ fn check_desktop_identity(app: &Application, key: &str, incarnation: &str) -> Re
     Ok(())
 }
 
-fn decode_control_request(line: &[u8]) -> Result<ControlRequest> {
-    serde_json::from_slice(line).map_err(|_| {
+fn decode_control_request(line: &[u8]) -> Result<(ControlRequest, bool, bool)> {
+    let request = serde_json::from_slice(line).map_err(|_| {
         if serde_json::from_slice::<serde_json::Value>(line)
             .is_ok_and(|value| value["kind"] == "hello")
         {
@@ -1340,10 +1558,56 @@ fn decode_control_request(line: &[u8]) -> Result<ControlRequest> {
         } else {
             anyhow!("malformed control request")
         }
-    })
+    })?;
+    // Serde discards unknown envelope and CLI fields. Preserve compatibility
+    // without giving extended requests access to reserved workers.
+    let exact_fields = match &request {
+        ControlRequest::Status
+        | ControlRequest::AttentionSnapshot
+        | ControlRequest::DesktopWorkspace => serde_json::from_slice::<serde_json::Value>(line)
+            .is_ok_and(|frame| frame.as_object().is_some_and(|fields| fields.len() == 1)),
+        ControlRequest::Desktop { request, .. }
+            if request.path == "/api/state"
+                || (request.path == "/api/command" && request.body["kind"] == "control") =>
+        {
+            serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|frame| {
+                frame.as_object().is_some_and(|fields| fields.len() == 3)
+                    && frame["request"].get("body").is_some()
+            })
+        }
+        ControlRequest::HumanCommand {
+            command: HumanCommand::Control { .. },
+        } => serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|frame| {
+            frame.as_object().is_some_and(|fields| fields.len() == 2)
+                && exact_control_fields(&frame["command"])
+        }),
+        _ => false,
+    };
+    let approval = |command: &HumanCommand| {
+        matches!(
+            command,
+            HumanCommand::DecidePermission {
+                decision: crate::domain::PermissionDecision::AlwaysApprove,
+                ..
+            }
+        )
+    };
+    // Match post_json's typed interpretation, including accepted extensions.
+    let reusable = match &request {
+        ControlRequest::HumanCommand { command } => approval(command),
+        ControlRequest::Desktop { request, .. }
+            if request.method == "POST"
+                && request.path == "/api/command"
+                && request.body.is_object() =>
+        {
+            serde_json::from_value(request.body.clone()).is_ok_and(|body| approval(&body))
+        }
+        _ => false,
+    };
+    Ok((request, exact_fields, reusable))
 }
 
-fn frame_stage(request: &ControlRequest, kind: ClientKind) -> Stage {
+fn frame_stage(request: &ControlRequest, kind: ClientKind, work: ControlWork) -> Stage {
     match request {
         // Desktop background polling and human CLI status use the same declaration and frame.
         ControlRequest::Status => Stage::SharedStatusFrame,
@@ -1351,23 +1615,12 @@ fn frame_stage(request: &ControlRequest, kind: ClientKind) -> Stage {
         ControlRequest::Stop { drain: true }
         | ControlRequest::StopInstalled { .. }
         | ControlRequest::DrainWorkspace { .. } => Stage::ServiceDrainFrame,
-        ControlRequest::Desktop { request, .. }
-            if request.path == "/api/command"
-                && request.body["kind"] == "control"
-                && matches!(
-                    request.body["action"].as_str(),
-                    Some("pause_now" | "cancel")
-                ) =>
-        {
-            Stage::DesktopStopFrame
-        }
+        ControlRequest::Desktop { .. } if work == ControlWork::TaskStop => Stage::DesktopStopFrame,
         ControlRequest::Desktop { .. }
         | ControlRequest::DesktopWorkspace
         | ControlRequest::AttentionSnapshot
         | ControlRequest::PairCmux => Stage::DesktopFrame,
-        ControlRequest::HumanCommand {
-            command: HumanCommand::Control { action, .. },
-        } if matches!(action.as_str(), "pause_now" | "cancel") => Stage::CliStopFrame,
+        ControlRequest::HumanCommand { .. } if work == ControlWork::TaskStop => Stage::CliStopFrame,
         _ if kind == ClientKind::Attachment
             || control_request_allowed(ClientKind::Attachment, request) =>
         {
@@ -1378,21 +1631,26 @@ fn frame_stage(request: &ControlRequest, kind: ClientKind) -> Stage {
 }
 
 async fn serve_connection(
-    reader: &mut BufReader<OwnedReadHalf>,
-    writer: &mut OwnedWriteHalf,
+    stream: UnixStream,
     app: Application,
     shutdown: watch::Sender<bool>,
     instance: serde_json::Value,
     mut connection: ConnectionState,
+    mut release: watch::Receiver<AtomicBool>,
     idle_read_deadline: std::time::Duration,
 ) -> Result<()> {
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
     let mut stop = shutdown.subscribe();
     let result = async {
+        let writer = &mut writer;
         let first = tokio::time::timeout(
             idle_read_deadline,
             read_until_shutdown(
-                reader,
+                &mut reader,
                 &mut stop,
+                &mut release,
+                connection.attachment.is_none(),
                 protocol::MAX_DECLARATION_BYTES,
                 "control protocol declaration",
             ),
@@ -1487,8 +1745,10 @@ async fn serve_connection(
             let line = tokio::time::timeout(
                 idle_read_deadline,
                 read_until_shutdown(
-                    reader,
+                    &mut reader,
                     &mut stop,
+                    &mut release,
+                    connection.attachment.is_none(),
                     MAX_CONTROL_REQUEST_BYTES,
                     "control request",
                 ),
@@ -1512,34 +1772,54 @@ async fn serve_connection(
             } else {
                 decode_control_request(&line)
             };
-            let request = match decoded {
-                Ok(request) => request,
+            let (request, exact_fields, reusable) = match decoded {
+                Ok(decoded) => decoded,
                 Err(error) => {
                     let failure = ControlResponse::failure(error);
                     request_time.refused(write_control_response(writer, &failure).await)?;
                     break;
                 }
             };
-            if request_time.enabled() {
-                request_time.stage = frame_stage(&request, negotiated.client_kind);
-            }
             if let Err(error) = connection.admit_request(&negotiated, &request) {
                 let failure = ControlResponse::failure(error);
                 request_time.refused(write_control_response(writer, &failure).await)?;
                 continue;
             }
+            let work = ControlWork::for_request(
+                &request,
+                exact_fields,
+                &negotiated,
+                connection.attachment.is_some(),
+            );
+            if request_time.enabled() {
+                request_time.stage = frame_stage(&request, negotiated.client_kind, work);
+            }
+            let processing = Processing::new(&app, work, reusable.then(|| shutdown.subscribe()));
             if let ControlRequest::Desktop {
                 instance_key,
                 request,
             } = request
             {
-                match desktop_frame(&app, &mut connection, &negotiated, instance_key, request).await
+                match desktop_frame(
+                    &app,
+                    &mut connection,
+                    &negotiated,
+                    instance_key,
+                    request,
+                    processing,
+                )
+                .await
                 {
                     Ok((frame, ok)) => {
                         let write = write_control_frame(writer, &frame).await;
                         request_time.written(write.map(|_| ok))?;
                     }
                     Err(error) => {
+                        let error = if reusable && error.is::<tokio::task::JoinError>() {
+                            crate::permissions::ApprovalOutcomeUnknown.into()
+                        } else {
+                            error
+                        };
                         let failure = ControlResponse::failure(error);
                         request_time.written(write_control_response(writer, &failure).await)?;
                     }
@@ -1554,9 +1834,8 @@ async fn serve_connection(
                     Stage::SharedStatusFrame => Stage::SharedStatusPermit,
                     _ => Stage::CliPermit,
                 };
-                let permit = wait
-                    .start()
-                    .result(Arc::clone(&app.blocking_operations).acquire_owned().await);
+                let permit = wait.start().result(processing.acquire(&app).await);
+                let permit = permit.map(move |permit| (permit, processing.stop));
                 let blocking_app = app.clone();
                 let blocking_shutdown = shutdown.clone();
                 let blocking_instance = instance.clone();
@@ -1570,6 +1849,13 @@ async fn serve_connection(
                             peer_identity,
                             attachment: None,
                         };
+                        if reusable {
+                            stateless_connection
+                                .admission
+                                .as_mut()
+                                .context("Missing peer proof")?
+                                .revalidate_after_inventory()?;
+                        }
                         dispatch(
                             request,
                             &blocking_app,
@@ -1587,22 +1873,30 @@ async fn serve_connection(
                             continue;
                         }
                         Ok(Err(error)) => ControlResponse::failure(error),
+                        Err(_) if reusable => ControlResponse::failure(
+                            crate::permissions::ApprovalOutcomeUnknown.into(),
+                        ),
                         Err(error) => ControlResponse::failure(anyhow!(
                             "control blocking task failed: {error}"
                         )),
                     },
-                    Err(_) => ControlResponse::failure(anyhow!(
-                        "blocking operation admission is unavailable"
-                    )),
+                    Err(error) if error.is::<ControlQueueFull>() => {
+                        let failure = ControlResponse::failure(error);
+                        request_time.refused(write_control_response(writer, &failure).await)?;
+                        continue;
+                    }
+                    Err(error) => ControlResponse::failure(error),
                 }
             } else {
                 let shutdown = shutdown.clone();
                 let instance = instance.clone();
-                let outcome =
-                    run_connection_operation(&app, &mut connection, move |app, connection| {
-                        dispatch(request, app, &shutdown, &instance, connection)
-                    })
-                    .await;
+                let outcome = run_attachment_operation(
+                    &app,
+                    &mut connection,
+                    work,
+                    move |app, connection| dispatch(request, app, &shutdown, &instance, connection),
+                )
+                .await;
                 match outcome.and_then(|outcome| outcome) {
                     Ok(response) => response,
                     Err(error) => ControlResponse::failure(error),
@@ -1614,9 +1908,12 @@ async fn serve_connection(
     }
     .await;
     if connection.attachment.is_some() {
-        run_connection_operation(&app, &mut connection, |app, connection| {
-            connection.release_attachment(app);
-        })
+        run_attachment_operation(
+            &app,
+            &mut connection,
+            ControlWork::Required,
+            |app, connection| connection.release_attachment(app),
+        )
         .await?;
     }
     result
@@ -1625,14 +1922,53 @@ async fn serve_connection(
 async fn read_until_shutdown(
     reader: &mut BufReader<OwnedReadHalf>,
     stop: &mut watch::Receiver<bool>,
+    release: &mut watch::Receiver<AtomicBool>,
+    unattached: bool,
     max_bytes: usize,
     direction: &str,
 ) -> Result<Option<Vec<u8>>> {
-    tokio::select! {
-        biased;
-        _ = stop.wait_for(|stopping| *stopping) => Ok(None),
-        result = read_control_message(reader, max_bytes, direction) => result,
+    let mut input = reader.take((max_bytes + 1) as u64);
+    let mut line = Vec::new();
+    // Input progress restarts only the release grace. The outer deadline covers the whole line.
+    loop {
+        let bytes = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopping| *stopping) => return Ok(None),
+            bytes = input.fill_buf() => bytes?,
+            _ = claim_idle_release(release), if unattached => return Ok(None),
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        let newline = bytes.iter().position(|&b| b == b'\n');
+        let count = newline.map_or(bytes.len(), |i| i + 1);
+        line.extend_from_slice(&bytes[..count]);
+        input.consume(count);
+        if newline.is_some() {
+            break;
+        }
     }
+    finish_control_message(line, max_bytes, direction)
+}
+
+async fn claim_idle_release(release: &mut watch::Receiver<AtomicBool>) {
+    let eligible = tokio::time::Instant::now() + IDLE_RELEASE_GRACE;
+    if release
+        .wait_for(|claim| claim.load(Ordering::Relaxed))
+        .await
+        .is_ok()
+    {
+        tokio::time::sleep_until(eligible).await;
+        // Claim under the watch read lock so promotion can revoke an unused request.
+        if release
+            .wait_for(|claim| claim.swap(false, Ordering::Relaxed))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 async fn write_protocol_response(
@@ -2451,15 +2787,23 @@ where
     R: AsyncBufRead + Unpin,
 {
     let mut line = Vec::new();
-    let read = reader
+    reader
         .take((max_bytes + 1) as u64)
         .read_until(b'\n', &mut line)
         .await?;
-    if read == 0 {
+    finish_control_message(line, max_bytes, direction)
+}
+
+fn finish_control_message(
+    mut line: Vec<u8>,
+    max_bytes: usize,
+    direction: &str,
+) -> Result<Option<Vec<u8>>> {
+    if line.is_empty() {
         return Ok(None);
     }
     if line.last() != Some(&b'\n') {
-        if read > max_bytes {
+        if line.len() > max_bytes {
             bail!("{direction} exceeds the {max_bytes} byte message limit")
         }
         bail!("{direction} must be newline-delimited")
@@ -3078,7 +3422,13 @@ mod tests {
         };
         let serve = |stream| {
             let (shutdown, _) = watch::channel(false);
-            handle(stream, app.clone(), shutdown, json!({"instance_id":"chat"}))
+            handle(
+                stream,
+                app.clone(),
+                shutdown,
+                json!({"instance_id":"chat"}),
+                watch::channel(AtomicBool::new(false)).1,
+            )
         };
         let denied = || async {
             let error = serve(accept_control_stream(&listener).await?)
@@ -3181,11 +3531,18 @@ mod tests {
             else {
                 unreachable!()
             };
-            let dispatched =
-                dispatch_desktop(&app, &mut connection, &hello, instance_key, request).await?;
+            let dispatched = dispatch_desktop(
+                &app,
+                &mut connection,
+                &hello,
+                instance_key,
+                request,
+                &Processing::new(&app, ControlWork::Ordinary, None),
+            )
+            .await?;
             app.supervisor
                 .fail_process_inventory_for_tests(Some("after commit"));
-            let lost = desktop_reply(&app, &mut connection, dispatched)
+            let lost = desktop_reply(&app, &mut connection, dispatched, None)
                 .await
                 .unwrap_err();
             assert!(lost.to_string().contains("unconfirmed"));
@@ -3260,6 +3617,242 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn desktop_pause_now_progresses_under_worker_pressure() -> Result<()> {
+        use anyhow::ensure;
+        use serde_json::json;
+        use tokio::time::{timeout, Duration, Instant};
+
+        let wait = Duration::from_secs(5);
+        let setup = tokio::task::spawn_blocking(|| {
+            let (root, app, binding) = control_test_application();
+            app.supervisor
+                .install_synthetic_attachment_for_tests(binding.clone())?;
+            bind(&app).map(|listener| (root, app, binding, listener))
+        });
+        let (root, app, binding, listener) =
+            timeout(wait, setup).await.context("fixture startup")???;
+        let (key, boot) = (app.paths.root_key(), app.service_boot_id());
+        let socket = &app.paths.control_socket;
+        let exchange =
+            async |method: &str, path: &str, body, queued: &mut [ControlConnection]| -> Result<_> {
+                let pressure = app.blocking_operations.try_acquire_many(16)?;
+                ensure!(
+                    app.blocking_operations.available_permits() == 0,
+                    "partial pressure"
+                );
+                for peer in &mut *queued {
+                    let writer = peer.writer.as_mut().context("queued writer")?;
+                    writer
+                        .write_all(b"{\"kind\":\"status\",\"extra\":true}\n")
+                        .await?;
+                }
+                timeout(wait, async {
+                    while app.control_waiters.available_permits() != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .context("extended status did not fill the ordinary queue")?;
+                let connect = ControlConnection::connect_desktop(socket, &key, boot);
+                let mut client = timeout(wait, connect)
+                    .await
+                    .context("desktop negotiation")??;
+                let mut companion = timeout(wait, ControlConnection::connect(socket)).await??;
+                let observe = async {
+                    let status = companion.request(&ControlRequest::Status).await?.result;
+                    ensure!(
+                        status["instance"]["instance_id"] == companion.instance_id()
+                            && status["instance"]["boot_id"] == boot
+                            && status["coordinator"]["draining"] == false,
+                        "stale companion status"
+                    );
+                    let attention = companion
+                        .request(&ControlRequest::AttentionSnapshot)
+                        .await?;
+                    let workspace = companion.request(&ControlRequest::DesktopWorkspace).await?;
+                    ensure!(
+                        attention.result["state"] == "complete",
+                        "incomplete attention"
+                    );
+                    for snapshot in [attention.result, workspace.result] {
+                        ensure!(
+                            snapshot["instance_key"] == key
+                                && snapshot["incarnation"] == boot
+                                && snapshot["revision"]
+                                    .as_str()
+                                    .is_some_and(|r| r.parse::<u64>().is_ok()),
+                            "stale companion snapshot"
+                        );
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                let request = ControlRequest::Desktop {
+                    instance_key: key.clone(),
+                    request: DesktopRequest {
+                        incarnation: boot.into(),
+                        method: method.into(),
+                        path: path.into(),
+                        body,
+                    },
+                };
+                let mut pending = std::pin::pin!(client.request(&request));
+                let limit = Duration::from_millis(1_000);
+                let desktop = async {
+                    let start = Instant::now();
+                    let first = timeout(limit, &mut pending).await;
+                    let timely = first.is_ok() && start.elapsed() <= limit;
+                    (first, timely)
+                };
+                let ((first, timely), observed) = tokio::join!(desktop, timeout(wait, observe));
+                drop(pressure);
+                // Settle the original frame to expose both waits without resending a mutation.
+                let ControlResponse { result: reply, .. } = match first {
+                    Ok(reply) => reply?,
+                    Err(_) => timeout(wait, pending)
+                        .await
+                        .with_context(|| format!("{path} did not settle after timeout"))??,
+                };
+                ensure!(
+                    reply["instance_key"] == key && reply["incarnation"] == boot,
+                    "{path} returned a different service"
+                );
+                observed.context("companion reads stalled under pressure")??;
+                for peer in queued {
+                    let reader = peer.reader.as_mut().context("queued reader")?;
+                    let line =
+                        read_control_message(reader, MAX_CONTROL_RESPONSE_BYTES, "queued status")
+                            .await?
+                            .context("lost queued status")?;
+                    let status: ControlResponse = serde_json::from_slice(&line)?;
+                    ensure!(status.ok && status.result["instance"]["boot_id"] == boot);
+                }
+                Ok((reply, timely))
+            };
+        let trial = async {
+            let mut watcher =
+                ControlConnection::connect_for_kind(socket, ClientKind::Attachment).await?;
+            let attached = watcher
+                .request(&ControlRequest::Attach {
+                    session_id: binding.session_id.clone(),
+                    owner_id: "observer".into(),
+                    seconds: 30,
+                    takeover: false,
+                    view_only: true,
+                    expected_binding: None,
+                    cmux_route_id: None,
+                    cmux_surface_route_id: None,
+                    cmux_binding_revision: None,
+                })
+                .await?;
+            ensure!(attached.result["mode"] == "watch");
+            let mut peers = Vec::new();
+            for _ in 1..MAX_CONTROL_CONNECTIONS {
+                peers.push(ControlConnection::connect(socket).await?);
+            }
+            let (queued, idle) = peers.split_at_mut(16);
+            for peer in &mut *idle {
+                let writer = peer.writer.as_mut().context("idle writer")?;
+                writer.write_all(b" ").await?;
+            }
+            let (state, preflight) = exchange("GET", "/api/state", json!(null), queued).await?;
+            ensure!(
+                state["status"] == 200,
+                "preflight status {}",
+                state["status"]
+            );
+            let task = &state["body"]["tasks"][0];
+            let version = task["version"].as_i64().context("task version")?;
+            let decision = &state["body"]["decisions"][0];
+            let controls = &decision["control_policy"]["allowed_controls"];
+            ensure!(
+                state["body"]["incarnation"] == boot
+                    && state["body"]["revision"].is_string()
+                    && task["id"] == "task"
+                    && task["active_attempt"]["id"] == "attempt"
+                    && decision["subject"]["task_id"] == task["id"]
+                    && decision["subject"]["attempt_id"] == "attempt"
+                    && decision["observed_revision"]["task_version"] == version
+                    && controls
+                        .as_array()
+                        .is_some_and(|c| c.contains(&json!("pause_now"))),
+                "preflight did not offer Pause now for the current task"
+            );
+            // Complete the partial lines on survivors and refill only the two released slots.
+            let mut released = 0;
+            for peer in idle {
+                if let Err(error) = peer.request(&ControlRequest::Status).await {
+                    ensure!(peer.is_poisoned(), "idle status refused: {error}");
+                    released += 1;
+                    *peer = ControlConnection::connect(socket).await?;
+                }
+            }
+            ensure!(
+                released == 2,
+                "two waiting sockets displaced {released} readers"
+            );
+            let operation = uuid::Uuid::new_v4().to_string();
+            let command = json!({"kind":"control","action":"pause_now","payload":{},
+                "task_id":task["id"],"expected_version":version,"operation_id":operation});
+            let (reply, pause) = exchange("POST", "/api/command", command, queued).await?;
+            let body = &reply["body"];
+            ensure!(
+                reply["status"] == 200,
+                "pause_now status {}, on time {pause}, confirmed refusal {}",
+                reply["status"],
+                body["operation_id"] == operation
+                    && body["outcome_unknown"] == false
+                    && body["error"].as_str().is_some_and(|s| !s.is_empty())
+            );
+            let expected = json!({"operation_id":operation,"entity_kind":"task","entity_id":task["id"],
+                "state":"control_requested","version":version + 1,"detail":{}});
+            ensure!(
+                *body == json!({"result":expected}),
+                "unexpected pause_now receipt"
+            );
+            let store = app.store.clone();
+            let saved = tokio::task::spawn_blocking(move || -> Result<_> {
+                let (count, receipt): (i64, String) = store.lock()?.query_row(
+                    "SELECT count(*),coalesce(r.result_json,'null') FROM operation_receipts r
+                     JOIN controls c ON c.requested_operation_id=r.operation_id
+                     WHERE r.operation_id=?1 AND r.actor_key='human_control'
+                       AND r.operation_kind='human_command' AND c.attempt_id='attempt'
+                       AND c.kind='pause_now' AND c.state='requested' AND c.expected_version=?2",
+                    params![operation, version],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                Ok(count == 1 && serde_json::from_str::<serde_json::Value>(&receipt)? == expected)
+            });
+            ensure!(
+                timeout(wait, saved).await???,
+                "expected one matching receipt and control"
+            );
+            let detach = ControlRequest::AttachmentDetach {
+                return_keyboard: false,
+            };
+            ensure!(watcher.request(&detach).await?.result["detached"] == true);
+            ensure!(preflight && pause,
+                "Replies within 1,000 ms under pressure were GET state={preflight}, POST pause_now={pause}");
+            Ok::<_, anyhow::Error>(())
+        };
+        let (shutdown, _) = watch::channel(false);
+        let instance = json!({"instance_id":"fixture","boot_id":boot,
+            "data_dir":app.paths.root,"control_socket":socket});
+        let service = serve_bound(app.clone(), shutdown.clone(), instance, listener);
+        let (served, result) = tokio::join!(timeout(wait * 6, service), async {
+            let result = timeout(wait * 5, trial)
+                .await
+                .context("listener pressure trial");
+            shutdown.send_replace(true);
+            result?
+        });
+        timeout(wait, tokio::fs::remove_dir_all(&app.paths.socket_dir)).await??;
+        timeout(wait, tokio::fs::remove_dir_all(root)).await??;
+        served.context("control listener failed to drain")??;
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn desktop_control_binds_mutation_and_replays_the_committed_receipt() -> Result<()> {
         let (root, app, listener) = tokio::task::spawn_blocking(|| -> Result<_> {
             let (root, app, _) = control_test_application();
@@ -3271,7 +3864,8 @@ mod tests {
             let stream = accept_control_stream(&listener).await?;
             let (shutdown, _) = watch::channel(false);
             let instance = serde_json::json!({"instance_id":"dashboard"});
-            handle(stream, app.clone(), shutdown, instance).await
+            let (_, release) = watch::channel(AtomicBool::new(false));
+            handle(stream, app.clone(), shutdown, instance, release).await
         };
         let client = async {
             let key = app.paths.root_key();
@@ -3295,6 +3889,18 @@ mod tests {
                 let error = client.request(&denied).await.unwrap_err();
                 assert!(error.to_string().contains("instance or service changed"));
             }
+            let workers = app.blocking_operations.try_acquire_many(16)?;
+            let queued = app.control_waiters.try_acquire_many(16)?;
+            let refused = client
+                .request_with_timeout(&pause(&key, boot), std::time::Duration::from_secs(5))
+                .await?;
+            drop((queued, workers));
+            assert_eq!(refused.result["status"], 409);
+            let body = &refused.result["body"];
+            assert_eq!(body["operation_id"], operation);
+            assert_eq!(body["outcome_unknown"], false);
+            assert_eq!(body["error"], ControlQueueFull.to_string());
+            assert!(body.get("terminal_refusal").is_none());
             let state = ControlRequest::Desktop {
                 instance_key: key.clone(),
                 request: DesktopRequest {
@@ -3511,7 +4117,8 @@ mod tests {
                     "boot_id": app.service_boot_id(),
                     "data_dir": app.paths.root,
                 });
-                handle(stream, app.clone(), shutdown, instance).await
+                let (_, release) = watch::channel(AtomicBool::new(false));
+                handle(stream, app.clone(), shutdown, instance, release).await
             };
             let client = async {
                 let mut client =
@@ -3629,9 +4236,16 @@ mod tests {
             request,
         } = request.clone()
         {
-            let error = desktop_frame(&app, &mut connection, &hello, instance_key, request)
-                .await
-                .unwrap_err();
+            let error = desktop_frame(
+                &app,
+                &mut connection,
+                &hello,
+                instance_key,
+                request,
+                Processing::new(&app, ControlWork::DesktopState, None),
+            )
+            .await
+            .unwrap_err();
             assert!(error.to_string().contains("audit-token admission proof"));
         }
         connection.attachment = Some(ConnectionAttachment {
@@ -3805,6 +4419,98 @@ mod tests {
     }
 
     #[test]
+    fn desktop_control_reserves_workers_only_for_exact_requests() {
+        use serde_json::json;
+        let companion = Declaration {
+            generation: protocol::GENERATION,
+            client_kind: ClientKind::HumanCli,
+            required_features: vec![protocol::NATIVE_COMPANION_FEATURE.into()],
+        };
+        let work = |frame| {
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            let (request, exact, _) = decode_control_request(&bytes).unwrap();
+            ControlWork::for_request(&request, exact, &companion, false)
+        };
+        let plain = Declaration {
+            generation: protocol::GENERATION,
+            client_kind: ClientKind::HumanCli,
+            required_features: vec!["control_requests_v1".into()],
+        };
+        for kind in ["status", "attention_snapshot", "desktop_workspace"] {
+            let frame = json!({"kind":kind});
+            let request = serde_json::from_value(frame.clone()).unwrap();
+            assert_eq!(work(frame), ControlWork::DesktopState);
+            assert_eq!(
+                work(json!({"kind":kind,"extra":null})),
+                ControlWork::Ordinary
+            );
+            assert_eq!(
+                ControlWork::for_request(&request, true, &plain, false),
+                ControlWork::Ordinary
+            );
+            assert_eq!(
+                ControlWork::for_request(&request, true, &companion, true),
+                ControlWork::Ordinary
+            );
+        }
+        let desktop = |method: &str, path: &str, body| {
+            json!({"kind":"desktop","instance_key":"key","request":{
+                "method":method,"path":path,"incarnation":"boot","body":body}})
+        };
+        let state = desktop("GET", "/api/state", json!(null));
+        assert_eq!(work(state), ControlWork::DesktopState);
+        for request in [
+            desktop("GET", "/api/state", json!({})),
+            desktop("GET", "/api/state?poll", json!(null)),
+            json!({"kind":"stop","drain":true}),
+            json!({"kind":"state"}),
+        ] {
+            assert_eq!(work(request), ControlWork::Ordinary);
+        }
+        let cli = |body: &serde_json::Value| json!({"kind":"human_command","command":body});
+        let post = |body: &serde_json::Value| desktop("POST", "/api/command", body.clone());
+        for (decision, lifetime, gated) in [
+            ("always_approve", Some("session"), true),
+            ("always_approve", Some("project"), true),
+            ("approve_once", None, false),
+            ("deny", None, false),
+        ] {
+            let body = json!({"kind":"decide_permission","request_id":"r","operation_id":"op",
+                "expected_revision":1,"decision":decision,"lifetime":lifetime,"extra":true});
+            for frame in [cli(&body), post(&body)] {
+                let bytes = serde_json::to_vec(&frame).unwrap();
+                assert_eq!(decode_control_request(&bytes).unwrap().2, gated);
+                assert_eq!(work(frame), ControlWork::Ordinary);
+            }
+        }
+        for action in ["pause_now", "cancel"] {
+            let body = json!({"kind":"control","task_id":"task","expected_version":1,
+                "operation_id":"op","action":action,"payload":{}});
+            assert_eq!(work(cli(&body)), ControlWork::TaskStop);
+            assert_eq!(work(post(&body)), ControlWork::TaskStop);
+            for other in [
+                desktop("GET", "/api/command", body.clone()),
+                desktop("POST", "/api/chat/command", body.clone()),
+            ] {
+                assert_eq!(work(other), ControlWork::Ordinary);
+            }
+            let mut extended = post(&body);
+            extended["extra"] = true.into();
+            assert_eq!(work(extended), ControlWork::Ordinary);
+            for (key, value) in [
+                ("extra", json!(true)),
+                ("action", json!("pause_after_role")),
+                ("payload", json!({"queued_probe":"probe"})),
+            ] {
+                let mut other = body.clone();
+                other[key] = value;
+                assert_eq!(work(cli(&other)), ControlWork::Ordinary);
+                assert_eq!(work(post(&other)), ControlWork::Ordinary);
+            }
+        }
+    }
+
+    #[test]
     fn attachment_stateful_requests_remain_on_the_ordered_connection_path() {
         let requests = [
             ControlRequest::Attach {
@@ -3907,12 +4613,17 @@ mod tests {
                     },
                     attachment: None,
                 };
-                run_connection_operation(&app, &mut connection, move |_, _| {
-                    started.send(()).unwrap();
-                    finish
-                        .recv_timeout(std::time::Duration::from_secs(5))
-                        .unwrap();
-                })
+                run_attachment_operation(
+                    &app,
+                    &mut connection,
+                    ControlWork::Required,
+                    move |_, _| {
+                        started.send(()).unwrap();
+                        finish
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                    },
+                )
                 .await
             }
         });
@@ -4893,6 +5604,9 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_waits_for_accepted_response_and_closes_idle_connections() {
+        use futures_util::FutureExt;
+        use std::time::{Duration, Instant};
+
         let (root, app, _) = control_test_application();
         let listener = bind(&app).unwrap();
         let (shutdown, _) = watch::channel(false);
@@ -4909,9 +5623,63 @@ mod tests {
         let mut idle_after_hello = ControlConnection::connect(&app.paths.control_socket)
             .await
             .unwrap();
-        let mut client = ControlConnection::connect(&app.paths.control_socket)
+        let workers = app.blocking_operations.try_acquire_many(16).unwrap();
+        let state = app.desktop_state_overflow.try_acquire().unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..16 {
+            let mut waiter = Box::pin(ControlWork::Ordinary.acquire(&app));
+            assert!(waiter.as_mut().now_or_never().is_none());
+            queued.push(waiter);
+        }
+        assert_eq!(app.control_waiters.available_permits(), 0);
+        assert!(matches!(
+            app.permission_turn(true, || true).now_or_never(),
+            Some(Ok(None))
+        ));
+        let mut client = tokio::time::timeout(
+            Duration::from_secs(5),
+            ControlConnection::connect(&app.paths.control_socket),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let cancel = ControlRequest::HumanCommand {
+            command: HumanCommand::Control {
+                operation_id: "cli-cancel".into(),
+                task_id: "task".into(),
+                expected_version: 1,
+                action: "cancel".into(),
+                payload: serde_json::json!({}),
+            },
+        };
+        let start = Instant::now();
+        let reply = tokio::time::timeout(Duration::from_secs(1), client.request(&cancel))
             .await
+            .expect("CLI Cancel timed out under ordinary worker pressure")
+            .unwrap()
+            .result;
+        assert!(start.elapsed() <= Duration::from_secs(1));
+        assert_eq!(reply["operation_id"], "cli-cancel");
+        assert_eq!(reply["entity_id"], "task");
+        assert_eq!(reply["state"], "control_requested");
+        assert_eq!(reply["version"], 2);
+        drop((queued, state, workers));
+        assert_eq!(app.control_waiters.available_permits(), 16);
+        let first = app.task_stop_intent();
+        let second = app.task_stop_intent();
+        let mut approval = Box::pin(app.permission_turn(true, || true));
+        assert!(approval.as_mut().now_or_never().is_none());
+        drop(first);
+        assert!(approval.as_mut().now_or_never().is_none());
+        assert_eq!(app.blocking_operations.available_permits(), 16);
+        drop(second);
+        let claimed = tokio::time::timeout(Duration::from_secs(1), approval)
+            .await
+            .unwrap()
+            .unwrap()
             .unwrap();
+        assert_eq!(app.control_waiters.available_permits(), 16);
+        drop(claimed);
         let complete = client.request(&ControlRequest::Status).await.unwrap();
         assert!(serde_json::to_vec(&complete).unwrap().len() > MAX_CONTROL_REQUEST_BYTES);
         assert_eq!(complete.result["instance"]["padding"], padding);
@@ -5201,18 +5969,17 @@ mod tests {
             (br#"{"kind":"hello","generation":6,"client_kind":"human_cli","required_features":[],"extra":true}"#.as_slice(), "malformed"),
         ] {
             let (server, client) = UnixStream::pair().unwrap();
-            let (server_reader, mut server_writer) = server.into_split();
             let app = app.clone();
             let shutdown = shutdown.clone();
             let task = tokio::spawn(async move {
                 serve_connection(
-                    &mut BufReader::new(server_reader), &mut server_writer,
-                    app, shutdown, serde_json::json!({"instance_id":"fixture"}),
+                    server, app, shutdown, serde_json::json!({"instance_id":"fixture"}),
                     ConnectionState {
                         admission: None,
                         peer_identity: PeerProcessIdentity::new(1, "fixture".into()).unwrap(),
                         attachment: None,
                     },
+                    watch::channel(AtomicBool::new(false)).1,
                     std::time::Duration::from_secs(1),
                 ).await
             });
@@ -5229,12 +5996,10 @@ mod tests {
         }
 
         let (server, client) = UnixStream::pair().unwrap();
-        let (server_reader, mut server_writer) = server.into_split();
         let server_app = app.clone();
         let task = tokio::spawn(async move {
             serve_connection(
-                &mut BufReader::new(server_reader),
-                &mut server_writer,
+                server,
                 server_app,
                 shutdown,
                 serde_json::json!({"instance_id":"fixture"}),
@@ -5243,6 +6008,7 @@ mod tests {
                     peer_identity: PeerProcessIdentity::new(1, "fixture".into()).unwrap(),
                     attachment: None,
                 },
+                watch::channel(AtomicBool::new(false)).1,
                 std::time::Duration::from_secs(1),
             )
             .await
@@ -5359,18 +6125,14 @@ mod tests {
             .unwrap();
 
         let (server, client) = UnixStream::pair().unwrap();
-        let (server_reader, server_writer) = server.into_split();
         let (shutdown, _) = watch::channel(false);
         let server_app = app.clone();
         let server_binding = binding.clone();
         let server_lease = lease.clone();
         let server_route_id = route.id.clone();
         let server_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(server_reader);
-            let mut writer = server_writer;
             serve_connection(
-                &mut reader,
-                &mut writer,
+                server,
                 server_app,
                 shutdown,
                 serde_json::json!({}),
@@ -5386,6 +6148,7 @@ mod tests {
                         cmux_binding_revision: None,
                     }),
                 },
+                watch::channel(AtomicBool::new(true)).1,
                 std::time::Duration::from_millis(100),
             )
             .await
@@ -5436,12 +6199,26 @@ mod tests {
             "live"
         );
 
-        let idle = tokio::time::timeout(std::time::Duration::from_millis(400), server_task)
-            .await
-            .expect("injected idle deadline did not end the control connection")
-            .unwrap()
-            .unwrap_err()
-            .to_string();
+        // Fragments keep making progress without completing a new request.
+        let idle = tokio::time::timeout(std::time::Duration::from_millis(400), async {
+            let mut server_task = server_task;
+            let mut fragments = tokio::time::interval(std::time::Duration::from_millis(20));
+            loop {
+                tokio::select! {
+                    result = &mut server_task => break result,
+                    _ = fragments.tick() => {
+                        if client_writer.write_all(b" ").await.is_err() {
+                            break server_task.await;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("injected idle deadline did not end the control connection")
+        .unwrap()
+        .unwrap_err()
+        .to_string();
         assert!(idle.contains("idle read deadline expired"));
         assert_eq!(
             app.store

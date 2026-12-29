@@ -512,6 +512,65 @@ pub(crate) fn grant_id_in(db: &Connection, attempt: &str) -> Result<Option<Strin
     bound_grant(db, attempt, true)
 }
 
+pub(crate) struct PermissionGrant<'a> {
+    attempt: &'a str,
+    row: GrantRow,
+    base: String,
+    binding: String,
+    workspace: crate::workspace::admission::Inspected,
+}
+
+impl<'a> PermissionGrant<'a> {
+    fn pin(db: &Connection, attempt: &str, task: &str) -> Result<String> {
+        let (pinned, base) = crate::workspace::reservation::pin_binding(db, attempt)?
+            .context("Task access requires a reserved workspace")?;
+        anyhow::ensure!(pinned == task, "The reserved task changed");
+        Ok(base)
+    }
+
+    fn review(db: &Connection, row: &GrantRow) -> Result<Scope> {
+        let scope = Scope::load(db, &row.1, row.2)?;
+        anyhow::ensure!(
+            scope.hash == row.3 && scope.unsupported().is_none(),
+            "The task's reviewed access changed"
+        );
+        Ok(scope)
+    }
+
+    pub(crate) fn read(db: &Transaction<'_>, attempt: &'a str) -> Result<Self> {
+        let row = grant_row(db, attempt, true)?.context("Task access is not active")?;
+        let base = Self::pin(db, attempt, &row.1)?;
+        // Retain the owner inspection that pinned() would otherwise discard.
+        crate::workspace::reservation::require_source(db, &row.1, &base)?;
+        let workspace = crate::workspace::admission::Inspected::read(db, attempt)?;
+        let scope = Self::review(db, &row)?;
+        let binding = access_binding(db, attempt, row.clone(), scope.folder)?;
+        Ok(Self {
+            attempt,
+            row,
+            base,
+            binding,
+            workspace,
+        })
+    }
+
+    pub(crate) fn current(self, db: &Transaction<'_>) -> Result<String> {
+        let (id, task, ..) = &self.row;
+        anyhow::ensure!(
+            grant_row(db, self.attempt, true)?.as_ref() == Some(&self.row)
+                && Self::pin(db, self.attempt, task)? == self.base
+                && check_access_binding(db, self.attempt)?.as_ref() == Some(&self.binding),
+            "The task's access changed during verification"
+        );
+        crate::workspace::reservation::require_source(db, task, &self.base)?;
+        if crate::delivery::dependencies::required(db, task)? {
+            Self::review(db, &self.row)?;
+        }
+        self.workspace.recheck(db)?;
+        Ok(id.clone())
+    }
+}
+
 // A live inspection must already have verified the pin and integration.
 // Compare the saved scope without following the draft or Git inspection paths.
 pub(crate) fn check_access_binding(db: &Connection, attempt: &str) -> Result<Option<String>> {

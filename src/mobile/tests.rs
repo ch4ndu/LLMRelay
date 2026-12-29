@@ -1474,15 +1474,29 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
     let digest = crate::store::json_hash(&input)?;
     {
         let db = app.store.lock()?;
+        let created = "2026-01-01T00:00:00+00:00";
         db.execute_batch("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
             VALUES('work','attempt','server-boundary-project','/worktree','base','base','{}','ready','2026-01-01','2026-01-01');
             UPDATE sessions SET native_session_id='native',capability_key='policy';")?;
         db.execute("INSERT INTO permission_requests(id,hook_invocation_nonce,connection_nonce,provider,project_id,task_id,attempt_id,session_id,role_generation_id,role,service_boot_id,native_session_id,cwd,policy_fingerprint,tool_name,input_digest,input_json,created_at,deadline_at,state,updated_at)
-            VALUES('request','hook','connection','codex','project','task','attempt',?1,?2,'implementer',?3,'native','/worktree','policy','exec_command',?4,?5,'2026-01-01T00:00:00Z','9999-01-01T00:00:00Z','pending','2026-01-01T00:00:00Z')",
-            params![writer.session_id,writer.role_generation_id,boot,digest,input.to_string()])?;
+            VALUES('request','hook','connection','codex','project','task','attempt',?1,?2,'implementer',?3,'native','/worktree','policy','exec_command',?4,?5,?6,'9999-01-01T00:00:00+00:00','pending',?6)",
+            params![writer.session_id,writer.role_generation_id,boot,digest,input.to_string(),created])?;
+        let detail = json!({
+            "origin": "synchronous",
+            "provider": "codex",
+            "role": "implementer",
+            "tool_name": "exec_command",
+            "input_digest": digest,
+            "request_hook_event_id": null,
+            "invocation_binding": "ab".repeat(32),
+            "transcript_epoch": writer.transcript_epoch,
+            "role_generation_id": writer.role_generation_id,
+            "occurrence_id": null,
+            "authorization_id": null,
+        });
         db.execute("INSERT INTO audit_events(id,operation_id,actor_kind,actor_id,event_code,entity_kind,entity_id,detail_json,created_at)
-            VALUES('ask','hook','hook',?1,'permission.requested','permission_request','request',?2,'2026-01-01T00:00:00Z')",
-            params![writer.role_generation_id,json!({"transcript_epoch":writer.transcript_epoch,"input_digest":digest}).to_string()])?;
+            VALUES('ask','hook','hook',?1,'permission.requested','permission_request','request',?2,?3)",
+            params![writer.role_generation_id, detail.to_string(), created])?;
     }
     setup_discovery(&app)?;
     work_access_probe(&app)?;
@@ -1605,6 +1619,24 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
         "DELETE FROM recovery_records WHERE id='database-restore-hold'",
         [],
     )?;
+    if decision == "ALLOW_ONCE" {
+        app.store.lock()?.execute(
+            "UPDATE audit_events SET detail_json=json_remove(detail_json,'$.origin') WHERE id='ask'",
+            [],
+        )?;
+        assert_eq!(
+            failure(app.apply_mobile(&device, &reviewed, &snapshot).unwrap_err()),
+            Failure::Blocked
+        );
+        assert_eq!(
+            failure(actions::status(&app, &device, &reviewed.key).unwrap_err()),
+            Failure::Unknown
+        );
+        app.store.lock()?.execute(
+            "UPDATE audit_events SET detail_json=json_set(detail_json,'$.origin','synchronous') WHERE id='ask'",
+            [],
+        )?;
+    }
     let recorded = json!({"key":reviewed.key,"state":"RECORDED"});
     let committed = app.apply_mobile(&device, &reviewed, &snapshot)?;
     assert_eq!(committed, recorded);

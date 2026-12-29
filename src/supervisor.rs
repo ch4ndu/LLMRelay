@@ -5073,7 +5073,7 @@ impl Supervisor {
         Ok(settled)
     }
 
-    fn attachment_generation_matches(
+    pub(crate) fn attachment_generation_matches(
         &self,
         session_id: &str,
         role_generation_id: &str,

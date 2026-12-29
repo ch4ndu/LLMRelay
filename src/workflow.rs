@@ -2414,6 +2414,19 @@ pub(crate) fn execute_in(
     execute_transaction(store, command, runtime, artifacts, None)
 }
 
+#[derive(thiserror::Error)]
+#[error("Reusable approval commit needs confirmation")]
+struct UnconfirmedCommit {
+    candidate: crate::permissions::ApprovalCommit,
+    timer: crate::diagnostics::baseline::Timer,
+}
+
+impl std::fmt::Debug for UnconfirmedCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 fn execute_transaction(
     store: &Store,
     command: &HumanCommand,
@@ -2423,6 +2436,24 @@ fn execute_transaction(
 ) -> Result<OperationResult> {
     let deferred = human_admission(command);
     execute_human_once(store, command, runtime, artifacts, mobile, deferred).or_else(|error| {
+        // The private writer (including any failed rollback) is gone here.
+        if error.is::<UnconfirmedCommit>() {
+            let lost = error.downcast::<UnconfirmedCommit>()?;
+            let result = lost
+                .candidate
+                .recover(store)
+                .map_err(|_| crate::permissions::ApprovalOutcomeUnknown)?;
+            lost.timer.finish(Outcome::Ok);
+            return Ok(result);
+        }
+        if mobile.is_none()
+            && reusable_approval(command)
+            && (error.is::<rusqlite::Error>()
+                || error.is::<std::io::Error>()
+                || error.is::<serde_json::Error>())
+        {
+            bail!("Unable to record the approval. Refresh and check the request.")
+        }
         if !deferred {
             return Err(error);
         }
@@ -2572,6 +2603,16 @@ fn recheck_review_workspace(
     } else {
         crate::trip::require_attempt_ready(tx, attempt, None)
     }
+}
+
+fn reusable_approval(command: &HumanCommand) -> bool {
+    matches!(
+        command,
+        HumanCommand::DecidePermission {
+            decision: crate::domain::PermissionDecision::AlwaysApprove,
+            ..
+        }
+    )
 }
 
 fn execute_human_once(
@@ -2901,6 +2942,7 @@ fn execute_human_once(
     let mut paused_grant = None;
     let mut inspected_repair = None;
     let mut plan_workspace = None;
+    let reusable = mobile.is_none() && reusable_approval(command);
     let mut transaction = if deferred {
         admission_db = store.admission_connection()?;
         if mobile.is_none() {
@@ -2941,6 +2983,13 @@ fn execute_human_once(
         } else {
             admission_db.transaction()?
         }
+    } else if reusable {
+        admission_db = store
+            .admission_connection()
+            .map_err(|_| anyhow!("Approval storage unavailable. Refresh and check the request."))?;
+        immediate
+            .start()
+            .sqlite(admission_db.transaction_with_behavior(TransactionBehavior::Immediate))?
     } else {
         connection = store.lock_for(transaction_lock)?;
         immediate
@@ -6552,16 +6601,28 @@ fn execute_human_once(
                     target_admission::current(&transaction, &attempt)?;
                 }
             }
-            crate::permissions::apply_human_decision(
-                store,
-                &transaction,
-                operation_id,
-                request_id,
-                *expected_revision,
-                *decision,
-                *lifetime,
-                reason,
-            )?
+            if reusable {
+                crate::permissions::stage_reusable_approval(
+                    store,
+                    &transaction,
+                    operation_id,
+                    request_id,
+                    *expected_revision,
+                    *lifetime,
+                    reason,
+                )?
+            } else {
+                crate::permissions::apply_human_decision(
+                    store,
+                    &transaction,
+                    operation_id,
+                    request_id,
+                    *expected_revision,
+                    *decision,
+                    *lifetime,
+                    reason,
+                )?
+            }
         }
         HumanCommand::RevokePermissionRule {
             rule_id,
@@ -6598,7 +6659,24 @@ fn execute_human_once(
             crate::mobile::transport::Failure::Blocked
         );
     }
-    commit.start().sqlite(transaction.commit())?;
+    if reusable {
+        let candidate = crate::permissions::ApprovalCommit::prepare(
+            store,
+            &transaction,
+            command,
+            &result,
+            request_hash,
+        )?;
+        if commit.start().sqlite(transaction.commit()).is_err() {
+            return Err(UnconfirmedCommit {
+                candidate,
+                timer: command_timer,
+            }
+            .into());
+        }
+    } else {
+        commit.start().sqlite(transaction.commit())?;
+    }
     command_timer.finish(Outcome::Ok);
     if let Some(mut saved) = publication {
         saved.commit();

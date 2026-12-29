@@ -296,68 +296,83 @@ async fn serve_bound_with_limits(
     first_frame_deadline: std::time::Duration,
 ) -> Result<()> {
     let first_frame_admission = Arc::new(Semaphore::new(max_first_frame_connections));
-    let mut connections = tokio::task::JoinSet::new();
-    let serving = loop {
-        if *stop.borrow() {
-            break Ok(());
-        }
-        let permit = tokio::select! {
-            Some(joined) = connections.join_next(), if !connections.is_empty() => {
-                if let Err(error) = joined {
-                    break Err(anyhow::anyhow!("role connection failed: {error}"));
+    let (local_stop, _) = watch::channel(None);
+    let mut connections = tokio::task::JoinSet::<Result<()>>::new();
+    let mut serving = loop {
+        let intake = async {
+            let permit = first_frame_admission.clone().acquire_owned().await?;
+            let (stream, _) = listener.accept().await?;
+            Ok::<_, anyhow::Error>((stream, permit))
+        };
+        let (stream, permit) = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopping| *stopping) => break Ok(()),
+            Some(joined) = connections.join_next() => {
+                if let Err(error) = joined.context("role connection failed").and_then(|r| r) {
+                    break Err(error);
                 }
                 continue;
             }
-            permit = Arc::clone(&first_frame_admission).acquire_owned() => {
-                permit.map_err(|_| anyhow::anyhow!("role first-frame admission closed"))?
-            }
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() { break Ok(()) }
-                continue
-            }
-        };
-        let stream = tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
-                Err(error) => break Err(error.into()),
+            accepted = intake => match accepted {
+                Ok(pair) => pair,
+                Err(error) => break Err(error),
             },
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() { break Ok(()) }
-                continue
-            }
         };
         let app = app.clone();
-        let connection_stop = stop.clone();
+        let connection_stop = local_stop.subscribe();
         connections.spawn(async move {
-            if let Err(error) =
-                handle(stream, app, connection_stop, first_frame_deadline, permit).await
-            {
-                tracing::warn!(error = %error, "role request failed");
+            match handle(stream, app, connection_stop, first_frame_deadline, permit).await {
+                Err(error) if error.is::<RoleFailure>() || error.is::<tokio::task::JoinError>() => {
+                    Err(error)
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "role request failed");
+                    Ok(())
+                }
+                Ok(()) => Ok(()),
             }
         });
     };
     drop(listener);
-    let joined = async {
-        while let Some(result) = connections.join_next().await {
-            result?;
+    let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    local_stop.send_replace(Some(cutoff));
+    app.close_permission_admission();
+    // A missed shutdown deadline is a fault, never permission to drop an owner.
+    while let Some(joined) = connections.join_next().await {
+        if serving.is_ok() {
+            serving = joined
+                .context("role connection failed during shutdown")
+                .and_then(|r| r);
+            if serving.is_ok() && tokio::time::Instant::now() >= cutoff {
+                serving = Err(anyhow::anyhow!(
+                    "role connections did not close before the deadline"
+                ));
+            }
         }
-        Ok::<_, anyhow::Error>(())
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(5), joined)
-        .await
-        .map_err(|_| anyhow::anyhow!("role connections did not close before the deadline"))??;
-    serving
+    }
+    serving?;
+    anyhow::ensure!(
+        first_frame_admission.available_permits() == max_first_frame_connections
+            && app.permission_sessions.available_permits()
+                == crate::operations::MAX_PERMISSION_SESSIONS,
+        "Role connection ownership unresolved"
+    );
+    Ok(())
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("Role worker or permission settlement could not be confirmed")]
+struct RoleFailure;
 
 async fn handle(
     stream: UnixStream,
     app: Application,
-    mut stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<Option<tokio::time::Instant>>,
     first_frame_deadline: std::time::Duration,
     first_frame_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
     let peer = RolePeer::from_stream(&stream)?;
-    let peer_pid = peer.pid();
     let connection_nonce = uuid::Uuid::new_v4().to_string();
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
@@ -371,7 +386,7 @@ async fn handle(
             tokio::select! {
                 biased;
                 changed = stop.changed() => {
-                    if changed.is_err() || *stop.borrow() {
+                    if changed.is_err() || stop.borrow().is_some() {
                         return Ok(())
                     }
                 }
@@ -380,8 +395,75 @@ async fn handle(
         }
     };
     first_frame_result.map_err(|_| anyhow::anyhow!("role first-frame deadline expired"))??;
-    drop(first_frame_permit);
     let request = RoleRequest::decode_frame(line.as_bytes())?;
+    if matches!(request.operation, RoleOperation::PermissionRequest { .. }) {
+        if !line.ends_with('\n') || !reader.buffer().is_empty() {
+            bail!("role IPC accepts exactly one newline-framed request per connection")
+        }
+        let owner = match crate::operations::PermissionOwner::admit(&app, started) {
+            Ok(owner) => owner,
+            Err(_) => {
+                let mut frame = serde_json::to_vec(&RoleResponse {
+                    ok: false,
+                    result: serde_json::Value::Null,
+                    error: Some(
+                        "Permission connection capacity unavailable. No decision was made.".into(),
+                    ),
+                })?;
+                frame.push(b'\n');
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => return Ok(()),
+                    result = tokio::time::timeout(first_frame_deadline, writer.write_all(&frame)) => result??,
+                }
+                return Ok(());
+            }
+        };
+        drop(first_frame_permit);
+        return permission_connection(
+            &owner,
+            request,
+            peer,
+            connection_nonce,
+            reader,
+            writer,
+            stop,
+        )
+        .await;
+    }
+    drop(first_frame_permit);
+    let waiting = matches!(request.operation, RoleOperation::WaitForManagerNotice);
+    let ordinary = ordinary_request(
+        &app,
+        request,
+        peer,
+        connection_nonce,
+        &mut reader,
+        &mut writer,
+    );
+    tokio::pin!(ordinary);
+    tokio::select! {
+        biased;
+        _ = stop.changed() => {
+            if waiting {
+                return Ok(());
+            }
+            let cutoff = (*stop.borrow()).context(RoleFailure)?;
+            tokio::time::timeout_at(cutoff, ordinary).await.context(RoleFailure)?
+        }
+        result = &mut ordinary => result,
+    }
+}
+
+async fn ordinary_request(
+    app: &Application,
+    request: RoleRequest,
+    peer: RolePeer,
+    connection_nonce: String,
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+) -> Result<()> {
+    let peer_pid = peer.pid();
     // Check before looking up a credential, including AGY's connection-bound exchange.
     let gate = app.supervisor.clone();
     let source = peer.clone();
@@ -394,7 +476,6 @@ async fn handle(
     })
     .await??;
     let waiting = matches!(request.operation, RoleOperation::WaitForManagerNotice);
-    let approval = matches!(request.operation, RoleOperation::PermissionRequest { .. });
     let operation_kind = match &request.operation {
         RoleOperation::Context => "context",
         RoleOperation::ContextRole => "context_role",
@@ -427,20 +508,11 @@ async fn handle(
         )?;
         bail!("role IPC accepts exactly one newline-framed request per connection")
     }
-    let dispatch = dispatch(request, &app, peer, &connection_nonce);
+    let dispatch = dispatch(request, app, peer, &connection_nonce);
     tokio::pin!(dispatch);
     let mut trailing = [0_u8; 1];
     let dispatched = tokio::select! {
         biased;
-        _ = async { let _ = stop.wait_for(|stopping| *stopping).await; }, if waiting || approval => {
-            if approval {
-                let nonce = connection_nonce.clone();
-                response_store(&app, move |store| {
-                    crate::permissions::expire_connection(store, &nonce, "Service stopped during approval")
-                }).await?;
-            }
-            return Ok(());
-        }
         read = reader.read(&mut trailing) => {
             let (reason, message) = match read {
                 // A terminal keystroke can win the bridge's select and drop its wait.
@@ -496,14 +568,286 @@ async fn handle(
         }
     };
     send_response(
-        &app,
-        &mut writer,
+        app,
+        writer,
         &connection_nonce,
         waiting,
         response,
         attribution,
     )
     .await
+}
+
+async fn permission_connection(
+    owner: &crate::operations::PermissionOwner<'_>,
+    request: RoleRequest,
+    peer: RolePeer,
+    nonce: String,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    mut stop: watch::Receiver<Option<tokio::time::Instant>>,
+) -> Result<()> {
+    let mut trailing = [0; 1];
+    let loss = async {
+        tokio::select! {
+            _ = stop.changed() => {}
+            _ = owner.app.permission_closed() => {}
+            _ = reader.read(&mut trailing) => {}
+            _ = tokio::time::sleep_until(owner.call.transport.into()) => {}
+        }
+    };
+    tokio::pin!(loss);
+    let process = permission_frame(owner, request, peer, nonce);
+    tokio::pin!(process);
+    let result = tokio::select! {
+        biased;
+        _ = &mut loss => {
+            owner.call.cancel();
+            process.await
+        }
+        _ = owner.call.cancelled() => {
+            owner.call.cancel();
+            process.await
+        }
+        result = &mut process => result,
+    };
+    let fatal = result.as_ref().is_err_and(|error| {
+        error.is::<RoleFailure>()
+            || error.is::<tokio::task::JoinError>()
+            || error.is::<tokio::sync::AcquireError>()
+    });
+    let mut flushed = None;
+    if let Ok((frame, behavior)) = result {
+        if owner.call.current() {
+            let write = async {
+                writer.write_all(&frame).await?;
+                writer.flush().await
+            };
+            tokio::select! {
+                biased;
+                _ = &mut loss => owner.call.cancel(),
+                result = write => {
+                    if result.is_ok() {
+                        flushed = behavior;
+                    } else {
+                        owner.call.cancel();
+                    }
+                }
+            }
+        }
+    }
+    owner.settle(flushed).await.map_err(|_| RoleFailure)?;
+    anyhow::ensure!(!fatal, RoleFailure);
+    Ok(())
+}
+
+async fn permission_frame(
+    owner: &crate::operations::PermissionOwner<'_>,
+    request: RoleRequest,
+    peer: RolePeer,
+    nonce: String,
+) -> Result<(Vec<u8>, Option<&'static str>)> {
+    let response = match dispatch_permission(owner, request, peer, nonce).await {
+        Ok(result) => RoleResponse {
+            ok: true,
+            result,
+            error: None,
+        },
+        Err(error)
+            if error.is::<tokio::task::JoinError>() || error.is::<tokio::sync::AcquireError>() =>
+        {
+            return Err(RoleFailure.into());
+        }
+        Err(_) => {
+            owner
+                .work(None, |app| {
+                    if app
+                        .diagnostics
+                        .record(
+                            "warn",
+                            "role.ipc.rejected",
+                            "task_cli",
+                            "rejected",
+                            None,
+                            serde_json::json!({"operation_kind":"permission_request"}),
+                        )
+                        .is_err()
+                    {
+                        let _ = crate::diagnostics::write_degraded_marker(
+                            app.diagnostics.root(),
+                            "role IPC rejection log failed",
+                        );
+                    }
+                    Ok(())
+                })
+                .await?;
+            RoleResponse {
+                ok: false,
+                result: serde_json::Value::Null,
+                error: Some(
+                    "Permission response unavailable. Check the request before continuing.".into(),
+                ),
+            }
+        }
+    };
+    let behavior = response.result["hookSpecificOutput"]["decision"]["behavior"].as_str();
+    let reserved = owner.call.reservation().filter(|_| response.ok);
+    if reserved.is_some() || behavior == Some("allow") {
+        anyhow::ensure!(behavior == reserved, RoleFailure);
+    }
+    let mut frame = serde_json::to_vec(&response)?;
+    frame.push(b'\n');
+    Ok((frame, reserved))
+}
+
+async fn dispatch_permission(
+    owner: &crate::operations::PermissionOwner<'_>,
+    mut request: RoleRequest,
+    peer: RolePeer,
+    nonce: String,
+) -> Result<serde_json::Value> {
+    let source = peer.clone();
+    owner
+        .work(Some(Stage::RoleSourcePermit), move |app| {
+            app.supervisor.check_chat_role_source(&source)
+        })
+        .await?;
+    let agy = request
+        .credential
+        .strip_prefix("agy-role-")
+        .map(str::to_owned);
+    if let Some(session) = agy.clone() {
+        uuid::Uuid::parse_str(&session)?;
+        let source = peer.clone();
+        request.credential = owner
+            .work(None, move |app| {
+                app.supervisor
+                    .agy_role_credential(&session, source, app.executable_path())
+            })
+            .await?;
+    }
+    let credential = request.credential.clone();
+    let initial = owner
+        .work(None, move |app| app.store.execution_context(&credential))
+        .await?;
+    let (session, generation, _, _) = role_invocation(&initial);
+    permission_attachment(owner, session, generation).await?;
+    let credential = request.credential.clone();
+    let (context, provenance) = owner
+        .work(Some(Stage::RolePeerPermit), move |app| {
+            validate_attached_peer(app, &initial, &credential, peer, false)
+        })
+        .await?;
+    let RoleRequest {
+        credential,
+        operation,
+    } = request;
+    let (actor, payload, hook) = owner
+        .work(None, move |app| {
+            {
+                let attempt = history_scope(&context).2;
+                let db = app.store.lock()?;
+                if crate::workspace::setup::has_private_files(&db, attempt)? {
+                    crate::workspace::setup::exclusions(&db, attempt)?
+                        .check_value(&serde_json::to_value(&operation)?)?;
+                }
+            }
+            let provider = match &context {
+                ExecutionContext::Trip(c) => c.provider,
+                ExecutionContext::SingleAgent(c) => c.provider,
+            };
+            if provider == crate::domain::Provider::Agy {
+                if agy.as_deref() != Some(role_invocation(&context).0) {
+                    bail!("AGY requires a managed role connection")
+                }
+                bail!("AGY accepts only native hook and scoped MCP operations")
+            }
+            let RoleOperation::PermissionRequest { envelope } = operation else {
+                bail!("Permission connection required")
+            };
+            if envelope.payload["hook_event_name"] != "PermissionRequest" {
+                bail!("permission bridge accepts only PermissionRequest hook events")
+            }
+            use crate::permissions::PermissionActor;
+            let (receipt, actor) = match context {
+                ExecutionContext::Trip(context) => (
+                    app.store
+                        .save_hook_event(&context, &envelope, &provenance)?,
+                    PermissionActor::from(&context),
+                ),
+                ExecutionContext::SingleAgent(context) => (
+                    app.store
+                        .save_single_agent_hook_event(&context, &envelope, &provenance)?,
+                    PermissionActor::single_agent(&app.store, &context)?,
+                ),
+            };
+            let hook = receipt["hook_event_id"]
+                .as_str()
+                .context("Missing saved permission hook")?;
+            Ok((actor, envelope.payload, hook.to_owned()))
+        })
+        .await?;
+    owner
+        .request(actor, credential, payload, nonce, Some(hook))
+        .await
+}
+
+// Keep Supervisor's attachment predicates and cadence, but join the boot
+// and Store lookups separately so no worker is borrowed over a poll sleep.
+async fn permission_attachment(
+    owner: &crate::operations::PermissionOwner<'_>,
+    session: &str,
+    generation: &str,
+) -> Result<()> {
+    let mut boot = None;
+    let mut deadline = None;
+    loop {
+        let (session, generation) = (session.to_owned(), generation.to_owned());
+        let waiting = deadline.is_some();
+        let spawning = owner
+            .work(None, move |app| {
+                let attached = || {
+                    app.supervisor
+                        .attachment_generation_matches(&session, &generation)
+                };
+                match attached()? {
+                    Some(true) => return Ok(None),
+                    Some(false) => bail!("Session attached to a different role generation"),
+                    None => {}
+                }
+                let boot = match boot {
+                    Some(boot) => boot,
+                    None => crate::supervisor::system_boot_identity()?,
+                };
+                if app
+                    .store
+                    .session_is_spawning_for_attachment(&session, &generation, &boot)?
+                {
+                    return Ok(Some(boot));
+                }
+                if waiting && attached()? != Some(true) {
+                    bail!("Session stopped awaiting same-generation supervisor attachment")
+                }
+                Ok(None)
+            })
+            .await?;
+        let Some(identity) = spawning else {
+            return Ok(());
+        };
+        boot = Some(identity);
+        let Some(until) = deadline else {
+            deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            continue;
+        };
+        if std::time::Instant::now() >= until {
+            bail!("Session timed out awaiting same-generation supervisor attachment")
+        }
+        tokio::select! {
+            biased;
+            _ = owner.call.cancelled() => bail!("Permission connection ended"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+        }
+    }
 }
 
 fn cancelled_wait(waiting: bool, error: &std::io::Error) -> bool {
@@ -778,6 +1122,53 @@ fn role_invocation(context: &ExecutionContext) -> (&str, &str, &str, &str) {
     }
 }
 
+fn validate_attached_peer(
+    app: &Application,
+    initial: &ExecutionContext,
+    credential: &str,
+    peer: RolePeer,
+    manager_notice: bool,
+) -> Result<(ExecutionContext, RolePeerProvenance)> {
+    let context = match initial {
+        ExecutionContext::Trip(_) => ExecutionContext::Trip(app.store.role_context(credential)?),
+        ExecutionContext::SingleAgent(_) => {
+            let context = app.store.execution_context(credential)?;
+            if !matches!(&context, ExecutionContext::SingleAgent(_)) {
+                bail!("role credential changed execution branch during supervisor attachment")
+            }
+            context
+        }
+    };
+    let invocation = role_invocation(&context);
+    if invocation != role_invocation(initial) {
+        bail!("role credential changed session, generation, or invocation during supervisor attachment")
+    }
+    let provenance = app
+        .supervisor
+        .validate_role_peer(invocation.0, invocation.1, peer)?;
+    match &context {
+        ExecutionContext::Trip(role) if role.provider == crate::domain::Provider::Codex => {
+            let connection = app.store.lock()?;
+            crate::store::require_codex_trip_peer(
+                &connection,
+                invocation.0,
+                &role.role.to_string(),
+                &provenance,
+                None,
+            )?;
+            if manager_notice
+                && (role.role != crate::domain::RoleKind::Manager
+                    || !crate::store::interactive_codex_manager(&connection, &role.session_id)?)
+            {
+                bail!("Manager notices require an interactive Codex TRIP Manager")
+            }
+        }
+        _ if manager_notice => bail!("Manager notices require a Codex TRIP role"),
+        _ => {}
+    }
+    Ok((context, provenance))
+}
+
 async fn validate_request_peer(
     app: &Application,
     credential: &str,
@@ -786,7 +1177,8 @@ async fn validate_request_peer(
     attended_tool: Option<String>,
     manager_notice: bool,
 ) -> Result<(ExecutionContext, RolePeerProvenance)> {
-    let initial = app.store.execution_context(credential)?;
+    let lookup = credential.to_owned();
+    let initial = response_store(app, move |store| store.execution_context(&lookup)).await?;
     let (session_id, generation_id, _, _) = role_invocation(&initial);
     app.supervisor
         .await_role_attachment(session_id, generation_id)
@@ -801,46 +1193,23 @@ async fn validate_request_peer(
     tokio::task::spawn_blocking(move || {
         // A disconnected client can drop the waiter while peer inventory runs.
         let _permit = permit;
-        let context = match &initial {
-            ExecutionContext::Trip(_) => {
-                ExecutionContext::Trip(app.store.role_context(&credential)?)
-            }
-            ExecutionContext::SingleAgent(_) => {
-                let context = app.store.execution_context(&credential)?;
-                if !matches!(&context, ExecutionContext::SingleAgent(_)) {
-                    bail!("role credential changed execution branch during supervisor attachment")
-                }
-                context
-            }
-        };
+        let (context, provenance) =
+            validate_attached_peer(&app, &initial, &credential, peer, manager_notice)?;
         let invocation = role_invocation(&context);
-        if invocation != role_invocation(&initial) {
-            bail!("role credential changed session, generation, or invocation during supervisor attachment")
-        }
-        let provenance = app
-            .supervisor
-            .validate_role_peer(invocation.0, invocation.1, peer)?;
-        match &context {
-            ExecutionContext::Trip(role) if role.provider == crate::domain::Provider::Codex => {
-                let connection = app.store.lock()?;
-                crate::store::require_codex_trip_peer(
-                    &connection, invocation.0, &role.role.to_string(), &provenance, None,
-                )?;
-                if manager_notice
-                    && (role.role != crate::domain::RoleKind::Manager
-                        || !crate::store::interactive_codex_manager(&connection, &role.session_id)?)
-                {
-                    bail!("Manager notices require an interactive Codex TRIP Manager")
-                }
-            }
-            _ if manager_notice => bail!("Manager notices require a Codex TRIP role"),
-            _ => {}
-        }
         if let Some(catalog) = catalog {
-            app.supervisor.record_role_tool_inventory((invocation.0, invocation.1, invocation.3), &provenance, app.executable_path(), &catalog)?;
+            app.supervisor.record_role_tool_inventory(
+                (invocation.0, invocation.1, invocation.3),
+                &provenance,
+                app.executable_path(),
+                &catalog,
+            )?;
         }
         if let Some(tool) = attended_tool {
-            app.supervisor.require_returned_role_helper((invocation.0, invocation.1, invocation.3), &provenance, &tool)?;
+            app.supervisor.require_returned_role_helper(
+                (invocation.0, invocation.1, invocation.3),
+                &provenance,
+                &tool,
+            )?;
         }
         Ok((context, provenance))
     })
@@ -857,7 +1226,6 @@ async fn dispatch_single_agent(
     app: &Application,
     context: crate::domain::SingleAgentContext,
     provenance: RolePeerProvenance,
-    connection_nonce: &str,
 ) -> Result<serde_json::Value> {
     match request.operation {
         RoleOperation::McpToolsListed | RoleOperation::AgyToolsListed { .. } => Ok(serde_json::Value::Null),
@@ -875,25 +1243,7 @@ async fn dispatch_single_agent(
             app.store
                 .save_single_agent_hook_event(&context, &envelope, &provenance)
         }
-        RoleOperation::PermissionRequest { envelope } => {
-            if envelope
-                .payload
-                .get("hook_event_name")
-                .and_then(serde_json::Value::as_str)
-                != Some("PermissionRequest")
-            {
-                bail!("permission bridge accepts only PermissionRequest hook events")
-            }
-            app.store
-                .save_single_agent_hook_event(&context, &envelope, &provenance)?;
-            app.permission_request(
-                &crate::permissions::PermissionActor::single_agent(&app.store, &context)?,
-                &request.credential,
-                &envelope.payload,
-                connection_nonce,
-            )
-            .await
-        }
+        RoleOperation::PermissionRequest { .. } => bail!("permission connection required"),
         _ => bail!("A Single agent can only read its context, report its result and send its native hooks and permission requests through the role channel"),
     }
 }
@@ -1207,7 +1557,7 @@ async fn dispatch(
     let context = match context {
         ExecutionContext::Trip(context) => context,
         ExecutionContext::SingleAgent(context) => {
-            return dispatch_single_agent(request, app, context, provenance, connection_nonce)
+            return dispatch_single_agent(request, app, context, provenance)
                 .await
                 .map(DispatchResult::plain);
         }
@@ -1272,25 +1622,7 @@ async fn dispatch(
         RoleOperation::Hook { envelope } => {
             app.store.save_hook_event(&context, &envelope, &provenance)
         }
-        RoleOperation::PermissionRequest { envelope } => {
-            if envelope
-                .payload
-                .get("hook_event_name")
-                .and_then(serde_json::Value::as_str)
-                != Some("PermissionRequest")
-            {
-                bail!("permission bridge accepts only PermissionRequest hook events")
-            }
-            app.store
-                .save_hook_event(&context, &envelope, &provenance)?;
-            app.permission_request(
-                &crate::permissions::PermissionActor::from(&context),
-                &request.credential,
-                &envelope.payload,
-                connection_nonce,
-            )
-            .await
-        }
+        RoleOperation::PermissionRequest { .. } => bail!("permission connection required"),
         RoleOperation::ProposeTransition {
             operation_id,
             phase,

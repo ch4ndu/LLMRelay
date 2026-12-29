@@ -748,8 +748,16 @@ pub(crate) async fn serve_locked(
     let (failure_tx, mut failure_rx) = watch::channel(None::<String>);
     let control_app = app.clone();
     let control_instance = serde_json::to_value(&record)?;
-    // No listener has started yet, so all shared worker permits are available.
-    let worker_capacity = u32::try_from(app.blocking_operations.available_permits())?;
+    // Capture full capacity before any listener can borrow a permit.
+    let mut worker_capacity = Vec::new();
+    for pool in [
+        app.blocking_operations.as_ref(),
+        app.control_waiters.as_ref(),
+        app.task_stops.as_ref(),
+        app.desktop_state_overflow.as_ref(),
+    ] {
+        worker_capacity.push((pool, u32::try_from(pool.available_permits())?));
+    }
     app.mobile.start();
     let control_tx = shutdown_tx.clone();
     let control_failure = failure_tx.clone();
@@ -952,13 +960,8 @@ pub(crate) async fn serve_locked(
         .await
         .err()
         .map(|error| format!("role listener task failed: {error}"));
-    let control_error = finish_request_workers(
-        control_task,
-        Duration::from_secs(6),
-        &app.blocking_operations,
-        worker_capacity,
-    )
-    .await;
+    let control_error =
+        finish_request_workers(control_task, Duration::from_secs(6), &worker_capacity).await;
 
     // A failed listener can bypass the ordinary drain observation.
     let cleanup = Arc::clone(&app.store.cleanup);
@@ -1011,8 +1014,7 @@ pub(crate) async fn serve_locked(
 async fn finish_request_workers(
     mut control: tokio::task::JoinHandle<()>,
     deadline: Duration,
-    workers: &tokio::sync::Semaphore,
-    capacity: u32,
+    workers: &[(&tokio::sync::Semaphore, u32)],
 ) -> Option<String> {
     // Missing the deadline makes the shutdown unhealthy, but does not transfer
     // ownership of accepted requests to a detached listener.
@@ -1023,8 +1025,13 @@ async fn finish_request_workers(
             (control.await, true)
         }
     };
-    // A cancelled role connection can leave its blocking operation running.
-    if workers.acquire_many(capacity).await.is_err() {
+    // A cancelled waiter can leave a blocking closure running in any pool.
+    // Even if one pool closed, retain ownership through the remaining drains.
+    let mut closed = false;
+    for &(pool, capacity) in workers {
+        closed |= pool.acquire_many(capacity).await.is_err();
+    }
+    if closed {
         return Some("Blocking operation admission closed before workers drained.".into());
     }
     match joined {
@@ -1185,7 +1192,9 @@ fn human_command_error_response(operation_id: &str, error: &anyhow::Error) -> Re
     checked_operation_error_response(
         StatusCode::CONFLICT,
         operation_id,
-        error.is::<crate::trip::TripOutcomeUnknown>() || (refusal.is_some() && !terminal_refusal),
+        error.is::<crate::trip::TripOutcomeUnknown>()
+            || error.is::<crate::permissions::ApprovalOutcomeUnknown>()
+            || (refusal.is_some() && !terminal_refusal),
         terminal_refusal,
         &format!("{error:#}"),
     )
@@ -2356,9 +2365,12 @@ pub(crate) mod web_operation_tests {
     #[tokio::test]
     async fn shutdown_retains_late_control_listener_and_cancelled_workers() {
         let workers = Semaphore::new(1);
+        let stops = Semaphore::new(1);
+        let state = Semaphore::new(1);
+        let pools = [(&workers, 1), (&stops, 1), (&state, 1)];
         let (release, waiting) = tokio::sync::oneshot::channel();
         let control = tokio::spawn(async move { waiting.await.unwrap() });
-        let finish = finish_request_workers(control, Duration::ZERO, &workers, 1);
+        let finish = finish_request_workers(control, Duration::ZERO, &pools);
         tokio::pin!(finish);
         let guard = Duration::from_millis(50);
         assert!(tokio::time::timeout(guard, &mut finish).await.is_err());
@@ -2366,7 +2378,13 @@ pub(crate) mod web_operation_tests {
         let running = workers.try_acquire().unwrap();
         release.send(()).unwrap();
         assert!(tokio::time::timeout(guard, &mut finish).await.is_err());
+        let stop = stops.try_acquire().unwrap();
         drop(running);
+        assert!(tokio::time::timeout(guard, &mut finish).await.is_err());
+        let read = state.try_acquire().unwrap();
+        drop(stop);
+        assert!(tokio::time::timeout(guard, &mut finish).await.is_err());
+        drop(read);
         let error = tokio::time::timeout(Duration::from_secs(2), finish)
             .await
             .unwrap()
@@ -5564,14 +5582,21 @@ updated: 2026-01-01T00:00:00Z
         )
         .unwrap_err();
         assert!(format!("{historical:#}").contains("recovery recording failed"));
-        for error in [current, persisted, historical] {
+        for error in [
+            current,
+            persisted,
+            historical,
+            crate::permissions::ApprovalOutcomeUnknown.into(),
+        ] {
             let response = human_command_error_response("mapper-progress", &error);
+            assert_eq!(response.status(), StatusCode::CONFLICT);
             let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
                 .await
                 .unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["outcome_unknown"], true);
             assert_eq!(body["operation_id"], "mapper-progress");
+            assert!(body.get("terminal_refusal").is_none());
             assert!(body["error"]
                 .as_str()
                 .unwrap()

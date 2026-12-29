@@ -99,13 +99,348 @@ pub struct Application {
     pub(crate) rework_turns: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
     permission_boot_id: Arc<String>,
     permission_notify: Arc<tokio::sync::Notify>,
+    permission_order: Arc<PermissionOrder>,
+    pub(crate) permission_sessions: Arc<tokio::sync::Semaphore>,
     pub(crate) blocking_operations: Arc<tokio::sync::Semaphore>,
+    pub(crate) control_waiters: Arc<tokio::sync::Semaphore>,
+    pub(crate) task_stops: Arc<tokio::sync::Semaphore>,
+    pub(crate) desktop_state_overflow: Arc<tokio::sync::Semaphore>,
     cmux_host_ancestry: Option<Arc<crate::supervisor::CmuxHostAncestry>>,
     synthetic_dispatch_for_tests: bool,
     /// Set once this boot's first observation pass has discarded earlier candidates.
     attention_baseline_reset: Arc<AtomicBool>,
     attention_failure_reported: Arc<Mutex<Option<String>>>,
     schedule_clocks: Arc<Mutex<HashMap<String, ScheduleClock>>>,
+}
+
+pub(crate) const MAX_PERMISSION_SESSIONS: usize = 64;
+
+#[derive(Default)]
+struct PermissionOrder {
+    state: Mutex<PermissionQueue>,
+    changed: tokio::sync::Notify,
+}
+
+impl PermissionOrder {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PermissionQueue> {
+        self.state.lock().unwrap_or_else(|poisoned| {
+            let mut state = poisoned.into_inner();
+            state.closed = true;
+            self.changed.notify_waiters();
+            state
+        })
+    }
+}
+
+#[derive(Default)]
+struct PermissionQueue {
+    closed: bool,
+    stops: usize,
+    ready: std::collections::VecDeque<Arc<()>>,
+}
+
+// The head stays in place through worker exit. A session can queue only its
+// current phase. Waiting human commands also own a control_waiters slot.
+pub(crate) struct PermissionTurn {
+    order: Arc<PermissionOrder>,
+    id: Arc<()>,
+}
+
+impl Drop for PermissionTurn {
+    fn drop(&mut self) {
+        let mut state = self.order.lock();
+        let head = state
+            .ready
+            .front()
+            .is_some_and(|id| Arc::ptr_eq(id, &self.id));
+        state.ready.retain(|id| !Arc::ptr_eq(id, &self.id));
+        drop(state);
+        if head {
+            self.order.changed.notify_waiters();
+        }
+    }
+}
+
+pub(crate) struct StopIntent(Arc<PermissionOrder>);
+
+impl Drop for StopIntent {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.stops -= 1;
+        if state.stops == 0 {
+            drop(state);
+            self.0.changed.notify_waiters();
+        }
+    }
+}
+
+impl Application {
+    pub(crate) fn task_stop_intent(&self) -> Arc<StopIntent> {
+        let order = &self.permission_order;
+        let mut state = order.lock();
+        state.stops += 1;
+        if state.stops == 1 {
+            drop(state);
+            order.changed.notify_waiters();
+        }
+        Arc::new(StopIntent(order.clone()))
+    }
+
+    pub(crate) fn close_permission_admission(&self) {
+        self.permission_order.lock().closed = true;
+        self.permission_order.changed.notify_waiters();
+        self.permission_notify.notify_waiters();
+    }
+
+    pub(crate) async fn permission_closed(&self) {
+        loop {
+            let changed = self.permission_order.changed.notified();
+            if self.permission_order.lock().closed {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) async fn permission_turn(
+        &self,
+        human: bool,
+        current: impl Fn() -> bool,
+    ) -> Result<Option<(tokio::sync::OwnedSemaphorePermit, PermissionTurn)>> {
+        let order = &self.permission_order;
+        let id = Arc::new(());
+        let turn = || PermissionTurn {
+            order: order.clone(),
+            id: id.clone(),
+        };
+        let available =
+            |state: &PermissionQueue| !state.closed && state.stops == 0 && state.ready.is_empty();
+        let _waiting = if human {
+            let idle = available(&order.lock());
+            if idle {
+                if let Ok(permit) = self.blocking_operations.clone().try_acquire_owned() {
+                    let mut state = order.lock();
+                    if current() && available(&state) {
+                        state.ready.push_back(id.clone());
+                        return Ok(Some((permit, turn())));
+                    }
+                }
+            }
+            match self.control_waiters.try_acquire() {
+                Ok(slot) => Some(slot),
+                Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(None),
+                Err(tokio::sync::TryAcquireError::Closed) => {
+                    bail!("Permission admission ended. Check the outcome before continuing.")
+                }
+            }
+        } else {
+            None
+        };
+        order.lock().ready.push_back(id.clone());
+        let turn = turn();
+        let eligible = || -> Result<bool> {
+            let state = order.lock();
+            if state.closed || !current() {
+                bail!("Permission admission ended. Check the outcome before continuing.")
+            }
+            Ok(state.stops == 0
+                && state
+                    .ready
+                    .front()
+                    .is_some_and(|head| Arc::ptr_eq(head, &id)))
+        };
+        loop {
+            let changed = order.changed.notified();
+            if !eligible()? {
+                changed.await;
+                continue;
+            }
+            tokio::select! {
+                _ = changed => continue,
+                permit = self.blocking_operations.clone().acquire_owned() => {
+                    let permit = permit.context("blocking operation admission is unavailable")?;
+                    // Final claim and Stop registration are ordered by the same lock.
+                    if eligible()? {
+                        return Ok(Some((permit, turn)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct PermissionOwner<'a> {
+    pub(crate) app: &'a Application,
+    pub(crate) call: Arc<crate::permissions::PermissionCall>,
+    owners: &'a crate::permissions::PermissionOwners,
+}
+
+impl Drop for PermissionOwner<'_> {
+    fn drop(&mut self) {
+        self.call.cancel();
+        self.owners.remove(&self.call);
+    }
+}
+
+impl<'a> PermissionOwner<'a> {
+    pub(crate) fn admit(app: &'a Application, started: std::time::Instant) -> Result<Self> {
+        let lifetime = app
+            .permission_sessions
+            .clone()
+            .try_acquire_owned()
+            .context("Permission connection capacity unavailable. No decision was made.")?;
+        let owners = app
+            .store
+            .permission_owners
+            .as_deref()
+            .context("Permission ownership unavailable")?;
+        let call = Arc::new(crate::permissions::PermissionCall::new(
+            lifetime,
+            started,
+            app.draining.clone(),
+        ));
+        owners.register(&call)?;
+        Ok(Self { app, call, owners })
+    }
+
+    pub(crate) async fn work<T: Send + 'static>(
+        &self,
+        stage: Option<crate::diagnostics::baseline::Stage>,
+        work: impl FnOnce(&Application) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.run(false, stage, move |app, _| work(app)).await
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        phase: bool,
+        stage: Option<crate::diagnostics::baseline::Stage>,
+        work: impl FnOnce(&Application, &crate::permissions::PermissionCall) -> Result<T>
+            + Send
+            + 'static,
+    ) -> Result<T> {
+        let app = self.app;
+        let admission = async {
+            if phase {
+                let (permit, turn) = app
+                    .permission_turn(false, || self.call.current())
+                    .await?
+                    .context("Permission admission failed")?;
+                Ok::<_, anyhow::Error>((permit, Some(turn)))
+            } else {
+                let timer = stage.map(|stage| stage.start());
+                let permit = app.blocking_operations.clone().acquire_owned().await;
+                let permit = match timer {
+                    Some(timer) => timer.result(permit)?,
+                    None => permit?,
+                };
+                Ok((permit, None))
+            }
+        };
+        let capacity = tokio::select! {
+            biased;
+            _ = self.call.cancelled() => bail!("Permission connection ended"),
+            _ = app.permission_closed() => bail!("Permission admission closed"),
+            result = admission => result?,
+        };
+        self.call.start_phase()?;
+        let app = app.clone();
+        let call = self.call.clone();
+        // Only admission is cancellable. The socket owner joins even after loss.
+        tokio::task::spawn_blocking(move || {
+            let _capacity = capacity;
+            anyhow::ensure!(call.current(), "Permission connection ended");
+            work(&app, &call)
+        })
+        .await?
+    }
+
+    pub(crate) async fn settle(&self, flushed: Option<&'static str>) -> Result<()> {
+        if self.call.needs_settlement() {
+            let permit = self.app.blocking_operations.clone().acquire_owned().await?;
+            let store = self.app.store.clone();
+            let call = self.call.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                call.settle(&store, flushed)
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn request(
+        &self,
+        context: crate::permissions::PermissionActor,
+        credential: String,
+        payload: serde_json::Value,
+        nonce: String,
+        hook: Option<String>,
+    ) -> Result<serde_json::Value> {
+        use crate::permissions::{self, BridgeStart, SavedPermissionHook};
+        let actor = Arc::new((context, credential, nonce));
+        let initial = actor.clone();
+        let start = self
+            .run(true, None, move |app, call| {
+                let (context, credential, nonce) = &*initial;
+                permissions::begin_permission(
+                    &app.store,
+                    context,
+                    &payload,
+                    app.service_boot_id(),
+                    nonce,
+                    hook.as_deref()
+                        .map(|id| SavedPermissionHook { id, credential }),
+                    Some(call),
+                )
+            })
+            .await?;
+        let request_id = match start {
+            BridgeStart::Immediate(response) => return Ok(response),
+            BridgeStart::Pending { request_id } => request_id,
+        };
+        loop {
+            let id = request_id.clone();
+            let native = self
+                .run(true, None, move |app, call| {
+                    permissions::native_response(&app.store, &id, Some(call))
+                })
+                .await?;
+            if let Some(response) = native {
+                return Ok(response);
+            }
+            let id = request_id.clone();
+            let expected = actor.clone();
+            let ready = self.run(true, None, move |app, call| {
+                let (context, credential, nonce) = &*expected;
+                match app.permission_actor(credential) {
+                    Ok(current) if current == *context => permissions::consume_permission(
+                        &app.store, &id, app.service_boot_id(), nonce, credential, &current, Some(call),
+                    ),
+                    Ok(_) => call.credential_denial(
+                        &app.store,
+                        "role credential context changed before permission response consumption",
+                        "Role authority changed before the permission decision was delivered",
+                    ).map(Some),
+                    Err(_) => call.credential_denial(
+                        &app.store,
+                        "role credential was revoked or became stale before permission response consumption",
+                        "Role authority is no longer current; no action was authorized",
+                    ).map(Some),
+                }
+            }).await?;
+            if let Some(response) = ready {
+                return Ok(response);
+            }
+            tokio::select! {
+                biased;
+                _ = self.call.cancelled() => bail!("Permission connection ended"),
+                _ = self.app.permission_closed() => bail!("Permission admission closed"),
+                _ = self.app.permission_notify.notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+            }
+        }
+    }
 }
 
 pub(crate) struct ScheduleClock {
@@ -211,6 +546,7 @@ const REVIEW_CHANGED: &str = "This session changed after review. Refresh and rev
 pub(crate) const ROLE_CONTEXT_OUTPUT_BYTES: usize = 4096;
 const MAX_RESTART_REPLACEMENT_FAILURES: u8 = 3;
 const MAX_BLOCKING_OPERATIONS: usize = 16;
+const MAX_CONTROL_WAITERS: usize = 16;
 const HOST_RESTART_RESUME_NOTICE: &str = "AgentPane restarted while this session was running and interrupted its previous turn. Before repeating any command, edit or report that may already have been in flight, check its actual effect; do not assume it did or did not happen. The task instructions below are unchanged.";
 
 #[derive(Clone, Debug)]
@@ -311,6 +647,7 @@ impl Application {
         let schedule_clocks = Arc::new(Mutex::new(HashMap::new()));
         store.schedule_preparation_clocks = Some(schedule_clocks.clone());
         let permission_boot_id = Arc::new(uuid::Uuid::new_v4().to_string());
+        store.permission_owners = Some(Arc::default());
         crate::permissions::expire_prior_boot(&store, permission_boot_id.as_str())?;
         let hooks = match synthetic_hooks {
             Some(hooks) => hooks,
@@ -359,7 +696,12 @@ impl Application {
             permission_boot_id,
             mobile: Arc::default(),
             permission_notify: Arc::new(tokio::sync::Notify::new()),
+            permission_order: Arc::default(),
+            permission_sessions: Arc::new(tokio::sync::Semaphore::new(MAX_PERMISSION_SESSIONS)),
             blocking_operations: Arc::new(tokio::sync::Semaphore::new(MAX_BLOCKING_OPERATIONS)),
+            control_waiters: Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_WAITERS)),
+            task_stops: Arc::new(tokio::sync::Semaphore::new(1)),
+            desktop_state_overflow: Arc::new(tokio::sync::Semaphore::new(1)),
             cmux_host_ancestry,
             synthetic_dispatch_for_tests,
             attention_baseline_reset: Arc::new(AtomicBool::new(false)),
@@ -630,70 +972,6 @@ impl Application {
         }
     }
 
-    pub async fn permission_request(
-        &self,
-        context: &crate::permissions::PermissionActor,
-        credential: &str,
-        payload: &serde_json::Value,
-        connection_nonce: &str,
-    ) -> Result<serde_json::Value> {
-        match crate::permissions::begin_actor_request(
-            &self.store,
-            context,
-            payload,
-            self.permission_boot_id.as_str(),
-            connection_nonce,
-        )? {
-            crate::permissions::BridgeStart::Immediate(response) => Ok(response),
-            crate::permissions::BridgeStart::Pending { request_id } => loop {
-                if let Some(response) =
-                    crate::permissions::native_resolution_bridge_response(&self.store, &request_id)?
-                {
-                    return Ok(response);
-                }
-                let current_context = match self.permission_actor(credential) {
-                    Ok(current) if current == *context => current,
-                    Ok(_) => {
-                        crate::permissions::reserve_connection_denial(
-                            &self.store,
-                            connection_nonce,
-                            "role credential context changed before permission response consumption",
-                        )?;
-                        return Ok(crate::permissions::provider_response(
-                            false,
-                            Some("Role authority changed before the permission decision was delivered"),
-                        ));
-                    }
-                    Err(_) => {
-                        crate::permissions::reserve_connection_denial(
-                            &self.store,
-                            connection_nonce,
-                            "role credential was revoked or became stale before permission response consumption",
-                        )?;
-                        return Ok(crate::permissions::provider_response(
-                            false,
-                            Some("Role authority is no longer current; no action was authorized"),
-                        ));
-                    }
-                };
-                if let Some(response) = crate::permissions::consume_actor_response(
-                    &self.store,
-                    &request_id,
-                    self.permission_boot_id.as_str(),
-                    connection_nonce,
-                    credential,
-                    &current_context,
-                )? {
-                    return Ok(response);
-                }
-                tokio::select! {
-                    _ = self.permission_notify.notified() => {}
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
-                }
-            },
-        }
-    }
-
     pub fn dispatch_enabled(&self) -> bool {
         self.dispatch_enabled.load(Ordering::SeqCst)
     }
@@ -708,6 +986,7 @@ impl Application {
     }
 
     fn stop_dispatch_for_drain(&self) {
+        self.close_permission_admission();
         self.store.cleanup.stop();
         self.scheduler.folders.stop();
         self.dispatch_enabled.store(false, Ordering::SeqCst);
