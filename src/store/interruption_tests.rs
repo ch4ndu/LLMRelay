@@ -700,6 +700,138 @@ fn writable_guards(db: &Connection) -> Result<String> {
     Ok(sql)
 }
 
+fn guarded_rows(db: &Connection) -> Result<Vec<Vec<rusqlite::types::Value>>> {
+    let mut saved = Vec::new();
+    for sql in [
+        "SELECT * FROM tasks ORDER BY id",
+        "SELECT * FROM task_dependencies ORDER BY task_id,depends_on_task_id",
+        "SELECT * FROM workspace_cleanup ORDER BY task_id",
+        "SELECT * FROM state_revision",
+    ] {
+        let mut statement = db.prepare(sql)?;
+        let columns = statement.column_count();
+        let rows = statement.query_map([], |row| (0..columns).map(|i| row.get(i)).collect())?;
+        for row in rows {
+            saved.push(row?);
+        }
+    }
+    Ok(saved)
+}
+
+fn assert_cleanup_guards_enforced(db: &mut Connection) -> Result<()> {
+    const VERSION: &str =
+        "Cleanup is still in progress. Check cleanup status, then try again after it finishes.";
+    const ADD: &str = "Wait for cleanup to finish before adding this dependency.";
+    const REMOVE: &str = "Wait for cleanup to finish before removing this dependency.";
+    const MOVE: &str = "Wait for cleanup to finish before changing this dependency.";
+    const EDIT: &str = "Wait for cleanup to finish before changing this dependent task.";
+    const REPLACE: &str = "Wait for cleanup to finish before replacing this dependent task.";
+    const DELETE: &str = "Wait for cleanup to finish before deleting this dependent task.";
+
+    let members: (String, String) = db.query_row(
+        "SELECT (SELECT group_concat(task_id,',' ORDER BY task_id) FROM retiring_tasks),
+                (SELECT group_concat(task_id,',' ORDER BY task_id) FROM retiring_dependents)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(members, ("partial,retiring".into(), "dependent".into()));
+    let before = guarded_rows(db)?;
+
+    for (change, refusal) in [
+        ("UPDATE tasks SET version=version+1 WHERE id='retiring'", VERSION),
+        ("INSERT INTO task_dependencies(task_id,depends_on_task_id,created_at) VALUES('free','retiring','now')", ADD),
+        ("DELETE FROM task_dependencies WHERE task_id='dependent'", REMOVE),
+        ("UPDATE task_dependencies SET depends_on_task_id='settled' WHERE task_id='dependent'", MOVE),
+        ("UPDATE task_dependencies SET depends_on_task_id='retiring' WHERE task_id='settled-dependent'", MOVE),
+        ("UPDATE task_dependencies SET task_id='free' WHERE task_id='dependent'", MOVE),
+        ("UPDATE tasks SET title='Changed' WHERE id='dependent'", EDIT),
+        ("UPDATE tasks SET id='renamed' WHERE id='dependent'", EDIT),
+        ("INSERT OR REPLACE INTO tasks(id,project_id,title,lifecycle,created_at,updated_at) VALUES('dependent','p','Changed','draft','now','now')", REPLACE),
+        ("DELETE FROM tasks WHERE id='dependent'", DELETE),
+    ] {
+        let tx = db.transaction()?;
+        let error = tx.execute(change, []).expect_err(change);
+        assert_eq!(error.to_string(), refusal, "{change}");
+        assert_eq!(guarded_rows(&tx)?, before, "{change}");
+
+        // Deferred foreign keys leave the retirement as the only difference.
+        tx.pragma_update(None, "defer_foreign_keys", "ON")?;
+        tx.execute(
+            "UPDATE workspace_cleanup SET state='workspace_cleaned' WHERE task_id='retiring'",
+            [],
+        )?;
+        assert_eq!(tx.execute(change, [])?, 1, "{change}");
+        tx.rollback()?;
+        assert_eq!(guarded_rows(db)?, before, "{change}");
+    }
+
+    for allowed in [
+        "UPDATE tasks SET version=version+1 WHERE id='settled'",
+        "UPDATE tasks SET priority=1 WHERE id='retiring'",
+        "UPDATE tasks SET version=version+1 WHERE id='dependent'",
+        "UPDATE tasks SET title='Changed' WHERE id='settled-dependent'",
+        "UPDATE task_dependencies SET integration_ref='main' WHERE task_id='dependent'",
+        "INSERT INTO task_dependencies(task_id,depends_on_task_id,created_at) VALUES('free','settled','now')",
+        "DELETE FROM task_dependencies WHERE task_id='settled-dependent'",
+        "INSERT OR REPLACE INTO tasks(id,project_id,title,lifecycle,created_at,updated_at) VALUES('dependent','p','Dependent','draft','now','now')",
+        "DELETE FROM tasks WHERE id='free'",
+    ] {
+        let tx = db.transaction()?;
+        assert_eq!(tx.execute(allowed, [])?, 1, "{allowed}");
+        tx.rollback()?;
+    }
+
+    for (invalid, constraint) in [
+        ("INSERT INTO task_dependencies(task_id,depends_on_task_id,created_at) VALUES('free','missing','now')", "FOREIGN KEY constraint failed"),
+        ("DELETE FROM tasks WHERE id='settled-dependent'", "FOREIGN KEY constraint failed"),
+        ("INSERT INTO task_dependencies(task_id,depends_on_task_id,created_at) VALUES('free','free','now')", "CHECK constraint failed"),
+    ] {
+        let error = db.execute(invalid, []).expect_err(invalid).to_string();
+        assert!(error.contains(constraint), "{invalid}: {error}");
+    }
+    assert_eq!(guarded_rows(db)?, before);
+    Ok(())
+}
+
+#[test]
+fn cleanup_guards_refuse_only_changes_that_affect_a_retiring_task() -> Result<()> {
+    let paths = restorepoint_paths();
+    let store = Store::open_service(&paths.database)?;
+    store.lock()?.execute_batch(
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+           VALUES('p','p','/synthetic/repository','repository','base','now','now');
+         INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+           VALUES('retiring','p','Retiring','done','now','now'),
+                 ('partial','p','Partly cleaned','done','now','now'),
+                 ('settled','p','Settled','done','now','now'),
+                 ('retained','p','Retained','done','now','now'),
+                 ('dependent','p','Dependent','draft','now','now'),
+                 ('settled-dependent','p','Settled dependent','draft','now','now'),
+                 ('free','p','Unrelated','draft','now','now');
+         INSERT INTO task_dependencies(task_id,depends_on_task_id,created_at)
+           VALUES('dependent','retiring','now'),('settled-dependent','settled','now');
+         INSERT INTO workspace_cleanup(task_id,state,reason,remaining_count,intent)
+           VALUES('retiring','cleanup_held','pending',0,'intent'),
+                 ('partial','workspace_cleaned','pending',1,'intent'),
+                 ('settled','workspace_cleaned','finished',0,'intent'),
+                 ('retained','workspace_retained','kept',1,NULL);",
+    )?;
+    let guards = writable_guards(&*store.lock()?)?;
+    assert_cleanup_guards_enforced(&mut *store.lock()?)?;
+    drop(store);
+
+    let reopened = Store::open_service(&paths.database)?;
+    let mut admission = reopened.admission_connection()?;
+    assert_eq!(writable_guards(&*reopened.lock()?)?, guards);
+    assert_eq!(writable_guards(&admission)?, guards);
+    assert_cleanup_guards_enforced(&mut *reopened.lock()?)?;
+    assert_cleanup_guards_enforced(&mut admission)?;
+    drop(admission);
+    drop(reopened);
+    std::fs::remove_dir_all(paths.root)?;
+    Ok(())
+}
+
 #[test]
 fn restorepoint_new_current_service_reopens_only_under_its_own_lock() -> Result<()> {
     let paths = restorepoint_paths();
