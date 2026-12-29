@@ -39,6 +39,38 @@ on macOS. It skips the macOS terminal screen replay, release compilation,
 live service installation and the full Rust suite. It cannot issue a release
 receipt.
 
+### Selected test groups
+
+Use the test group helper to run a named set of Rust cases and confirm that
+each one passed. Preview the selection first, then run it.
+
+```sh
+python3 -B scripts/test_groups.py plan check-race
+python3 -B scripts/test_groups.py run check-race
+```
+
+| Selection | Cases |
+| --- | --- |
+| `check-race` | Check observation and final handoff against competing work |
+| `mobile-reconnect` | Phone listener loss, revocation, pairing and recovery of pending actions |
+| `mobile-qualification` | Every library case matched by the `mobile::` and `delivery::` filters |
+| `--target lib --exact <name>...` | Fully qualified cases in `lib`, `contracts` or `runtime` |
+| `--broad` | Every Cargo target and doctest, with the serial cases run alone at the end |
+
+Both commands compile the needed test targets and list their cases. `plan`
+stops before running them. A missing or unexpectedly ignored case, an
+unclear result or a source change during the run fails the command. The
+`--broad` run uses Cargo's exit status for the parallel tests and checks
+named results only for the serial cases.
+
+Each attempt keeps its output, inputs and timings in a new folder under
+`.local/test-groups/`. The helper also reports tests added or removed since
+the previous local listing. These differences do not fail the run. Groups
+and the serial cases are defined in `scripts/test_groups.json`.
+
+A passing group is development evidence. It cannot replace full verification
+or issue a package receipt.
+
 ### Mac task status, role selection, background reads and alerts
 
 Run these offline checks from the repository root on macOS after changing

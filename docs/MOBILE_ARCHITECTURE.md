@@ -206,3 +206,9 @@ fail before any offer or credential is sent. Exercise camera denial and
 manual pairing, local network denial, unselected projects, sleep and
 resume, concurrent Mac decisions, stale confirmations, revoke and restart.
 Verify provider receipt separately from workflow acceptance.
+
+During development, use `python3 -B scripts/test_groups.py run mobile-reconnect`
+for the Mac-side listener, pairing and recovery cases. The `mobile-qualification`
+group selects the same library cases as the command above and runs the slow
+cleanup case alone. See [selected test groups](BUILDING.md#selected-test-groups).
+Neither group covers the phone checks or issues a package receipt.

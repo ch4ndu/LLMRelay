@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "serial": [
+    {"target": "lib", "name": "task_cli::tests::agy_explorer_first_index_includes_lesson_cursor"},
+    {"target": "lib", "name": "task_cli::tests::lesson_page_survives_unrelated_writes_but_rejects_task_changes"},
+    {"target": "lib", "name": "task_cli::tests::lesson_receipt_tracks_the_flushed_frame_and_leaves_failed_delivery_unknown"},
+    {"target": "contracts", "name": "trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair"},
+    {"target": "contracts", "name": "single_agent_lesson_requires_the_accepted_authorized_rerun"},
+    {"target": "contracts", "name": "single_agent_delivered_lesson_recalls_only_the_accepted_rerun"},
+    {"target": "lib", "name": "delivery::tests::cleanup_discard_and_merged_history_survive_restore", "platform": "Darwin"},
+    {"target": "lib", "name": "service::reset_tests::workspace_cleanup_holds_an_open_file_at_review_and_unlink", "platform": "Darwin"},
+    {"target": "contracts", "name": "cleanup_ended_copy_rechecks_extras_and_reconciles_restore", "platform": "Darwin"}
+  ],
+  "groups": {
+    "check-race": {
+      "description": "Check observation and final handoff against competing work",
+      "members": [
+        {"target": "lib", "name": "checks::tests::observed_check_loses_to_exact_competing_work_at_each_window"},
+        {"target": "lib", "name": "checks::tests::marker_and_final_handoff_recheck_selected_authority"}
+      ]
+    },
+    "mobile-reconnect": {
+      "description": "Phone listener loss, revocation, pairing and recovery of pending actions",
+      "modules": [
+        {
+          "target": "lib",
+          "prefix": "mobile::access::",
+          "required": [
+            "mobile::access::disable_releases_control_while_shutdown_waits_for_the_listener",
+            "mobile::access::last_listener_loss_revokes_the_device_and_invalidates_pending_pairing",
+            "mobile::access::enrollment_is_single_use_and_revocation_fences_prior_admissions"
+          ]
+        },
+        {
+          "target": "lib",
+          "prefix": "mobile::network::",
+          "required": [
+            "mobile::network::tests::peer_must_be_a_distinct_host_on_the_selected_link",
+            "mobile::network::tests::loss_of_lan_does_not_restore_a_removed_listener_or_drop_a_valid_tunnel",
+            "mobile::network::tests::tunnel_requires_the_selected_phone_interface_and_kernel_source",
+            "mobile::network::tests::tunnel_configuration_rejects_lan_public_and_self"
+          ]
+        }
+      ],
+      "members": [
+        {"target": "lib", "name": "mobile::companion_tests::pending_worker_blocks_quiescence_and_revocation_prevents_handoff"},
+        {"target": "lib", "name": "mobile::companion_tests::companion_status_requires_exact_key_and_separate_grant"},
+        {"target": "lib", "name": "mobile::delivery::delivery_tests::exact_receipt_guards_handoff_and_lost_reply_replays_without_a_review"},
+        {"target": "lib", "name": "mobile::delivery::delivery_tests::prior_boot_requires_complete_history_and_reservations_survive_renames"},
+        {"target": "lib", "name": "mobile::delivery::delivery_tests::old_missing_plan_proves_nondelivery_only_for_guarded_input_after_restart"},
+        {"target": "lib", "name": "mobile::transport::tests::pair_example_echoes_the_tunnel_and_rejects_null"},
+        {"target": "lib", "name": "mobile::transport::tests::shared_page_and_failure_examples_keep_scope_and_unknown_states"},
+        {"target": "lib", "name": "mobile::tests::guidance_replay_edit_conflict_and_ledger_are_bound_to_the_grant"},
+        {"target": "lib", "name": "mobile::tests::structured_phone_answer_needs_the_original_turn_and_explicit_ack"},
+        {"target": "lib", "name": "operations::context_delivery::tests::phone_claim_stays_private_until_submitted_and_precedes_older_messages"}
+      ]
+    },
+    "mobile-qualification": {
+      "description": "Every library case matched by the documented mobile:: and delivery:: filters",
+      "substrings": [
+        {"target": "lib", "text": "mobile::"},
+        {"target": "lib", "text": "delivery::"}
+      ]
+    }
+  }
+}

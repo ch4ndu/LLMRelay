@@ -995,7 +995,7 @@ fn structured_phone_answer_needs_the_original_turn_and_explicit_ack() -> Result<
         }
         // A detached process can exit without receiving even the initial wake.
         if !matches!(event, Event::Exited) {
-            app.supervisor.attach_manager_notice_fixture(&manager);
+            app.supervisor.attach_manager_notice_fixture(&manager)?;
         }
         let wait = || {
             app.supervisor.wait_for_manager_notice(
@@ -1227,7 +1227,7 @@ fn structured_phone_answer_needs_the_original_turn_and_explicit_ack() -> Result<
                 (manager.clone(), context.clone())
             } else {
                 let (resumed, owner) = resumed_phone_manager(&app, &manager, &context)?;
-                app.supervisor.attach_manager_notice_fixture(&resumed);
+                app.supervisor.attach_manager_notice_fixture(&resumed)?;
                 record_hook(&owner, &resumed, "SessionStart", "resumed", None)?;
                 (resumed, owner)
             };

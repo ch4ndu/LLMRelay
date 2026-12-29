@@ -6967,6 +6967,19 @@ exit 23
         })
     }
 
+    fn make_binding_handle(binding: &AttachmentBinding) -> Arc<SessionHandle> {
+        let mut handle = make_handle(
+            &binding.session_id,
+            SessionOwner::RoleGeneration(binding.role_generation_id.clone()),
+        );
+        let fixture = Arc::get_mut(&mut handle).unwrap();
+        fixture
+            .transcript_epoch
+            .clone_from(&binding.transcript_epoch);
+        fixture.process = binding.process.clone();
+        handle
+    }
+
     impl Supervisor {
         pub(crate) fn attach_keyboard_fixture(
             &self,
@@ -6983,7 +6996,11 @@ exit 23
                 "UPDATE sessions SET process_identity_json=?1 WHERE id=?2",
                 rusqlite::params![serde_json::to_string(&binding.process)?, binding.session_id],
             )?;
-            self.attach_manager_notice_fixture(binding);
+            let handle = make_binding_handle(binding);
+            self.sessions
+                .write()
+                .unwrap()
+                .insert(binding.session_id.clone(), SessionEntry::Attached(handle));
             let handle = self.handle(&binding.session_id)?;
             *handle.input.lock().unwrap() = Box::new(output);
             *handle.role_mcp_helper.lock().unwrap() =
@@ -7008,20 +7025,39 @@ exit 23
                 .map(|helper| helper.keyboard_returned)
         }
 
-        pub(crate) fn attach_manager_notice_fixture(&self, binding: &AttachmentBinding) {
-            let mut handle = make_handle(
-                &binding.session_id,
-                SessionOwner::RoleGeneration(binding.role_generation_id.clone()),
-            );
-            let fixture = Arc::get_mut(&mut handle).unwrap();
-            fixture
-                .transcript_epoch
-                .clone_from(&binding.transcript_epoch);
-            fixture.process = binding.process.clone();
+        pub(crate) fn attach_manager_notice_fixture(
+            &self,
+            binding: &AttachmentBinding,
+        ) -> Result<()> {
+            let mut handle = make_binding_handle(binding);
+            let leader = &mut Arc::get_mut(&mut handle).unwrap().group_leader;
+            leader.pid = binding.process.pid;
+            leader.process_group_id = binding.process.process_group_id;
+            leader
+                .native_start_marker
+                .clone_from(&binding.process.native_start_marker);
+            let updated = self.store.lock()?.execute(
+                "UPDATE sessions SET recovery_anchor_json=?1,launch_boot_identity=?2,
+                    recovery_root_pid=?3,recovery_process_group_id=?4
+                 WHERE id=?5 AND role_generation_id=?6 AND transcript_epoch=?7
+                    AND process_identity_json=?8",
+                rusqlite::params![
+                    serde_json::to_string(leader)?,
+                    leader.boot_identity,
+                    leader.pid,
+                    leader.process_group_id,
+                    binding.session_id,
+                    binding.role_generation_id,
+                    binding.transcript_epoch,
+                    serde_json::to_string(&binding.process)?,
+                ],
+            )?;
+            assert_eq!(updated, 1);
             self.sessions
                 .write()
-                .unwrap()
+                .map_err(|_| anyhow!("session registry poisoned"))?
                 .insert(binding.session_id.clone(), SessionEntry::Attached(handle));
+            Ok(())
         }
     }
 
