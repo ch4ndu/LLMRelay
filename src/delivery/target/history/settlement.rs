@@ -148,8 +148,20 @@ pub(in crate::delivery::target) enum Resume {
     Pending {
         request: String,
         refused: Vec<ObservedProcessIdentity>,
+        predecessor: Option<Box<Predecessor>>,
     },
     Advanced,
+}
+
+// These fields describe the paid turn only. They never identify the new child.
+#[derive(serde::Serialize)]
+pub(in crate::delivery::target) struct Predecessor {
+    invocation: String,
+    capture: crate::store::PriorCapture,
+    boot: String,
+    anchor: String,
+    root: i64,
+    group: i64,
 }
 
 // Reopening a recheck archives the predecessor. Only the adjacent cycle may
@@ -195,6 +207,8 @@ pub(in crate::delivery::target) fn resume(
          JOIN trip_recheck_lineage p ON p.operation_id=f.operation_id AND p.prior_epoch=?3
          JOIN sessions s ON s.id=f.reviewer_session_id AND s.native_session_id=p.native_session_id
            AND s.role_generation_id=f.reviewer_generation_id
+         JOIN role_generations g ON g.id=s.role_generation_id AND g.attempt_id=f.attempt_id
+           AND g.config_revision=f.reviewer_settings_revision AND g.role='code_reviewer'
          JOIN trip_progression_decisions d ON d.operation_id=f.operation_id AND d.created_at=f.created_at
            AND d.task_id=f.task_id AND d.attempt_id=f.attempt_id AND d.action='repair' AND d.gate='final_repair'
            AND json_extract(d.detail_json,'$.effect.outcome')='repair'
@@ -214,6 +228,7 @@ pub(in crate::delivery::target) fn resume(
            AND r.replacement_of IS NULL AND r.budget_spent_at IS f.spent_at AND r.created_at>=f.created_at
          WHERE h.review_request_id=?1 AND h.reviewer_session_id=?2 AND h.state='closed'
            AND ((f.state='reserved' AND f.spent_at IS NULL AND r.verdict IS NULL
+             AND r.candidate_hash=(SELECT candidate_hash FROM attempts WHERE id=r.attempt_id)
              AND NOT EXISTS(SELECT 1 FROM role_results rr WHERE rr.session_id=s.id
                AND json_extract(rr.metadata_json,'$.review_request_id')=r.id)
              AND ((r.delivery_state='nondelivered' AND r.ambiguity_state='proven_nondelivery'
@@ -253,13 +268,14 @@ pub(in crate::delivery::target) fn resume(
     if pending && !crate::review::reservation_current(db, attempt, &next, "code")? {
         return Ok(None);
     }
-    let Some(refused) = chain(db, turn, &next, prior, count, delivery)? else {
+    let Some((refused, predecessor)) = chain(db, turn, &next, prior, count, delivery)? else {
         return Ok(None);
     };
     Ok(Some(if pending {
         Resume::Pending {
             request: next,
             refused,
+            predecessor,
         }
     } else {
         Resume::Advanced
@@ -273,31 +289,44 @@ fn chain(
     prior: i64,
     count: i64,
     delivery: &str,
-) -> Result<Option<Vec<ObservedProcessIdentity>>> {
+) -> Result<Option<(Vec<ObservedProcessIdentity>, Option<Box<Predecessor>>)>> {
     // Ordinals are unique per session. Every intervening invocation must be
     // a refusal of this request with the very same predecessor evidence.
     let mut stmt = db.prepare_cached(
         "SELECT i.resume_ordinal,i.state,i.transcript_epoch=s.transcript_epoch,
-           json_array(i.prior_exit_json,i.prior_launch_boot_identity,i.prior_recovery_anchor_json,
+           json_array(i.prior_launch_boot_identity,i.prior_recovery_anchor_json,
               i.prior_recovery_root_pid,i.prior_recovery_process_group_id),r.settings_revision,
            m.dedicated AND s.id=?2 AND i.prior_transcript_epoch=?3
            AND i.transcript_epoch!=?3 AND i.created_at>=r.created_at
            AND i.capability_key=s.capability_key AND i.capability_identity_json=s.capability_identity_json
-           AND json_extract(i.prior_exit_json,'$.process_group_quiescent')=1
+           AND CASE WHEN json_valid(i.prior_exit_json) THEN
+             json_extract(i.prior_exit_json,'$.process_group_quiescent')=1
+             AND (i.state='spawning' OR json_type(i.prior_exit_json,'$._prior_capture') IS NULL) END
            AND (i.state NOT IN ('running','exited') OR (
              r.budget_spent_at BETWEEN i.created_at AND i.updated_at
              AND (s.transcript_epoch!=i.transcript_epoch OR i.process_identity_json=s.process_identity_json)))
-           AND (i.state NOT IN ('reserved','spawning') OR i.process_identity_json IS NULL)
+           AND (i.state NOT IN ('reserved','spawning') OR (
+             i.state=s.launch_state AND i.process_identity_json IS NULL AND s.exit_json IS NULL
+             AND i.error IS NULL AND s.capture_error IS NULL AND i.updated_at>=i.created_at
+             AND length(trim(i.prior_launch_boot_identity))>0 AND i.prior_recovery_anchor_json IS NOT NULL
+             AND i.prior_recovery_root_pid>1 AND i.prior_recovery_process_group_id=i.prior_recovery_root_pid
+             AND (i.state='reserved' OR (s.process_identity_json IS NULL
+               AND s.recovery_anchor_json IS NULL AND s.recovery_root_pid IS NULL
+               AND s.recovery_process_group_id IS NULL AND s.capture_state='capturing'
+               AND NOT EXISTS(SELECT 1 FROM session_processes p
+                 WHERE p.session_id=s.id AND p.last_seen_at>=i.created_at)))))
            AND (i.state!='proven_nondelivery' OR (i.error IS NOT NULL
              AND i.created_at<=i.updated_at AND (r.budget_spent_at IS NULL OR i.updated_at<=r.budget_spent_at)
              AND (i.resume_ordinal!=s.resume_count OR r.updated_at=i.updated_at)))
-           AND (r.budget_spent_at IS NOT NULL OR (
-             (s.transcript_epoch!=?3 OR i.prior_exit_json=s.exit_json)
-             AND (s.launch_state='spawning' OR i.prior_launch_boot_identity=s.launch_boot_identity)
+           AND (r.budget_spent_at IS NOT NULL OR s.transcript_epoch!=?3 OR (
+             i.prior_exit_json=s.exit_json
+             AND i.prior_launch_boot_identity=s.launch_boot_identity
              AND i.prior_recovery_anchor_json=s.recovery_anchor_json
              AND i.prior_recovery_root_pid=s.recovery_root_pid
              AND i.prior_recovery_process_group_id=s.recovery_process_group_id)) AS valid,
-           i.created_at,i.updated_at,i.process_identity_json,i.prior_recovery_anchor_json,i.prior_launch_boot_identity
+           i.created_at,i.updated_at,i.process_identity_json,i.prior_recovery_anchor_json,i.prior_launch_boot_identity,
+           i.id,i.transcript_epoch,i.prior_exit_json,i.prior_recovery_root_pid,i.prior_recovery_process_group_id,
+           s.transcript_last_sequence
          FROM trip_review_resumes m JOIN resume_invocations i ON i.id=m.invocation_id
          JOIN sessions s ON s.id=i.session_id
          JOIN review_requests r ON r.id=m.request_id
@@ -311,19 +340,52 @@ fn chain(
     let mut restored: Option<String> = None;
     while let Some(row) = rows.next()? {
         let current = row.get::<_, i64>(0)?;
-        let proof = row.get::<_, String>(3)?;
+        let state = row.get_ref(1)?.as_str()?;
         let created = row.get_ref("created_at")?.as_str()?;
         if row.get::<_, Option<bool>>("valid")? != Some(true)
             || ordinal.checked_add(1) != Some(current)
             || current > count
             || restored.as_deref().is_some_and(|end| end > created)
-            || evidence.as_ref().is_some_and(|old| old != &proof)
         {
+            return Ok(None);
+        }
+        // Only the last invocation can project the reserved or snapshotted
+        // fields. Compare every earlier refusal with that same original exit.
+        let predecessor = if matches!(state, "reserved" | "spawning") {
+            if delivery != "launching" || current != count || !row.get::<_, bool>(2)? {
+                return Ok(None);
+            }
+            let capture = crate::store::PriorCapture::predecessor(
+                db,
+                &turn.session,
+                row.get_ref("transcript_epoch")?.as_str()?,
+            )?;
+            if capture.error.is_some()
+                || capture.sequence != row.get::<_, i64>("transcript_last_sequence")?
+            {
+                return Ok(None);
+            }
+            Some(Box::new(Predecessor {
+                invocation: row.get("id")?,
+                capture,
+                boot: row.get("prior_launch_boot_identity")?,
+                anchor: row.get("prior_recovery_anchor_json")?,
+                root: row.get("prior_recovery_root_pid")?,
+                group: row.get("prior_recovery_process_group_id")?,
+            }))
+        } else {
+            None
+        };
+        let exit = match &predecessor {
+            Some(prior) => prior.capture.exit.clone(),
+            None => row.get("prior_exit_json")?,
+        };
+        let proof = (row.get::<_, String>(3)?, exit);
+        if evidence.as_ref().is_some_and(|old| old != &proof) {
             return Ok(None);
         }
         ordinal = current;
         evidence = Some(proof);
-        let state = row.get_ref(1)?.as_str()?;
         if state == "proven_nondelivery" {
             let Some(members) = refused_members(db, &turn.session, row)? else {
                 return Ok(None);
@@ -334,7 +396,7 @@ fn chain(
         }
         let live = row.get::<_, bool>(2)?;
         let valid = match delivery {
-            "launching" => live && current == count && matches!(state, "reserved" | "spawning"),
+            "launching" => predecessor.is_some(),
             "delivered" | "finished" | "abandoned" if live && current == count => {
                 matches!(state, "running" | "exited")
                     && crate::review::require_review_input(
@@ -349,9 +411,12 @@ fn chain(
             "finished" | "abandoned" => !live && current < count && state == "exited",
             _ => false,
         };
-        return Ok((valid && rows.next()?.is_none()).then_some(refused));
+        return Ok((valid && rows.next()?.is_none()).then_some((refused, predecessor)));
     }
-    Ok((delivery == "nondelivered" && ordinal == count && ordinal > prior).then_some(refused))
+    Ok(
+        (delivery == "nondelivered" && ordinal == count && ordinal > prior)
+            .then_some((refused, None)),
+    )
 }
 
 // Both uncertain and refused launches write this inventory. Only the restored
@@ -367,35 +432,40 @@ struct SpawnEvidence {
 }
 
 impl SpawnEvidence {
-    fn consistent(&self, prior: Option<&ProcessGenerationAnchor>, boot: Option<&str>) -> bool {
-        let launch = self.launch_boot_identity.as_deref();
+    fn consistent(&self, prior: &ProcessGenerationAnchor) -> bool {
+        let Some(launch) = self.launch_boot_identity.as_deref() else {
+            return false;
+        };
+        let reboot = crate::supervisor::boot_identity_proves_reboot(&prior.boot_identity, launch);
         if self.provider_spawned
-            || (boot != launch
-                && !boot.zip(launch).is_some_and(|(old, new)| {
-                    crate::supervisor::boot_identity_proves_reboot(old, new)
-                }))
+            || launch.trim().is_empty()
+            || (launch != prior.boot_identity && !reboot)
+            || prior.native_start_marker.trim().is_empty()
         {
             return false;
         }
         let Some(pid) = self.root_pid else {
-            // Before a child starts, the session still holds the previous anchor.
+            // Older childless receipts retained the exact predecessor anchor.
             return self.process_group_id.is_none()
-                && self.wrapper_anchor.as_ref() == prior
+                && self.wrapper_anchor.as_ref().is_none_or(|old| old == prior)
                 && self.observed_members.is_empty();
         };
         let Some(anchor) = &self.wrapper_anchor else {
             return false;
         };
-        pid != 0
+        pid > 1
             && pid == anchor.pid
-            && anchor.process_group_id > 0
+            && i32::try_from(pid) == Ok(anchor.process_group_id)
             && self.process_group_id == Some(anchor.process_group_id)
-            && launch == Some(anchor.boot_identity.as_str())
-            && !anchor.boot_identity.trim().is_empty()
+            && launch == anchor.boot_identity
             && !anchor.native_start_marker.trim().is_empty()
-            && !prior.is_some_and(|old| {
-                old.pid == pid
-                    && same_process_start(&old.native_start_marker, &anchor.native_start_marker)
+            && (reboot
+                || prior.pid != pid
+                || !same_process_start(&prior.native_start_marker, &anchor.native_start_marker))
+            // A reboot distinguishes leaders, but session_processes has no boot in its key.
+            && !self.observed_members.iter().any(|member| {
+                member.pid == prior.pid
+                    && same_process_start(&member.native_start_marker, &prior.native_start_marker)
             })
             && self.owns_inventory(anchor)
     }
@@ -445,17 +515,24 @@ fn inventory(invocation: &rusqlite::Row<'_>) -> Result<Option<Vec<ObservedProces
         return Ok(None);
     };
     let prior = invocation.get::<_, Option<String>>("prior_recovery_anchor_json")?;
-    let Ok(anchor) = prior.as_deref().map(serde_json::from_str).transpose() else {
+    let Ok(Some(anchor)) = prior
+        .as_deref()
+        .map(serde_json::from_str::<ProcessGenerationAnchor>)
+        .transpose()
+    else {
         return Ok(None);
     };
     let boot = invocation.get::<_, Option<String>>("prior_launch_boot_identity")?;
     // The Store always emits the full object, including explicit nulls.
-    if serde_json::to_value(&proof)?.to_string() != raw {
+    if serde_json::to_value(&proof)?.to_string() != raw
+        || boot.as_deref() != Some(anchor.boot_identity.as_str())
+        || invocation.get::<_, Option<u32>>("prior_recovery_root_pid")? != Some(anchor.pid)
+        || invocation.get::<_, Option<i32>>("prior_recovery_process_group_id")?
+            != Some(anchor.process_group_id)
+    {
         return Ok(None);
     }
-    Ok(proof
-        .consistent(anchor.as_ref(), boot.as_deref())
-        .then_some(proof.observed_members))
+    Ok(proof.consistent(&anchor).then_some(proof.observed_members))
 }
 
 fn refused_members(

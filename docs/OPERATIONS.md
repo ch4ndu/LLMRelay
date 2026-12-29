@@ -1007,7 +1007,39 @@ current process state; active or unknown processes still require reconciliation.
 If the connection fails before a reply arrives, the outcome remains uncertain:
 inspect the instance status before deciding whether another stop is needed.
 
-Drain disables new dispatch, interrupts owned PTY and configured-check processes, and waits until recorded processes are absent. Closing the window does not stop the host. Nondelivery requires evidence that the provider never started, such as an explicit pre-provider failure acknowledgement from the launch wrapper. Proven provider nondelivery keeps the request unspent, but uncertain wrapper cleanup still fences another launch until positive reconciliation. Once the provider starts, cleanup can prove that its processes stopped, but cannot prove that it never received the prompt; an uncertain delivery keeps its review round spent and its workflow authority fenced until recovery. Recovery records the process-group leader's generation separately from the provider child and observed descendants. After an unexpected restart, complete process inventory may prove those generations absent or positively identify an unrelated replacement group without signaling it. A changed stable operating-system boot UUID can prove prior-boot absence; restarting AgentPane or migrating an older identity format cannot. Human recovery text is an annotation and cannot declare an unknown process quiescent.
+Drain disables new dispatch and interrupts owned terminal and configured-check
+processes. Closing the window leaves the host running. Acknowledging a stop
+request keeps the task's place occupied until the service can account for the
+processes and terminal.
+
+If `agy_inspection_pending` is true, the service is still checking the AGY
+account or confirming that its helper and process group have exited. Drain can
+interrupt other sessions while it waits. Check the instance status again
+before assuming shutdown is complete.
+
+When a task process exits and no group members remain, the service gives its
+terminal two seconds to finish sending output. This interval starts when the
+service first observes both conditions, even if you requested Stop earlier.
+If the terminal stays open or reading it fails, the task stays in recovery.
+Keep AgentPane running so it can record closure if the reader is still active.
+A failed transcript write can leave an incomplete transcript even when the
+terminal closes normally. Check runs have separate output rules above.
+
+After an unexpected service restart, the host can use a complete process
+inventory to verify that the current launch's group leader and recorded
+processes are gone. It can also recognize an unrelated replacement group
+without signaling it. A missing reader alone permits this check. If the host
+already recorded an unresolved terminal, it needs evidence of closure from
+that reader or a verified operating system restart. Restarting AgentPane,
+changing the identity format or adding a recovery note cannot supply that
+evidence.
+
+An explicit failure before the provider starts can leave the request unspent.
+If a launch helper might still be running, another launch must wait for
+verified cleanup. An interruption before the host records a process identity
+can require a verified operating system restart. Once the provider starts,
+cleanup cannot prove whether it received the prompt. An uncertain delivery
+keeps the review round spent and blocks workflow authority until recovery.
 
 Offline diagnostics and sanitized export use the same selected data directory:
 
@@ -1136,8 +1168,8 @@ Only frozen-runtime identity drift becomes stale when the original frozen
 runtime is current again; an unchanged capability key does not erase a permanent
 hook-trust, history, provenance or authority rejection.
 
-The stop deadline is measured from the first durable interrupt request and
-survives service restart. Startup adjudicates interrupted stops before preparing
+The 30-second stop deadline starts with the first recorded interrupt request
+and survives a service restart. Startup adjudicates interrupted stops before preparing
 restart candidates, preserving the original clock and exact recovery authority. Retrying from recovery does not restart that clock.
 Force stop rechecks the exact process identity immediately before escalation;
 replacement work still waits for proven quiescence. The deadline never triggers

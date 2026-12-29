@@ -13,7 +13,7 @@ use crate::domain::{
     TaskDto, UnacceptedInputDto, UnacceptedInputKind, UnconfirmedGuidanceAbandonment,
 };
 use crate::ledger::{LessonBinding, LessonFile, LessonTarget};
-use crate::store::{json_hash, ObservationKind, OpenObservation, Store};
+use crate::store::{json_hash, ObservationKind, OpenObservation, ResumeHold, Store};
 use crate::supervisor::GRACEFUL_STOP_SECONDS;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::Utc;
@@ -753,7 +753,9 @@ pub(crate) fn ordinary_control_policy(
         if crate::store::failure_stop_fence(connection, attempt_id)? == Some(false) {
             controls.retain(|control| !matches!(control.as_str(), "continue" | "run_next"));
         }
-        if phase.as_deref() == Some("agent_execution") && probe_refused(connection, attempt_id)? {
+        if (phase.as_deref() == Some("agent_execution") && probe_refused(connection, attempt_id)?)
+            || Store::has_resume_conflict(connection, attempt_id)?
+        {
             controls
                 .retain(|control| !matches!(control.as_str(), "continue" | "run_next" | "retry"));
         }
@@ -787,7 +789,7 @@ pub(crate) fn ordinary_control_policy(
     Ok(controls)
 }
 
-fn nondelivery_recovery_identity_current(
+pub(crate) fn nondelivery_recovery_identity_current(
     connection: &Connection,
     session: &str,
     identity: &str,
@@ -940,17 +942,24 @@ pub(crate) fn validate_recovery_identity(
             params![session, record.5],
             |row| row.get(0),
         )?;
-        let nondelivery_current =
-            if record.1.as_deref() == Some("provider_nondelivery_cleanup_unknown") {
-                match record.5.as_deref() {
+        let nondelivery_current = if record.1.as_deref()
+            == Some("provider_nondelivery_cleanup_unknown")
+        {
+            match Store::resume_conflicts(connection, attempt_id, Some(session))?.as_slice() {
+                [] => match record.5.as_deref() {
                     Some(identity) if !identity.is_empty() => {
                         nondelivery_recovery_identity_current(connection, session, identity)?
                     }
                     _ => false,
+                },
+                [conflict] if matches!(&conflict.state, ResumeHold::Open(id) if id == recovery_id) => {
+                    true
                 }
-            } else {
-                false
-            };
+                _ => bail!("The recovery record does not own this resume reservation."),
+            }
+        } else {
+            false
+        };
         if !current || !(process_current || nondelivery_current) {
             bail!("recovery session no longer belongs to this attempt")
         }
@@ -1065,6 +1074,12 @@ fn require_settled_for_exact_cancel(
     attempt_id: &str,
     failed_step: bool,
 ) -> Result<()> {
+    if Store::resume_conflicts(connection, attempt_id, None)?
+        .iter()
+        .any(|conflict| matches!(conflict.state, ResumeHold::Unbound))
+    {
+        bail!("The attempt has an unmatched resume recovery record.")
+    }
     let mut statement = connection.prepare(UNRECORDED_LIVE_PROCESSES)?;
     let mut unsettled = statement
         .query_map(params![attempt_id], |row| row.get::<_, String>(0))?
@@ -1575,7 +1590,7 @@ fn rework_recovery_ownership(
                   COALESCE(s.recovery_process_group_id,'') || ':' || COALESCE(s.recovery_anchor_json,'') || ':' ||
                   COALESCE(s.launch_boot_identity,''),rg.attempt_id
              FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
-             WHERE rg.attempt_id IN (?1,?2) AND s.status='recovery_required'
+             WHERE rg.attempt_id IN (?1,?2) AND s.status IN ('launch_reserved','running','interrupt_requested','recovery_required')
            UNION ALL
            SELECT 'session-process:' || sp.session_id || ':' || sp.pid || ':' ||
                   sp.native_start_marker || ':' || sp.process_group_id || ':' || COALESCE(sp.parent_pid,''),
@@ -1609,9 +1624,12 @@ fn rework_recovery_ownership(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut process_statement = connection.prepare(
-        "SELECT DISTINCT attempt_id FROM recovery_records
+        "SELECT attempt_id FROM recovery_records
          WHERE attempt_id IN (?1,?2) AND state='attention_required'
            AND (session_id IS NOT NULL OR json_extract(detail_json,'$.check_id') IS NOT NULL)
+         UNION SELECT g.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+           WHERE g.attempt_id IN (?1,?2)
+             AND s.status IN ('launch_reserved','running','interrupt_requested','recovery_required')
          ORDER BY attempt_id",
     )?;
     let attempts = process_statement
@@ -1623,20 +1641,59 @@ fn rework_recovery_ownership(
     ))
 }
 
-fn revalidate_admission_proofs(
+pub(crate) fn attempt_ownership_proof(db: &Connection, attempt: &str) -> Result<String> {
+    let ownership = rework_recovery_ownership(db, attempt, attempt)?;
+    let mut statement = db.prepare(
+        "SELECT s.id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+         WHERE g.attempt_id=?1 ORDER BY s.id",
+    )?;
+    let sessions = statement
+        .query_map([attempt], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let bindings = sessions
+        .iter()
+        .map(|id| session_fingerprint(db, id))
+        .collect::<Result<Vec<_>>>()?;
+    // Checks without a selected-check binding still depend on retained output
+    // evidence. A restore hold also changes which claims confirmation can retire.
+    let (captures, restoring): (String, bool) = db.query_row(
+        "SELECT json_group_array(json_array(id,launch_state,
+                   json_type(evidence_json,'$.capture_incomplete'),
+                   json_extract(evidence_json,'$.capture_incomplete'),
+                   json_extract(evidence_json,'$.capture_settlement')) ORDER BY id),
+                EXISTS(SELECT 1 FROM recovery_records
+                       WHERE id='database-restore-hold' AND state='attention_required')
+         FROM check_runs WHERE attempt_id=?1 AND status='recovery_required'",
+        [attempt],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    crate::store::json_hash(&(ownership, bindings, captures, restoring))
+}
+
+pub(crate) fn revalidate_admission_proofs(
     connection: &Connection,
     evidence: &serde_json::Value,
 ) -> Result<()> {
-    if let Some(proof) = evidence
-        .get("admission_proof")
-        .filter(|value| !value.is_null())
-    {
+    if let Some(proof) = evidence.get("attempt_ownership_proof") {
+        let attempt = evidence["attempt_id"]
+            .as_str()
+            .context("Missing verified attempt")?;
+        if proof.as_str() != Some(attempt_ownership_proof(connection, attempt)?.as_str()) {
+            bail!("Attempt ownership changed during recovery verification.")
+        }
+    }
+    if let Some(proof) = evidence.get("admission_proof") {
         let session = evidence["session_id"]
             .as_str()
             .ok_or_else(|| anyhow!("admission proof has no session"))?;
-        if crate::recovery::admission_proof_snapshot(connection, session)?.as_ref() != Some(proof) {
+        if crate::recovery::admission_proof_snapshot(connection, session)?.as_ref()
+            != (!proof.is_null()).then_some(proof)
+            || evidence["ownership_proof"].as_str()
+                != Some(crate::recovery::session_ownership_proof(connection, session)?.as_str())
+        {
             bail!("interrupted admission proof changed during recovery verification")
         }
+        return Ok(());
     }
     if let Some(items) = evidence.as_array() {
         for item in items {
@@ -1712,17 +1769,25 @@ pub(crate) fn session_fingerprint(
     Ok(connection
         .query_row(
             "SELECT s.status,json_object('status',s.status,'launch_state',s.launch_state,
+                'session',s.id,'generation',s.role_generation_id,'validation',s.provider_validation_invocation_id,
+                'attempt',(SELECT attempt_id FROM role_generations WHERE id=s.role_generation_id),
+                'authority',(SELECT json_array(authority_generation,status,config_revision)
+                    FROM role_generations WHERE id=s.role_generation_id),
+                'capture',s.capture_state,'interrupt',s.interrupt_requested_at,
+                'terminal',(SELECT max(rowid) FROM audit_events WHERE entity_id=s.id AND entity_kind='session'
+                    AND event_code IN ('session.terminal.unresolved','session.terminal.closed')),
                 'desired_running',s.desired_running,
                 'transcript_epoch',s.transcript_epoch,'resume_count',s.resume_count,
                 'process_identity_json',s.process_identity_json,
                 'recovery_anchor_json',s.recovery_anchor_json,'recovery_root_pid',s.recovery_root_pid,
                 'recovery_process_group_id',s.recovery_process_group_id,
                 'launch_boot_identity',s.launch_boot_identity,'updated_at',s.updated_at,
-                'processes',(SELECT group_concat(pid || ':' || native_start_marker || ':' || process_group_id, ',')
-                  FROM (SELECT pid,native_start_marker,process_group_id FROM session_processes
+                'processes',(SELECT json_group_array(json_array(pid,native_start_marker,process_group_id,parent_pid))
+                  FROM (SELECT pid,native_start_marker,process_group_id,parent_pid FROM session_processes
                         WHERE session_id=?1 ORDER BY pid,native_start_marker)),
-                'resume_invocations',(SELECT group_concat(id || ':' || state, ',')
-                  FROM (SELECT id,state FROM resume_invocations WHERE session_id=?1
+                'resume_invocations',(SELECT json_group_array(json_array(id,state,resume_ordinal,
+                      transcript_epoch,prior_transcript_epoch,prior_recovery_anchor_json))
+                  FROM (SELECT * FROM resume_invocations WHERE session_id=?1
                         ORDER BY resume_ordinal)))
              FROM sessions s WHERE s.id=?1",
             params![session],
@@ -2135,6 +2200,12 @@ fn park_resolved_admission(
         state.as_str(),
         "resumed" | "released_fresh_dispatch" | "cancelled"
     ) {
+        return Ok(());
+    }
+    if state == "admitting" && Store::resume_conflicts(transaction, attempt, Some(session))?
+        .iter()
+        .any(|conflict| matches!(&conflict.state, ResumeHold::Confirmed(id) if id == recovery_id))
+    {
         return Ok(());
     }
     let mut result = RestartCandidateResult::parse(&raw)?;
@@ -2798,7 +2869,7 @@ fn execute_human_once(
                         check_binding =
                             crate::checks::recovery_check_binding(&db, attempt_id, recovery_id)?;
                     }
-                    crate::recovery::verify_attempt_quiescent(store, attempt_id)?
+                    crate::recovery::verify_attempt_recovery(store, attempt_id, Some(recovery_id))?
                 }
             })
         } else {
@@ -2830,7 +2901,7 @@ fn execute_human_once(
     let mut paused_grant = None;
     let mut inspected_repair = None;
     let mut plan_workspace = None;
-    let transaction = if deferred {
+    let mut transaction = if deferred {
         admission_db = store.admission_connection()?;
         if mobile.is_none() {
             paused_attempt = paused_continue_attempt(&admission_db, command)?;
@@ -2876,18 +2947,18 @@ fn execute_human_once(
             .start()
             .sqlite(connection.transaction_with_behavior(TransactionBehavior::Immediate))?
     };
-    if let Some(verified) = recovery_evidence.as_ref() {
-        revalidate_admission_proofs(&transaction, verified)?;
-    }
-    if let Some(verified) = session_quiescence.as_ref() {
-        revalidate_admission_proofs(&transaction, &verified["verification"])?;
-    }
     if let Some(result) = mobile::receipt_result(
         mobile.is_some(),
         Store::operation_receipt_in(&transaction, operation_id, actor, kind, &request_hash),
     )? {
         command_timer.finish(Outcome::Replay);
         return Ok(result);
+    }
+    if let Some(verified) = recovery_evidence.as_ref() {
+        revalidate_admission_proofs(&transaction, verified)?;
+    }
+    if let Some(verified) = session_quiescence.as_ref() {
+        revalidate_admission_proofs(&transaction, &verified["verification"])?;
     }
     // Start has a deferred transaction. Acquire the grant after its Git reads
     // and retain it from the first write through the receipt commit.
@@ -4409,6 +4480,9 @@ fn execute_human_once(
                 if action == "continue" && payload.get("rework_materialization").is_some() {
                     bail!("Refresh the task and request Continue again.")
                 }
+                if matches!(action.as_str(), "continue" | "run_next" | "retry") {
+                    Store::require_consistent_resume_history(&transaction, &attempt)?;
+                }
                 let materialization = target_admission::control(
                     target_proof.as_ref(),
                     &transaction,
@@ -5780,13 +5854,20 @@ fn execute_human_once(
                     evidence,
                     &now,
                 )?,
-                "confirm_quiescent" => {
+                "confirm_quiescent" => 'confirmation: {
                     let verified = recovery_evidence
                         .as_ref()
                         .ok_or_else(|| anyhow!("recorded process verification is required"))?;
                     if ending {
                         end::confirm_restored_subject(&transaction, task_id, attempt_id, recovery_id, &now)?;
                     }
+                    let restore_hold_active: bool = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM recovery_records WHERE id='database-restore-hold' AND state='attention_required')",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    let mut stop_settled = false;
+                    let mut confirmed_session_or_check = session_id.is_some();
                     if let Some(session) = session_id.as_deref() {
                         let (record,resume_authority):(String,Option<String>)=transaction.query_row(
                             "SELECT recovery.id,
@@ -5808,8 +5889,14 @@ fn execute_human_once(
                              WHERE recovery.id=?1 AND recovery.session_id=?2 AND recovery.attempt_id=?3
                                AND recovery.state='attention_required'
                                AND s.status IN ('recovery_required','exited')
+                               AND (?4 OR json_extract(recovery.detail_json,'$.kind') IS NOT 'terminal_unresolved'
+                                 OR (recovery.process_identity_json=s.process_identity_json
+                                   AND json_extract(recovery.detail_json,'$.role_generation_id')=rg.id
+                                   AND json_extract(recovery.detail_json,'$.transcript_epoch')=s.transcript_epoch
+                                   AND json_extract(recovery.detail_json,'$.boot_identity')=s.launch_boot_identity
+                                   AND rg.status NOT IN ('replaced','revoked')))
                              ",
-                            params![recovery_id,session,attempt_id],|row|Ok((row.get(0)?,row.get(1)?))
+                            params![recovery_id,session,attempt_id,ending || restore_hold_active],|row|Ok((row.get(0)?,row.get(1)?))
                         ).optional()?.ok_or_else(||anyhow!("no unresolved recovery record matches the session"))?;
                         let recovery_patch = serde_json::json!({
                             "human_annotation":evidence,
@@ -5819,7 +5906,10 @@ fn execute_human_once(
                         });
                         transaction.execute("UPDATE recovery_records SET state='resolved_quiescent',detail_json=json_patch(detail_json,?1),resolved_at=?2,updated_at=?2 WHERE id=?3",params![recovery_patch.to_string(),now,record])?;
                         transaction.execute("UPDATE sessions SET status='exited',readiness_state='unknown',
-                            exit_json=CASE WHEN ?4 THEN exit_json ELSE ?1 END,updated_at=?2
+                            exit_json=CASE WHEN ?4 OR (status='exited' AND launch_state='finished'
+                              AND json_extract(exit_json,'$.app_stop_requested')=1
+                              AND json_extract(exit_json,'$.process_group_quiescent')=1)
+                              THEN exit_json ELSE ?1 END,updated_at=?2
                             WHERE id=?3 AND status IN ('recovery_required','exited')",
                             params![serde_json::json!({"process_group_quiescent":true,"source":"recorded_process_inventory_reconciled","verification":verified,"human_annotation":evidence}).to_string(),now,session,ending])?;
                         park_resolved_admission(
@@ -5832,6 +5922,15 @@ fn execute_human_once(
                         transaction.execute("UPDATE role_generations SET status='exited',updated_at=?1 WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?2)",params![now,session])?;
                         transaction.execute("UPDATE role_credentials SET revoked_at=?1 WHERE role_generation_id=(SELECT role_generation_id FROM sessions WHERE id=?2) AND revoked_at IS NULL",params![now,session])?;
                         transaction.execute("UPDATE review_requests SET delivery_state='abandoned',ambiguity_state='human_abandoned_after_verified_quiescence',updated_at=?1 WHERE session_id=?2 AND attempt_id=?3 AND delivery_state='ambiguous'",params![now,session,attempt_id])?;
+                        if !ending && !restore_hold_active {
+                            Store::finish_current_resume(&transaction, session, &now)?;
+                            stop_settled = Store::settle_confirmed_terminal_stop(
+                                &mut transaction,
+                                session,
+                                recovery_id,
+                                &now,
+                            )?;
+                        }
                     } else {
                         if check_binding != crate::checks::recovery_check_binding(&transaction, attempt_id, recovery_id)? {
                             bail!("Check ownership or capture evidence changed during recovery. Review it again.")
@@ -5863,7 +5962,7 @@ fn execute_human_once(
                         )?;
                         match kind.as_str() {
                             "database_restore_claim" => {
-                                if !ending {
+                                if !ending && !restore_hold_active {
                                     transaction.execute("UPDATE claims SET state='cancelled',updated_at=?1 WHERE id=?2 AND state IN ('reserved','launching','running','unknown','stopping')",params![now,subject])?;
                                 }
                             }
@@ -5871,6 +5970,7 @@ fn execute_human_once(
                                 transaction.execute("UPDATE freeze_intents SET state='abandoned',error='database restore recovery verified quiescence',updated_at=?1 WHERE id=?2 AND state='recovery_required'",params![now,subject])?;
                             }
                             _ => {
+                                confirmed_session_or_check = true;
                                 // Keep the original selected run and capture evidence.
                                 // Reconciliation proves absence, never a successful exit.
                                 let confirmation = patch.get("check_confirmation").map(ToString::to_string);
@@ -5890,16 +5990,52 @@ fn execute_human_once(
                             }
                         }
                     }
-                    let restore_hold_active: bool = transaction.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM recovery_records WHERE id='database-restore-hold' AND state='attention_required')",
-                        [],
-                        |row| row.get(0),
-                    )?;
-                    if restore_hold_active && !ending {
-                        transaction.execute("UPDATE claims SET state='cancelled',updated_at=?1 WHERE attempt_id=?2 AND state IN ('reserved','launching','running','unknown','stopping')",params![now,attempt_id])?;
-                    }
                     // A coordinator failure holds through its own record, not the attempt status.
                     let remaining:i64=transaction.query_row("SELECT COUNT(*) FROM recovery_records WHERE attempt_id=?1 AND state='attention_required' AND COALESCE(json_extract(detail_json,'$.kind'),'')!='coordinator_failure'",params![attempt_id],|row|row.get(0))?;
+                    if confirmed_session_or_check
+                        && !stop_settled
+                        && !ending
+                        && !restore_hold_active
+                        && remaining == 0
+                    {
+                        stop_settled = Store::finish_graceful_stops(
+                            &mut transaction,
+                            attempt_id,
+                            task_id,
+                            None,
+                            &now,
+                        )?
+                        .is_some();
+                    }
+                    let confirmed = result(
+                        operation_id,
+                        "attempt",
+                        attempt_id.clone(),
+                        Some(expected_version + 1),
+                        if remaining == 0 {
+                            "recovery_quiescence_confirmed"
+                        } else {
+                            "recovery_identity_confirmed_more_pending"
+                        },
+                    );
+                    if stop_settled {
+                        // Stop owns the disposition and only bumps the version on attention changes.
+                        transaction.execute(
+                            "UPDATE tasks SET version=version+1,updated_at=?1 WHERE id=?2 AND version=?3",
+                            params![now, task_id, expected_version],
+                        )?;
+                        break 'confirmation confirmed;
+                    }
+                    if restore_hold_active && !ending && remaining == 0 {
+                        if transaction
+                            .query_row(UNRECORDED_LIVE_PROCESSES, [attempt_id], |_| Ok(()))
+                            .optional()?
+                            .is_some()
+                        {
+                            bail!("An agent or check may still be running. Review the restored task before releasing it.")
+                        }
+                        transaction.execute("UPDATE claims SET state='cancelled',updated_at=?1 WHERE attempt_id=?2 AND state IN ('reserved','launching','running','unknown','stopping')",params![now,attempt_id])?;
+                    }
                     let return_to_validation_hold: bool = transaction.query_row(
                         "SELECT EXISTS(
                            SELECT 1 FROM sessions s
@@ -5912,7 +6048,12 @@ fn execute_human_once(
                         params![attempt_id],
                         |row| row.get(0),
                     )?;
-                    let explicit_restart_hold: bool = transaction.query_row(
+                    let conflict = if remaining == 0 && !ending {
+                        Store::resume_conflict_disposition(&transaction, attempt_id)?
+                    } else {
+                        None
+                    };
+                    let explicit_restart_hold = remaining == 0 && conflict.is_none() && transaction.query_row(
                         "SELECT EXISTS(SELECT 1 FROM restart_candidates rc
                            JOIN sessions s ON s.id=rc.session_id
                            LEFT JOIN recovery_records r ON r.id=json_extract(rc.result_json,'$.startup_admission_reconciliation.recovery_id')
@@ -5925,21 +6066,26 @@ fn execute_human_once(
                                    AND NOT EXISTS(SELECT 1 FROM recovery_records newer WHERE newer.session_id=r.session_id
                                      AND newer.id!=r.id AND (newer.created_at>r.created_at OR
                                        (newer.created_at=r.created_at AND newer.rowid>r.rowid))))))",
-                        params![attempt_id],|row|row.get(0)
+                        params![attempt_id],|row|row.get::<_, bool>(0)
                     )?;
                     let active_restored_lane: bool = transaction.query_row(
                         "SELECT EXISTS(SELECT 1 FROM restart_candidates rc JOIN sessions s ON s.id=rc.session_id
                          WHERE rc.attempt_id=?1 AND rc.state='resumed' AND s.status='running')",
                         params![attempt_id],|row|row.get(0)
                     )?;
-                    let park_restart = explicit_restart_hold
-                        && !active_restored_lane
-                        && !return_to_validation_hold
-                        && !restore_hold_active;
+                    let (status, attention) = if return_to_validation_hold || restore_hold_active {
+                        ("held", "paused")
+                    } else if let Some(disposition) = conflict {
+                        disposition
+                    } else if explicit_restart_hold && !active_restored_lane {
+                        ("restart_parked", "restart_parked")
+                    } else {
+                        ("running", "none")
+                    };
                     if remaining == 0 {
                         transaction.execute(
-                            "UPDATE attempts SET status=CASE WHEN ?1 OR ?2 THEN 'held' WHEN ?3 THEN 'restart_parked' ELSE 'running' END,updated_at=?4 WHERE id=?5",
-                            params![return_to_validation_hold, restore_hold_active, park_restart, now, attempt_id],
+                            "UPDATE attempts SET status=?1,updated_at=?2 WHERE id=?3",
+                            params![status, now, attempt_id],
                         )?;
                         if !restore_hold_active {
                             transaction.execute("UPDATE claims SET state='running',updated_at=?1 WHERE attempt_id=?2 AND state='unknown'",params![now,attempt_id])?;
@@ -5947,15 +6093,15 @@ fn execute_human_once(
                     }
                     transaction.execute("UPDATE tasks SET attention=CASE WHEN ?1!=0 OR EXISTS(
                         SELECT 1 FROM recovery_records r JOIN attempts a ON a.id=r.attempt_id
-                        WHERE a.task_id=?6 AND r.state='attention_required'
+                        WHERE a.task_id=?4 AND r.state='attention_required'
                           AND json_extract(r.detail_json,'$.kind')='database_restore_preparation')
-                        THEN 'needs_recovery' WHEN ?2 OR ?3 THEN 'paused' WHEN ?4 THEN 'restart_parked'
+                        THEN 'needs_recovery' WHEN ?2!='none' THEN ?2
                         WHEN EXISTS(SELECT 1 FROM final_repair_rechecks f JOIN attempts a ON a.id=f.attempt_id
-                          WHERE a.id=?7 AND a.phase='needs_input' AND f.state='closed'
+                          WHERE a.id=?5 AND a.phase='needs_input' AND f.state='closed'
                             AND f.closed_reason='ambiguous_delivery_resolved') THEN 'needs_input'
-                        ELSE 'none' END,version=version+1,updated_at=?5 WHERE id=?6",
-                        params![remaining,return_to_validation_hold,restore_hold_active,park_restart,now,task_id,attempt_id])?;
-                    if remaining == 0 && !restore_hold_active && !explicit_restart_hold {
+                        ELSE 'none' END,version=version+1,updated_at=?3 WHERE id=?4",
+                        params![remaining,attention,now,task_id,attempt_id])?;
+                    if remaining == 0 && !restore_hold_active && !explicit_restart_hold && conflict.is_none() {
                         Store::release_restart_hold_for_fresh_dispatch_in(
                             &transaction,
                             attempt_id,
@@ -5963,17 +6109,7 @@ fn execute_human_once(
                             &now,
                         )?;
                     }
-                    result(
-                        operation_id,
-                        "attempt",
-                        attempt_id.clone(),
-                        Some(expected_version + 1),
-                        if remaining == 0 {
-                            "recovery_quiescence_confirmed"
-                        } else {
-                            "recovery_identity_confirmed_more_pending"
-                        },
-                    )
+                    confirmed
                 }
                 "cancel" => {
                     if let Some((parent, _)) = rework {
@@ -5995,6 +6131,9 @@ fn execute_human_once(
                             || verified_ownership != current_ownership
                         {
                             bail!("rework cancellation ownership changed during verification")
+                        }
+                        for owned_attempt in [attempt_id.as_str(), parent.as_str()] {
+                            require_settled_for_exact_cancel(&transaction, owned_attempt, false)?;
                         }
                         let preparation: Option<String> = transaction.query_row(
                             "SELECT json_extract(result_json,'$.restore_preparation') FROM rework_intents
@@ -8314,7 +8453,32 @@ fn project_state(
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let restart_candidates=json_rows_no_param(&connection,"SELECT json_object('session_id',session_id,'attempt_id',attempt_id,'task_id',task_id,'source',source,'state',state,'reason',reason,'requested_by',requested_by,'result',json(result_json),'created_at',created_at,'updated_at',updated_at) FROM restart_candidates ORDER BY updated_at DESC")?;
+    let mut restart_candidates = json_rows_no_param(
+        &connection,
+        "SELECT json_object('session_id',session_id,'attempt_id',attempt_id,'task_id',task_id,
+            'source',source,'state',state,'reason',reason,'requested_by',requested_by,
+            'result',result_json,'created_at',created_at,'updated_at',updated_at)
+         FROM restart_candidates ORDER BY updated_at DESC",
+    )?;
+    for candidate in &mut restart_candidates {
+        let raw = candidate["result"]
+            .as_str()
+            .context("Missing restart accounting")?;
+        candidate["result"] = match serde_json::from_str(raw) {
+            Ok(result) => result,
+            Err(_)
+                if candidate["state"] == "admitting"
+                    && Store::held_restart_admission(
+                        &connection,
+                        json_text(candidate, "attempt_id").context("Missing restart attempt")?,
+                        json_text(candidate, "session_id").context("Missing restart session")?,
+                    )? =>
+            {
+                serde_json::Value::Null
+            }
+            Err(error) => return Err(error.into()),
+        };
+    }
     let (mut permission_requests, permission_rules) = crate::permissions::state_rows(&connection)?;
     if !permission_requests.is_empty() {
         let executable = std::env::current_exe().ok();

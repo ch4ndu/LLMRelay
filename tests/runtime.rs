@@ -1584,18 +1584,23 @@ exit 23
             .unwrap(),
     );
     // Hold the child alive until the real wrapper has published its generation anchors.
-    let mut spawned = None;
-    for _ in 0..200 {
-        if let Ok(bytes) = std::fs::read(&receipt_path) {
-            let receipt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(receipt["state"], "provider_spawned", "{receipt}");
-            spawned = Some(receipt);
-            break;
+    let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let spawned: serde_json::Value = loop {
+        if let Some(status) = wrapper.0.try_wait().unwrap() {
+            panic!("held wrapper exited before startup receipt: {status}");
         }
-        assert!(wrapper.0.try_wait().unwrap().is_none());
+        assert!(
+            std::time::Instant::now() < startup_deadline,
+            "the held child must have a real wrapper receipt within 10 seconds"
+        );
+        match std::fs::read(&receipt_path) {
+            Ok(bytes) => break serde_json::from_slice(&bytes).unwrap(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("cannot read wrapper startup receipt: {error}"),
+        }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let spawned = spawned.expect("the held child must have a real wrapper receipt");
+    };
+    assert_eq!(spawned["state"], "provider_spawned", "{spawned}");
     assert_eq!(spawned["leader"]["pid"], wrapper.0.id());
     assert_eq!(spawned["leader"]["process_group_id"], wrapper.0.id());
     assert_eq!(

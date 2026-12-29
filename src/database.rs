@@ -1063,7 +1063,7 @@ fn finish_release(paths: &InstancePaths, journal: &mut RestoreJournal) -> Result
     // A retained claim is still exclusive. Prove the interrupted End quiet before
     // recording release authority, including when resuming an interrupted release.
     let ends = crate::workflow::end::restore_inventory(&*store.lock()?)?;
-    ends.verify()?;
+    ends.verify(&store)?;
     if journal.phase == RestorePhase::Completed {
         journal.phase = RestorePhase::Releasing;
         journal.updated_at = Utc::now().to_rfc3339();

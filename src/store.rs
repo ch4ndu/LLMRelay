@@ -957,7 +957,11 @@ pub(crate) fn reconcile_prior_boot_provider_checks_in(
     let now = Utc::now().to_rfc3339();
     let sessions = {
         let mut statement = transaction.prepare(
-            "SELECT id,provider_validation_invocation_id,launch_state,process_identity_json IS NOT NULL
+            "SELECT id,provider_validation_invocation_id,launch_state,
+               process_identity_json IS NOT NULL OR recovery_anchor_json IS NOT NULL
+               OR recovery_root_pid IS NOT NULL OR recovery_process_group_id IS NOT NULL
+               OR launch_boot_identity IS NOT NULL
+               OR EXISTS(SELECT 1 FROM session_processes p WHERE p.session_id=sessions.id)
              FROM sessions WHERE provider_validation_invocation_id IS NOT NULL
                AND status IN ('launch_reserved','running','interrupt_requested')",
         )?;
@@ -3911,11 +3915,245 @@ fn validate_role_report_contract(
     Ok(())
 }
 
+pub(crate) struct SpawnPermit {
+    binding: String,
+    boot: String,
+}
+
+enum ResumeRefusal<'a> {
+    Launch(&'a str),
+    ServiceRestart,
+}
+
+pub(crate) enum ResumeHold {
+    Unbound,
+    Open(String),
+    Confirmed(String),
+    Cancelled,
+}
+
+pub(crate) struct ResumeConflict {
+    pub state: ResumeHold,
+    pub admitting: bool,
+}
+
+impl ResumeConflict {
+    pub(crate) fn owns_admission(&self) -> bool {
+        self.admitting && !matches!(self.state, ResumeHold::Unbound)
+    }
+}
+
+// The in-flight exit remains readable by first-use and End. Its original text
+// is also evidence: even reformatting that text changes a paid turn's digest.
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PriorCapture {
+    state: String,
+    pub(crate) error: Option<String>,
+    process: Option<String>,
+    pub(crate) exit: Option<String>,
+    pub(crate) sequence: i64,
+}
+
+impl PriorCapture {
+    fn envelope(&self, db: &Connection, binding: &str) -> Result<String> {
+        let original = self.exit.as_deref().unwrap_or("{}");
+        let mut visible: serde_json::Value = serde_json::from_str(original)?;
+        if !visible.is_object()
+            || db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM json_tree(?1) GROUP BY parent,key
+                   HAVING key='_prior_capture' OR count(*)>1)",
+                [original],
+                |r| r.get::<_, bool>(0),
+            )?
+            || self.sequence < 0
+            || !matches!(
+                (self.state.as_str(), self.error.as_deref()),
+                ("complete" | "capturing", None) | ("failed", Some(_))
+            )
+            || self.error.as_ref().is_some_and(|e| e.trim().is_empty())
+        {
+            bail!("The previous terminal capture is inconsistent.")
+        }
+        let mut snapshot = serde_json::to_value(self)?;
+        snapshot["binding"] = json_hash(&(binding, self))?.into();
+        visible["_prior_capture"] = snapshot;
+        Ok(visible.to_string())
+    }
+
+    fn require_matching_admission(db: &Connection, session: &str, epoch: &str) -> Result<()> {
+        let candidate = db.query_row(
+            "SELECT rc.result_json,rc.task_id=a.task_id AND rc.attempt_id=g.attempt_id,
+                    g.attempt_id,g.id,i.resume_ordinal,i.prior_transcript_epoch
+             FROM restart_candidates rc JOIN sessions s ON s.id=rc.session_id
+             JOIN role_generations g ON g.id=s.role_generation_id JOIN attempts a ON a.id=g.attempt_id
+             JOIN resume_invocations i ON i.session_id=s.id AND i.resume_ordinal=s.resume_count
+             WHERE rc.session_id=?1 AND rc.state='admitting' AND i.transcript_epoch=?2",
+            params![session, epoch],
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            )),
+        ).optional()?;
+        let Some((raw, owner, attempt, generation, ordinal, prior)) = candidate else {
+            return Ok(());
+        };
+        let result = RestartCandidateResult::parse(&raw)?;
+        result.validate_candidate_state("admitting", session)?;
+        let admission = result
+            .restart
+            .admission
+            .context("Missing restart admission")?;
+        if i64::from(admission.expected_resume_ordinal) == ordinal
+            && (!owner
+                || admission.attempt_id != attempt
+                || admission.role_generation_id != generation
+                || admission.prior_transcript_epoch != prior)
+        {
+            bail!("The reserved resume conflicts with its restart admission.")
+        }
+        Ok(())
+    }
+
+    fn binding(
+        db: &Connection,
+        session: &str,
+        epoch: &str,
+        launch_boot: Option<&str>,
+        ordinal: i64,
+    ) -> Result<String> {
+        Ok(db.query_row(
+            "SELECT json_array(s.id,g.id,g.attempt_id,g.authority_generation,
+                    g.config_revision,g.role,s.provider,s.native_session_id,i.id,i.resume_ordinal,i.transcript_epoch,
+                    i.prior_transcript_epoch,i.prior_launch_boot_identity,i.prior_recovery_anchor_json,
+                    i.prior_recovery_root_pid,i.prior_recovery_process_group_id,i.capability_key,
+                    i.capability_identity_json,i.launch_config_json,m.request_id,m.dedicated,
+                    coalesce(?3,s.launch_boot_identity))
+             FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+             JOIN resume_invocations i ON i.session_id=s.id AND i.resume_ordinal=?4
+             LEFT JOIN trip_review_resumes m ON m.invocation_id=i.id
+             WHERE s.id=?1 AND i.transcript_epoch=?2",
+            params![session, epoch, launch_boot, ordinal],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn read(
+        db: &Connection,
+        session: &str,
+        epoch: &str,
+        launch_boot: Option<&str>,
+    ) -> Result<(Self, String)> {
+        let (reserved, ordinal, mut capture) = db.query_row(
+            "SELECT i.state='reserved',i.resume_ordinal,
+                    s.capture_state,s.capture_error,s.process_identity_json,i.prior_exit_json,s.transcript_last_sequence
+             FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+             JOIN resume_invocations i ON i.session_id=s.id AND i.resume_ordinal=s.resume_count
+               AND i.transcript_epoch=s.transcript_epoch AND i.state=s.launch_state
+             LEFT JOIN trip_review_resumes m ON m.invocation_id=i.id
+             WHERE s.id=?1 AND s.transcript_epoch=?2 AND s.status='launch_reserved'
+               AND g.status='launch_reserved' AND i.error IS NULL
+               AND s.resume_count>0 AND s.exit_json IS NULL AND length(trim(i.prior_transcript_epoch))>0
+               AND i.prior_transcript_epoch!=i.transcript_epoch AND i.capability_key=s.capability_key
+               AND i.capability_identity_json=s.capability_identity_json
+               AND (m.dedicated IS NOT 1 OR EXISTS(
+                 SELECT 1 FROM review_requests r JOIN attempts a ON a.id=r.attempt_id
+                 WHERE r.id=m.request_id AND r.session_id=s.id AND r.role_generation_id=g.id
+                   AND r.attempt_id=g.attempt_id AND r.settings_revision=g.config_revision
+                   AND r.review_kind='code' AND r.candidate_hash=a.candidate_hash
+                   AND r.delivery_state='launching' AND r.budget_spent_at IS NULL
+                   AND r.ambiguity_state='none' AND r.verdict IS NULL
+                   AND r.id=json_extract(s.invocation_input_json,'$.review_request_id')))
+               AND NOT EXISTS(SELECT 1 FROM resume_invocations extra WHERE extra.session_id=s.id
+                 AND extra.resume_ordinal>s.resume_count)
+               AND ((i.state='reserved' AND i.process_identity_json IS NULL
+                 AND i.prior_launch_boot_identity IS s.launch_boot_identity
+                 AND i.prior_recovery_anchor_json IS s.recovery_anchor_json
+                 AND i.prior_recovery_root_pid IS s.recovery_root_pid
+                 AND i.prior_recovery_process_group_id IS s.recovery_process_group_id)
+                 OR (i.state='spawning' AND ?3 IS NULL AND length(trim(s.launch_boot_identity))>0
+                   AND ((s.capture_state='capturing' AND s.capture_error IS NULL)
+                     OR (s.capture_state='failed' AND length(trim(s.capture_error))>0))))",
+            params![session, epoch, launch_boot],
+            |r| Ok((
+                r.get::<_, bool>(0)?,
+                r.get::<_, i64>(1)?,
+                Self {
+                    state: r.get(2)?,
+                    error: r.get(3)?,
+                    process: r.get(4)?,
+                    exit: r.get(5)?,
+                    sequence: r.get(6)?,
+                },
+            )),
+        ).context("The reserved resume no longer matches this invocation.")?;
+        let binding = Self::binding(db, session, epoch, launch_boot, ordinal)?;
+        if reserved {
+            Self::require_matching_admission(db, session, epoch)?;
+            let encoded = capture.envelope(db, &binding)?;
+            return Ok((capture, encoded));
+        }
+        let raw = capture
+            .exit
+            .take()
+            .context("Missing previous terminal capture")?;
+        Ok((Self::decode(db, &binding, &raw)?, raw))
+    }
+
+    fn decode(db: &Connection, binding: &str, raw: &str) -> Result<Self> {
+        let mut visible: serde_json::Value = serde_json::from_str(raw)?;
+        let fields = visible
+            .get_mut("_prior_capture")
+            .and_then(serde_json::Value::as_object_mut)
+            .context("Missing previous terminal capture")?;
+        fields.remove("binding");
+        let snapshot: Self =
+            serde_json::from_value(serde_json::Value::Object(std::mem::take(fields)))?;
+        if snapshot.envelope(db, binding)? != raw {
+            bail!("The previous terminal capture changed during launch.")
+        }
+        Ok(snapshot)
+    }
+
+    pub(crate) fn predecessor(db: &Connection, session: &str, epoch: &str) -> Result<Self> {
+        Ok(Self::read(db, session, epoch, None)?.0)
+    }
+
+    pub(crate) fn spend(
+        db: &Transaction<'_>,
+        session: &str,
+        epoch: &str,
+        boot: &str,
+    ) -> Result<()> {
+        let (_, envelope) = Self::read(db, session, epoch, Some(boot))?;
+        if db.execute(
+            "UPDATE resume_invocations SET state='spawning',updated_at=?1,prior_exit_json=?2
+             WHERE session_id=?3 AND transcript_epoch=?4 AND state='reserved'
+               AND resume_ordinal=(SELECT resume_count FROM sessions WHERE id=?3)",
+            params![Utc::now().to_rfc3339(), envelope, session, epoch],
+        )? != 1
+        {
+            bail!("The reserved resume changed before launch.")
+        }
+        Ok(())
+    }
+}
+
+enum SpawnStage {
+    Reserved,
+    AfterAgyReservation(SpawnPermit),
+}
+
 #[derive(Clone)]
 pub struct Store {
     #[cfg(test)]
     pub(crate) agy_writer_fixture_version: Option<String>,
     pub(crate) connection: Arc<Mutex<Connection>>,
+    pub(crate) readers: crate::supervisor::SessionRegistry,
     root_preparation: Arc<Mutex<()>>,
     pub(crate) cleanup: Arc<crate::workspace::cleanup::Runtime>,
     pub(crate) compatibility_bundles: Arc<crate::provider_compatibility::BundleSet>,
@@ -4079,6 +4317,7 @@ impl Store {
             codex_usage_cache: Arc::new(Mutex::new(BTreeMap::new())),
             schedule_preparation_clocks: None,
             root_preparation: Arc::new(Mutex::new(())),
+            readers: Default::default(),
             cleanup: Arc::default(),
         }
     }
@@ -4178,6 +4417,7 @@ impl Store {
             .to_owned();
         let mut reader = Self::open_current_readonly(Path::new(&path))?;
         reader.cleanup = Arc::clone(&self.cleanup);
+        reader.readers = self.readers.clone();
         Ok(reader)
     }
 
@@ -6557,9 +6797,83 @@ impl Store {
         monotonic_deadline: Option<std::time::Instant>,
         dispatch_enabled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
+        let owner = self.session_owner(session_id)?;
+        self.begin_spawn(
+            session_id,
+            transcript_epoch,
+            &owner,
+            boot_identity,
+            monotonic_deadline,
+            dispatch_enabled,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn begin_spawn(
+        &self,
+        session_id: &str,
+        transcript_epoch: &str,
+        owner: &SessionOwner,
+        boot_identity: &str,
+        monotonic_deadline: Option<std::time::Instant>,
+        dispatch_enabled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SpawnPermit> {
+        self.admit_spawn(
+            session_id,
+            transcript_epoch,
+            owner,
+            boot_identity,
+            monotonic_deadline,
+            dispatch_enabled,
+            SpawnStage::Reserved,
+        )
+    }
+
+    pub(crate) fn recheck_agy_spawn(
+        &self,
+        session_id: &str,
+        transcript_epoch: &str,
+        owner: &SessionOwner,
+        permit: SpawnPermit,
+        monotonic_deadline: Option<std::time::Instant>,
+        dispatch_enabled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        self.admit_spawn(
+            session_id,
+            transcript_epoch,
+            owner,
+            &crate::supervisor::system_boot_identity()?,
+            monotonic_deadline,
+            dispatch_enabled,
+            SpawnStage::AfterAgyReservation(permit),
+        )?;
+        Ok(())
+    }
+
+    fn admit_spawn(
+        &self,
+        session_id: &str,
+        transcript_epoch: &str,
+        owner: &SessionOwner,
+        boot_identity: &str,
+        monotonic_deadline: Option<std::time::Instant>,
+        dispatch_enabled: Option<&std::sync::atomic::AtomicBool>,
+        stage: SpawnStage,
+    ) -> Result<SpawnPermit> {
         let mut guard = self.admission_connection()?;
         let read = guard.transaction()?;
         let checked = crate::workspace::admission::Session::read(&read, session_id)?;
+        if matches!(&stage, SpawnStage::AfterAgyReservation(_))
+            && matches!(owner, SessionOwner::RoleGeneration(_))
+        {
+            crate::providers::require_session_profile(
+                &read,
+                &self.compatibility_bundles,
+                session_id,
+                transcript_epoch,
+                Provider::Agy,
+            )?;
+        }
         let reviewer:Option<String>=read.query_row("SELECT g.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
             WHERE s.id=?1 AND g.role IN ('code_reviewer','final_verifier','final_reviewer','single_agent_reviewer')",[session_id],|r|r.get(0)).optional()?;
         if let Some(attempt) = &reviewer {
@@ -6649,9 +6963,69 @@ impl Store {
         {
             bail!("The service is draining; this scheduled reservation cannot spawn")
         }
-        // A provider check cancelled after its reservation can no longer spawn.
+        if dispatch_enabled
+            .is_some_and(|enabled| !enabled.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            bail!("The service is stopping and cannot start this agent.")
+        }
+        let (binding, ordinal): (String, i64) = connection.query_row(
+            "SELECT json_array(s.id,s.transcript_epoch,s.role_generation_id,g.attempt_id,
+                    g.authority_generation,g.config_revision,s.resume_count,ri.id,
+                    s.provider_validation_invocation_id,i.batch_id,s.provider,s.capability_key,
+                    s.executable_version,s.launch_config_json,s.capability_identity_json,
+                    s.schedule_occurrence_id,s.schedule_authorization_id,s.setup_permit_id,
+                    s.first_use_id,s.native_session_id,g.role,g.lane_id,a.task_id,t.version),
+                    s.resume_count
+             FROM sessions s LEFT JOIN role_generations g ON g.id=s.role_generation_id
+             LEFT JOIN attempts a ON a.id=g.attempt_id LEFT JOIN tasks t ON t.id=a.task_id
+             LEFT JOIN provider_validation_invocations i ON i.id=s.provider_validation_invocation_id
+             LEFT JOIN resume_invocations ri ON ri.session_id=s.id AND ri.resume_ordinal=s.resume_count
+                   AND ri.transcript_epoch=s.transcript_epoch
+             WHERE s.id=?1 AND s.transcript_epoch=?2 AND s.status='launch_reserved'
+               AND s.interrupt_requested_at IS NULL AND (s.resume_count=0 OR ri.state=s.launch_state)
+               AND (s.role_generation_id IS NULL OR (g.status='launch_reserved' AND g.provider=s.provider
+                 AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=g.attempt_id)
+                 AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=g.attempt_id
+                   AND c.kind IN ('pause_now','cancel') AND c.state IN ('requested','draining'))))
+               AND (s.provider_validation_invocation_id IS NULL OR (i.state='reserved' AND i.provider=s.provider AND EXISTS(
+                 SELECT 1 FROM provider_validation_batches b WHERE b.id=i.batch_id AND b.state='running')))",
+            params![session_id, transcript_epoch],
+            |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()?.context("session launch reservation is stale before native spawn")?;
+        if session_owner_in(&connection, session_id)? != *owner || boot_identity.is_empty() {
+            bail!("The agent reservation changed before launch.")
+        }
+        if let SpawnStage::AfterAgyReservation(permit) = stage {
+            if binding != permit.binding || boot_identity != permit.boot {
+                bail!("The AGY reservation changed before terminal launch.")
+            }
+            // Upgrade a deferred read so a concurrent cancellation cannot win
+            // after inspection and leave us using an obsolete snapshot.
+            if connection.execute(
+                "UPDATE sessions SET launch_state='spawning' WHERE id=?1 AND provider='agy'
+                 AND launch_state='spawning' AND launch_boot_identity=?2 AND resume_count=0
+                 AND recovery_anchor_json IS NULL AND recovery_root_pid IS NULL
+                 AND recovery_process_group_id IS NULL AND process_identity_json IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM controls c JOIN role_generations g ON g.attempt_id=c.attempt_id
+                     WHERE g.id=sessions.role_generation_id AND c.kind IN
+                     ('cancel','pause_now','manager_stop','manager_change','setup_manager_change')
+                     AND c.state IN ('requested','draining','held'))",
+                params![session_id, boot_identity],
+            )? != 1 {
+                bail!("The AGY reservation changed before terminal launch.")
+            }
+            connection.commit()?;
+            return Ok(permit);
+        }
+        // Reserved resumes still expose the untouched prior transcript. Only spending
+        // the reservation moves that evidence out of the current invocation.
+        if ordinal > 0 {
+            PriorCapture::spend(&connection, session_id, transcript_epoch, boot_identity)?;
+        }
         let changed = connection.execute(
-            "UPDATE sessions SET launch_state='spawning',launch_boot_identity=?1,updated_at=?2
+            "UPDATE sessions SET launch_state='spawning',launch_boot_identity=?1,updated_at=?2,
+                    recovery_root_pid=NULL,recovery_process_group_id=NULL,recovery_anchor_json=NULL,
+                    process_identity_json=NULL,capture_state='capturing',capture_error=NULL
              WHERE id=?3 AND transcript_epoch=?4 AND status='launch_reserved' AND launch_state='reserved'
                AND (provider_validation_invocation_id IS NULL OR EXISTS(
                  SELECT 1 FROM provider_validation_invocations invocation
@@ -6663,13 +7037,11 @@ impl Store {
         if changed != 1 {
             bail!("session launch reservation is stale before native spawn")
         }
-        connection.execute(
-            "UPDATE resume_invocations SET state='spawning',updated_at=?1
-             WHERE session_id=?2 AND transcript_epoch=(SELECT transcript_epoch FROM sessions WHERE id=?2) AND state='reserved'",
-            params![Utc::now().to_rfc3339(), session_id],
-        )?;
         connection.commit()?;
-        Ok(())
+        Ok(SpawnPermit {
+            binding,
+            boot: boot_identity.to_owned(),
+        })
     }
 
     pub fn session_is_spawning_for_attachment(
@@ -6702,13 +7074,36 @@ impl Store {
         transcript_epoch: &str,
         process_json: &str,
     ) -> Result<()> {
+        let reader =
+            self.readers
+                .reader_binding(session_id, transcript_epoch, process_json, false)?;
         let now = Utc::now().to_rfc3339();
-        let mut connection = self.lock()?;
+        let mut db = self.lock()?;
+        let connection = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_reader_binding(&connection, session_id, reader)?;
+        // A native wrapper publishes the provider member before returning it.
+        // Never substitute another member of the group as the running provider.
+        if !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=?1 AND s.transcript_epoch=?2
+               AND s.process_identity_json IS NULL AND s.interrupt_requested_at IS NULL
+               AND (s.recovery_anchor_json IS NULL OR (
+                 s.launch_boot_identity=json_extract(s.recovery_anchor_json,'$.boot_identity')
+                 AND s.recovery_root_pid=json_extract(s.recovery_anchor_json,'$.pid')
+                 AND s.recovery_process_group_id=s.recovery_root_pid
+                 AND s.recovery_process_group_id=json_extract(?3,'$.process_group_id')
+                 AND EXISTS(SELECT 1 FROM session_processes p WHERE p.session_id=s.id
+                   AND p.pid=json_extract(?3,'$.pid') AND p.parent_pid=s.recovery_root_pid
+                   AND p.native_start_marker=json_extract(?3,'$.native_start_marker')
+                   AND p.process_group_id=s.recovery_process_group_id))))",
+            params![session_id, transcript_epoch, process_json],
+            |r| r.get::<_, bool>(0),
+        )? {
+            bail!("The reserved process changed before publication.")
+        }
         if let SessionOwner::ProviderValidationInvocation(invocation_id) =
             session_owner_in(&connection, session_id)?
         {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let transaction = connection;
             // A batch cancelled while this call was spawning makes the reservation stale.
             let changed = transaction.execute(
                 "UPDATE sessions SET status='running',launch_state='started',launch_error=NULL,
@@ -6731,7 +7126,14 @@ impl Store {
             transaction.commit()?;
             return Ok(());
         }
-        let connection = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let resumed: bool = connection.query_row(
+            "SELECT resume_count>0 FROM sessions WHERE id=?1",
+            [session_id],
+            |r| r.get(0),
+        )?;
+        let prior = resumed
+            .then(|| PriorCapture::predecessor(&connection, session_id, transcript_epoch))
+            .transpose()?;
         let changed = connection.execute(
             "UPDATE sessions SET status='running',launch_state='started',launch_error=NULL,
                     process_identity_json=?1,updated_at=?2
@@ -6765,11 +7167,18 @@ impl Store {
         if changed != 1 {
             bail!("session launch reservation is stale")
         }
-        connection.execute(
-            "UPDATE resume_invocations SET state='running',process_identity_json=?1,updated_at=?2
-             WHERE session_id=?3 AND transcript_epoch=(SELECT transcript_epoch FROM sessions WHERE id=?3) AND state='spawning'",
-            params![process_json, now, session_id],
-        )?;
+        if let Some(prior) = prior {
+            if connection.execute(
+                "UPDATE resume_invocations SET state='running',process_identity_json=?1,updated_at=?2,
+                     prior_exit_json=?5
+                 WHERE session_id=?3 AND transcript_epoch=?4 AND state='spawning'
+                   AND resume_ordinal=(SELECT resume_count FROM sessions WHERE id=?3)
+                   AND process_identity_json IS NULL",
+                params![process_json, now, session_id, transcript_epoch, prior.exit],
+            )? != 1 {
+                bail!("The resume changed before the agent started.")
+            }
+        }
         connection.execute(
             "UPDATE role_generations SET status = 'running', updated_at = ?1 WHERE id = (SELECT role_generation_id FROM sessions WHERE id = ?2)",
             params![now, session_id],
@@ -6870,8 +7279,91 @@ impl Store {
         connection.execute("INSERT INTO session_processes(session_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
              SELECT ?1,?2,?3,?4,?5,?6 WHERE EXISTS(
                SELECT 1 FROM sessions WHERE id=?1 AND transcript_epoch=?7
-                 AND (status='launch_reserved' OR process_identity_json=?8))
+                 AND ((status='launch_reserved' AND launch_state='spawning') OR process_identity_json=?8))
              ON CONFLICT(session_id,pid,native_start_marker) DO UPDATE SET process_group_id=excluded.process_group_id,parent_pid=excluded.parent_pid,last_seen_at=excluded.last_seen_at",params![session_id,pid as i64,start,pgid,ppid as i64,Utc::now().to_rfc3339(),transcript_epoch,invocation_process_json])?;
+        Ok(())
+    }
+
+    /// Adds only missing members, because recorded rows hold the first evidence.
+    pub(crate) fn retain_session_members(
+        &self,
+        generation: &SessionGeneration<'_>,
+        observed: &[SessionMember],
+    ) -> Result<bool> {
+        let mut db = self.lock()?;
+        if unrecorded_members(&db, generation.session, observed)?.is_empty()
+            || db.query_row("PRAGMA query_only", [], |row| row.get::<_, bool>(0))?
+        {
+            return Ok(false);
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !generation.accepts_members(&tx)? {
+            return Ok(false);
+        }
+        let missing = unrecorded_members(&tx, generation.session, observed)?;
+        let holds = CleanupHold::open(&tx, generation.session)?;
+        let now = Utc::now().to_rfc3339();
+        for member in &missing {
+            let inserted = tx.execute(
+                "INSERT INTO session_processes(session_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    generation.session,
+                    i64::from(member.pid),
+                    member.start,
+                    member.group,
+                    member.parent.map(i64::from),
+                    now
+                ],
+            )?;
+            if inserted != 1 {
+                bail!("Could not retain an observed session process.")
+            }
+        }
+        CleanupHold::carry_members(&tx, generation.session, &holds)?;
+        tx.commit()?;
+        Ok(!missing.is_empty())
+    }
+
+    pub(crate) fn session_members(
+        &self,
+        session: &str,
+        epoch: &str,
+        process_json: &str,
+    ) -> Result<Vec<MemberIdentity>> {
+        let db = self.lock()?;
+        let current: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND transcript_epoch=?2
+               AND ((status='launch_reserved' AND launch_state='spawning') OR process_identity_json=?3))",
+            params![session, epoch, process_json],
+            |row| row.get(0),
+        )?;
+        if !current {
+            return Ok(Vec::new());
+        }
+        recorded_members(&db, session)
+    }
+
+    pub(crate) fn refresh_session_members(
+        &self,
+        session: &str,
+        epoch: &str,
+        process_json: &str,
+        observed: &[SessionMember],
+    ) -> Result<()> {
+        let db = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        for (pid, start) in recorded_members(&db, session)? {
+            if observed.iter().any(|member| member.is(pid, &start)) {
+                db.execute(
+                    "UPDATE session_processes SET last_seen_at=?1
+                     WHERE session_id=?2 AND pid=?3 AND native_start_marker=?4 AND EXISTS(
+                       SELECT 1 FROM sessions WHERE id=?2 AND transcript_epoch=?5
+                         AND ((status='launch_reserved' AND launch_state='spawning') OR process_identity_json=?6))",
+                    params![now, session, i64::from(pid), start, epoch, process_json],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -6881,14 +7373,141 @@ impl Store {
         transcript_epoch: &str,
         anchor: &crate::domain::ProcessGenerationAnchor,
     ) -> Result<()> {
-        let connection = self.lock()?;
+        let mut db = self.lock()?;
+        let connection = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_current_anchor(&connection, session_id, anchor)?;
         let changed = connection.execute(
-            "UPDATE sessions SET recovery_root_pid=?1,recovery_process_group_id=?2,recovery_anchor_json=?3,launch_boot_identity=?4,updated_at=?5 WHERE id=?6 AND transcript_epoch=?7 AND status='launch_reserved'",
+            "UPDATE sessions SET recovery_root_pid=?1,recovery_process_group_id=?2,recovery_anchor_json=?3,updated_at=?5
+             WHERE id=?6 AND transcript_epoch=?7 AND status='launch_reserved' AND launch_state='spawning'
+               AND launch_boot_identity=?4 AND recovery_anchor_json IS NULL
+               AND recovery_root_pid IS NULL AND recovery_process_group_id IS NULL
+               AND ?1=?2 AND ?2>1 AND interrupt_requested_at IS NULL",
             params![i64::from(anchor.pid),anchor.process_group_id,serde_json::to_string(anchor)?,anchor.boot_identity,Utc::now().to_rfc3339(),session_id,transcript_epoch],
         )?;
         if changed != 1 {
             bail!("session disappeared before its generation anchor was durable")
         }
+        connection.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_spawn_failure(
+        &self,
+        session_id: &str,
+        generation: &str,
+        epoch: &str,
+        failure: &crate::supervisor::SpawnFailure,
+        resumed: bool,
+    ) -> Result<(bool, bool)> {
+        use crate::supervisor::SpawnFailure;
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let spent = !matches!(
+            failure,
+            SpawnFailure::ProvenNondelivery { spent: false, .. }
+        );
+        let current = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=?1 AND s.role_generation_id=?2
+               AND s.transcript_epoch=?3 AND s.status='launch_reserved' AND s.launch_state=?4
+               AND NOT EXISTS(SELECT 1 FROM role_generations g WHERE g.id=s.role_generation_id
+                 AND s.launch_state='reserved' AND s.resume_count>0 AND g.status IN ('replaced','revoked'))
+               AND (s.resume_count>0)=?5 AND (s.resume_count=0 OR EXISTS(
+                 SELECT 1 FROM resume_invocations ri WHERE ri.session_id=s.id
+                   AND ri.transcript_epoch=s.transcript_epoch AND ri.resume_ordinal=s.resume_count
+                   AND ri.state=s.launch_state)))",
+            params![
+                session_id,
+                generation,
+                epoch,
+                if spent { "spawning" } else { "reserved" },
+                resumed
+            ],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !current {
+            bail!("The launch outcome no longer belongs to this reservation. Refresh Watch.")
+        }
+        let outcome = match failure {
+            SpawnFailure::ProvenNondelivery {
+                reason,
+                owned_process_state,
+                ..
+            } => {
+                let (root, group, members) = owned_process_state.evidence();
+                if spent {
+                    Self::record_spawn_evidence_in(&tx, session_id, root, group, members, true)?;
+                }
+                if owned_process_state.is_quiescent() {
+                    let capture = match Self::refusal_capture(&tx, session_id, resumed) {
+                        Ok(capture) => capture,
+                        Err(error) => {
+                            let message =
+                                format!("{reason} Cannot verify startup capture: {error:#}");
+                            Self::hold_nondelivery_in(&tx, session_id, &message, resumed)?;
+                            tx.commit()?;
+                            // Callers propagate the original clean refusal on any Ok result.
+                            return Err(crate::trip::outcome_unknown(anyhow!(message)));
+                        }
+                    };
+                    if resumed {
+                        Self::restore_resume_in(
+                            &tx,
+                            session_id,
+                            ResumeRefusal::Launch(reason),
+                            capture,
+                        )?;
+                    } else {
+                        if spent && root.is_none() && group.is_none() && members.is_empty() {
+                            // Before an ordinary launch creates a child, the boot only
+                            // marks spent intent. AGY may already have run its helper.
+                            tx.execute(
+                                "UPDATE sessions SET launch_boot_identity=NULL
+                                 WHERE id=?1 AND provider!='agy' AND process_identity_json IS NULL
+                                   AND recovery_root_pid IS NULL AND recovery_process_group_id IS NULL
+                                   AND recovery_anchor_json IS NULL AND NOT EXISTS(
+                                     SELECT 1 FROM session_processes WHERE session_id=?1)",
+                                [session_id],
+                            )?;
+                        }
+                        Self::launch_failed_in(&tx, session_id, reason)?;
+                    }
+                } else {
+                    Self::hold_nondelivery_in(&tx, session_id, reason, resumed)?;
+                }
+                (false, owned_process_state.is_quiescent())
+            }
+            SpawnFailure::DeliveryUnknown {
+                reason,
+                root_pid,
+                process_group_id,
+                members,
+            } => {
+                Self::record_spawn_evidence_in(
+                    &tx,
+                    session_id,
+                    *root_pid,
+                    *process_group_id,
+                    members,
+                    false,
+                )?;
+                Self::hold_delivery_in(&tx, session_id, reason)?;
+                (true, false)
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    pub(crate) fn refuse_reservation(
+        &self,
+        session: &str,
+        generation: &str,
+        epoch: &str,
+        reason: &str,
+        resumed: bool,
+    ) -> Result<()> {
+        let refusal = crate::supervisor::SpawnFailure::proven(reason);
+        self.finish_spawn_failure(session, generation, epoch, &refusal, resumed)?;
         Ok(())
     }
 
@@ -6899,15 +7518,59 @@ impl Store {
         process_group_id: Option<i32>,
         members: &[ObservedProcessIdentity],
     ) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "UPDATE sessions SET recovery_root_pid=?1,recovery_process_group_id=?2,updated_at=?3 WHERE id=?4",
-            params![root_pid.map(i64::from), process_group_id, now, session_id],
+        Self::record_spawn_evidence_in(
+            &transaction,
+            session_id,
+            root_pid,
+            process_group_id,
+            members,
+            false,
         )?;
-        for member in members {
-            transaction.execute(
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn record_spawn_evidence_in(
+        transaction: &Transaction<'_>,
+        session_id: &str,
+        root_pid: Option<u32>,
+        process_group_id: Option<i32>,
+        members: &[ObservedProcessIdentity],
+        proven_nondelivery: bool,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        if transaction.execute(
+            "UPDATE sessions SET recovery_root_pid=COALESCE(recovery_root_pid,?1),
+                recovery_process_group_id=COALESCE(recovery_process_group_id,?2),updated_at=?3
+             WHERE id=?4 AND (NOT ?5 OR (
+               (recovery_root_pid IS NULL OR recovery_root_pid IS ?1)
+               AND (recovery_process_group_id IS NULL OR recovery_process_group_id IS ?2)))",
+            params![
+                root_pid.map(i64::from),
+                process_group_id,
+                now,
+                session_id,
+                proven_nondelivery
+            ],
+        )? != 1
+        {
+            bail!("Could not retain the launch process evidence.")
+        }
+        // Inventory and direct process lookups space the same birth marker differently.
+        let recorded = recorded_members(transaction, session_id)?;
+        let mut members = members.to_vec();
+        for member in &mut members {
+            if let Some((_, start)) = recorded.iter().find(|(pid, start)| {
+                *pid == member.pid
+                    && crate::domain::same_process_start(start, &member.native_start_marker)
+            }) {
+                member.native_start_marker.clone_from(start);
+            }
+        }
+        for member in &members {
+            if transaction.execute(
                 "INSERT INTO session_processes(session_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
                  VALUES(?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(session_id,pid,native_start_marker) DO UPDATE SET
@@ -6920,48 +7583,63 @@ impl Store {
                     i64::from(member.parent_pid),
                     now
                 ],
-            )?;
+            )? != 1 {
+                bail!("Could not retain a launch process observation.")
+            }
         }
-        let (anchor, boot): (Option<String>, Option<String>) = transaction.query_row(
-            "SELECT recovery_anchor_json,launch_boot_identity FROM sessions WHERE id=?1",
+        let (anchor, boot, resumed): (Option<String>, Option<String>, bool) = transaction.query_row(
+            "SELECT recovery_anchor_json,launch_boot_identity,resume_count>0 FROM sessions WHERE id=?1",
             params![session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        transaction.execute(
+        let evidence = serde_json::json!({
+            "provider_spawned":proven_nondelivery.then_some(false),
+            "wrapper_anchor":anchor.and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok()),
+            "launch_boot_identity":boot,
+            "root_pid":root_pid,
+            "process_group_id":process_group_id,
+            "observed_members":members
+        }).to_string();
+        let changed = transaction.execute(
             "UPDATE resume_invocations SET process_identity_json=?1,updated_at=?2
              WHERE session_id=?3 AND transcript_epoch=(SELECT transcript_epoch FROM sessions WHERE id=?3)
-               AND state IN ('reserved','spawning')",
-            params![
-                serde_json::json!({
-                    "provider_spawned":false,
-                    "wrapper_anchor":anchor.and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok()),
-                    "launch_boot_identity":boot,
-                    "root_pid":root_pid,
-                    "process_group_id":process_group_id,
-                    "observed_members":members
-                }).to_string(),
-                now,
-                session_id
-            ],
+               AND resume_ordinal=(SELECT resume_count FROM sessions WHERE id=?3)
+               AND state IN ('reserved','spawning') AND (NOT ?4 OR process_identity_json IS NULL)",
+            params![evidence, now, session_id, proven_nondelivery],
         )?;
-        transaction.commit()?;
+        if resumed && proven_nondelivery && changed != 1 {
+            bail!("Could not record the current resume refusal.")
+        }
         Ok(())
     }
 
     pub fn update_session_launch_failed(&self, session_id: &str, reason: &str) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
+        Self::launch_failed_in(&transaction, session_id, reason)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn launch_failed_in(
+        transaction: &Transaction<'_>,
+        session_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        if transaction.execute(
             "UPDATE sessions SET status='launch_failed',launch_state='failed',launch_error=?1,
                     exit_json=?2,updated_at=?3 WHERE id=?4",
             params![
                 reason,
-                serde_json::json!({"reason": reason}).to_string(),
+                serde_json::json!({"delivery":"proven_nondelivery","reason":reason}).to_string(),
                 now,
                 session_id
             ],
-        )?;
+        )? != 1
+        {
+            bail!("Could not record the failed launch.")
+        }
         transaction.execute(
             "UPDATE resume_invocations SET state='proven_nondelivery',error=?1,updated_at=?2
              WHERE session_id=?3 AND transcript_epoch=(SELECT transcript_epoch FROM sessions WHERE id=?3)
@@ -6987,7 +7665,6 @@ impl Store {
                AND state IN ('reserved','cancel_requested')",
             params![reason, now, session_id],
         )?;
-        transaction.commit()?;
         Ok(())
     }
 
@@ -6996,12 +7673,135 @@ impl Store {
         session_id: &str,
         reason: &str,
     ) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let capture = Self::refusal_capture(&transaction, session_id, true)?;
+        Self::restore_resume_in(
+            &transaction,
+            session_id,
+            ResumeRefusal::Launch(reason),
+            capture,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn recover_reserved_resume_in(
+        transaction: &Transaction<'_>,
+        session_id: &str,
+    ) -> Result<bool> {
+        match Self::refusal_capture(transaction, session_id, true) {
+            Ok(None) => {
+                Self::restore_resume_in(
+                    transaction,
+                    session_id,
+                    ResumeRefusal::ServiceRestart,
+                    None,
+                )?;
+                Ok(true)
+            }
+            Ok(Some(_)) => bail!("The interrupted resume already spent its launch intent."),
+            Err(error) => {
+                let reason = format!(
+                    "Service restarted before resume. Cannot verify the prior capture: {error:#}"
+                );
+                Self::hold_nondelivery_in(transaction, session_id, &reason, true)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn refusal_capture(
+        db: &Connection,
+        session: &str,
+        resumed: bool,
+    ) -> Result<Option<PriorCapture>> {
+        let (epoch, spent, failure, dedicated, sequence) = db.query_row(
+            "SELECT s.transcript_epoch,s.launch_state='spawning',s.capture_error,
+                    coalesce(m.dedicated,0),s.transcript_last_sequence
+             FROM sessions s LEFT JOIN resume_invocations i ON i.session_id=s.id
+               AND i.transcript_epoch=s.transcript_epoch AND i.resume_ordinal=s.resume_count
+             LEFT JOIN trip_review_resumes m ON m.invocation_id=i.id
+             WHERE s.id=?1 AND s.status='launch_reserved' AND (s.resume_count>0)=?2
+               AND (NOT ?2 OR i.state=s.launch_state)
+               AND ((s.launch_state='reserved' AND i.process_identity_json IS NULL)
+                 OR (s.launch_state='spawning' AND s.process_identity_json IS NULL
+                   AND s.exit_json IS NULL AND length(trim(s.launch_boot_identity))>0
+                   AND (s.capture_state='capturing' OR s.capture_error IS NOT NULL)
+                   AND ((s.recovery_anchor_json IS NULL AND s.recovery_root_pid IS NULL
+                     AND s.recovery_process_group_id IS NULL) OR (
+                     s.recovery_root_pid>1 AND s.recovery_process_group_id=s.recovery_root_pid
+                     AND json_extract(s.recovery_anchor_json,'$.pid')=s.recovery_root_pid
+                     AND json_extract(s.recovery_anchor_json,'$.process_group_id')=s.recovery_process_group_id
+                     AND json_extract(s.recovery_anchor_json,'$.boot_identity')=s.launch_boot_identity
+                     AND length(trim(json_extract(s.recovery_anchor_json,'$.native_start_marker')))>0))
+                   AND (NOT ?2 OR (
+                     json_type(i.process_identity_json,'$.provider_spawned')='false'
+                     AND json_extract(i.process_identity_json,'$.launch_boot_identity')=s.launch_boot_identity
+                     AND json_extract(i.process_identity_json,'$.root_pid') IS s.recovery_root_pid
+                     AND json_extract(i.process_identity_json,'$.process_group_id') IS s.recovery_process_group_id
+                     AND json_type(i.process_identity_json,'$.observed_members')='array'
+                     AND (s.recovery_root_pid IS NOT NULL OR (
+                       json_type(i.process_identity_json,'$.wrapper_anchor')='null'
+                       AND json_array_length(i.process_identity_json,'$.observed_members')=0))
+                     AND json_extract(i.process_identity_json,'$.wrapper_anchor.native_start_marker')
+                       IS json_extract(s.recovery_anchor_json,'$.native_start_marker')))))",
+            params![session, resumed],
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, i64>(4)?,
+            )),
+        ).context("The launch or terminal evidence changed before refusal.")?;
+        if !spent {
+            if resumed {
+                // The previous capture is still in place, but its reservation
+                // must pass the same checks as it would before spending intent.
+                PriorCapture::predecessor(db, session, &epoch)?;
+            }
+            return Ok(None);
+        }
+        if let Some(error) = failure {
+            bail!("Startup capture failed: {error}")
+        }
+        if sequence < 0 {
+            bail!("Invalid startup transcript position.")
+        }
+        let capture = resumed
+            .then(|| PriorCapture::predecessor(db, session, &epoch))
+            .transpose()?;
+        if dedicated
+            && capture
+                .as_ref()
+                .is_none_or(|prior| prior.sequence != sequence)
+        {
+            bail!("The retained review transcript position changed before delivery.")
+        }
+        Ok(capture)
+    }
+
+    fn restore_resume_in(
+        transaction: &Transaction<'_>,
+        session_id: &str,
+        refusal: ResumeRefusal<'_>,
+        capture: Option<PriorCapture>,
+    ) -> Result<()> {
+        let (reason, launch_error) = match refusal {
+            ResumeRefusal::Launch(reason) => {
+                (reason, format!("resume proven not delivered: {reason}"))
+            }
+            ResumeRefusal::ServiceRestart => (
+                "service restarted before native resume spawn began",
+                "resume proven not delivered before service restart".to_owned(),
+            ),
+        };
+        let now = Utc::now().to_rfc3339();
         let prior: Option<(Option<String>,Option<String>,Option<String>,Option<String>,Option<i64>,Option<i32>)> = transaction.query_row(
             "SELECT prior_exit_json,prior_transcript_epoch,prior_launch_boot_identity,prior_recovery_anchor_json,prior_recovery_root_pid,prior_recovery_process_group_id FROM resume_invocations
              WHERE session_id=?1 AND transcript_epoch=(SELECT transcript_epoch FROM sessions WHERE id=?1)
+               AND resume_ordinal=(SELECT resume_count FROM sessions WHERE id=?1)
                AND state IN ('reserved','spawning')",
             params![session_id],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
@@ -7011,27 +7811,49 @@ impl Store {
         let prior_epoch = prior_epoch.ok_or_else(|| {
             anyhow!("resume history predates preservation of its prior transcript epoch")
         })?;
+        let mut prior_exit = prior_exit;
+        if let Some(capture) = capture {
+            prior_exit = capture.exit;
+            if transaction.execute(
+                "UPDATE sessions SET capture_state=?1,capture_error=?2,process_identity_json=?3,
+                    transcript_last_sequence=?4 WHERE id=?5 AND launch_state='spawning'
+                    AND capture_state='capturing' AND capture_error IS NULL",
+                params![
+                    capture.state,
+                    capture.error,
+                    capture.process,
+                    capture.sequence,
+                    session_id
+                ],
+            )? != 1
+            {
+                bail!("Could not restore the previous terminal capture.")
+            }
+        }
         let changed = transaction.execute(
-            "UPDATE resume_invocations SET state='proven_nondelivery',error=?1,updated_at=?2
+            "UPDATE resume_invocations SET state='proven_nondelivery',error=?1,updated_at=?2,prior_exit_json=?4
              WHERE session_id=?3 AND transcript_epoch=(SELECT transcript_epoch FROM sessions WHERE id=?3)
+               AND resume_ordinal=(SELECT resume_count FROM sessions WHERE id=?3)
                AND state IN ('reserved','spawning')",
-            params![reason, now, session_id],
+            params![reason, now, session_id, prior_exit],
         )?;
         if changed != 1 {
             bail!("session has no current resumable invocation failure to restore")
         }
-        transaction.execute(
+        if transaction.execute(
             "UPDATE sessions SET status='exited',launch_state='finished',launch_error=?1,
-                    exit_json=?2,transcript_epoch=?3,launch_boot_identity=?4,recovery_anchor_json=?5,recovery_root_pid=?6,
+                    exit_json=?2,
+                    transcript_epoch=?3,launch_boot_identity=?4,recovery_anchor_json=?5,recovery_root_pid=?6,
                     recovery_process_group_id=?7,readiness_state='unknown',updated_at=?8 WHERE id=?9",
-            params![format!("resume proven not delivered: {reason}"),prior_exit,prior_epoch,prior_boot,prior_anchor,prior_root,prior_group,now,session_id],
-        )?;
+            params![launch_error,prior_exit,prior_epoch,prior_boot,prior_anchor,prior_root,prior_group,now,session_id],
+        )? != 1 {
+            bail!("Could not restore the previous invocation.")
+        }
         transaction.execute(
             "UPDATE role_generations SET status='exited',updated_at=?1
              WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?2)",
             params![now, session_id],
         )?;
-        transaction.commit()?;
         Ok(())
     }
 
@@ -7041,41 +7863,58 @@ impl Store {
         reason: &str,
         resumed: bool,
     ) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::hold_nondelivery_in(&transaction, session_id, reason, resumed)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn hold_nondelivery_in(
+        transaction: &Transaction<'_>,
+        session_id: &str,
+        reason: &str,
+        resumed: bool,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
         if let SessionOwner::ProviderValidationInvocation(invocation_id) =
-            session_owner_in(&transaction, session_id)?
+            session_owner_in(transaction, session_id)?
         {
             hold_uncertain_validation_session_in(
-                &transaction,
+                transaction,
                 session_id,
                 &invocation_id,
                 "provider_nondelivery_cleanup_unknown",
                 reason,
                 &now,
             )?;
-            transaction.commit()?;
             return Ok(());
         }
-        let (attempt, task): (String, String) = transaction.query_row(
-            "SELECT rg.attempt_id,a.task_id FROM sessions s
+        let (attempt, task, reserved_epoch): (String, String, Option<String>) = transaction.query_row(
+            "SELECT rg.attempt_id,a.task_id,CASE WHEN s.launch_state='reserved' THEN s.transcript_epoch END
+             FROM sessions s
              JOIN role_generations rg ON rg.id=s.role_generation_id
              JOIN attempts a ON a.id=rg.attempt_id WHERE s.id=?1",
             params![session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        transaction.execute(
+        if transaction.execute(
             "UPDATE sessions SET status='recovery_required',launch_state='provider_nondelivery_cleanup_unknown',
                     launch_error=?1,readiness_state='unknown',updated_at=?2 WHERE id=?3",
             params![reason, now, session_id],
-        )?;
-        transaction.execute(
+        )? != 1 {
+            bail!("Could not retain the launch for recovery.")
+        }
+        let changed = transaction.execute(
             "UPDATE resume_invocations SET state='proven_nondelivery_cleanup_unknown',error=?1,updated_at=?2
              WHERE session_id=?3 AND transcript_epoch=(SELECT transcript_epoch FROM sessions WHERE id=?3)
+               AND resume_ordinal=(SELECT resume_count FROM sessions WHERE id=?3)
                AND state IN ('reserved','spawning')",
             params![reason, now, session_id],
         )?;
+        if resumed && changed != 1 {
+            bail!("Could not retain the resume for recovery.")
+        }
         transaction.execute(
             "UPDATE role_generations SET status='recovery_required',updated_at=?1
              WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?2)",
@@ -7096,7 +7935,7 @@ impl Store {
             params![now, attempt],
         )?;
         crate::permissions::expire_session_in_transaction(
-            &transaction,
+            transaction,
             session_id,
             "owned wrapper cleanup remained uncertain after proven provider nondelivery",
         )?;
@@ -7111,23 +7950,7 @@ impl Store {
             params![session_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
-        let members = {
-            let mut statement = transaction.prepare(
-                "SELECT pid,parent_pid,process_group_id,native_start_marker FROM session_processes
-                 WHERE session_id=?1 ORDER BY pid,native_start_marker",
-            )?;
-            let rows = statement
-                .query_map(params![session_id], |row| {
-                    Ok(serde_json::json!({
-                        "pid":row.get::<_,i64>(0)?,
-                        "parent_pid":row.get::<_,i64>(1)?,
-                        "process_group_id":row.get::<_,i32>(2)?,
-                        "native_start_marker":row.get::<_,String>(3)?
-                    }))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
+        let members = cleanup_member_evidence(transaction, session_id)?;
         let fallback_process_evidence = serde_json::json!({
             "provider_spawned":false,
             "wrapper_anchor":anchor.and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok()),
@@ -7136,37 +7959,56 @@ impl Store {
             "process_group_id":process_group_id,
             "observed_members":members
         });
-        let failed_process_evidence = transaction
-            .query_row(
-                "SELECT process_identity_json FROM resume_invocations
-                 WHERE session_id=?1 AND transcript_epoch=(SELECT transcript_epoch FROM sessions WHERE id=?1)
-                 ORDER BY resume_ordinal DESC LIMIT 1",
-                params![session_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten()
-            .and_then(|value| serde_json::from_str(&value).ok())
-            .unwrap_or(fallback_process_evidence);
-        let detail = serde_json::json!({
+        let unspent_resume = resumed && reserved_epoch.is_some();
+        let mut detail = serde_json::json!({
             "kind":"provider_nondelivery_cleanup_unknown",
             "provider_delivery":"proven_nondelivery",
             "owned_process_state":"uncertain",
             "reason":reason,
             "resume_invocation":resumed,
             "additional_review_round_spent":false,
-            "exact_retry_allowed_after_positive_quiescence":resumed,
-            "fresh_replacement_allowed_after_positive_quiescence":true
+            "exact_retry_allowed_after_positive_quiescence":resumed && !unspent_resume,
+            "fresh_replacement_allowed_after_positive_quiescence":!unspent_resume
         });
+        let failed_process_evidence = if resumed {
+            let (id, ordinal, epoch, generation, process) = transaction.query_row(
+                "SELECT i.id,i.resume_ordinal,i.transcript_epoch,s.role_generation_id,i.process_identity_json
+                 FROM sessions s JOIN resume_invocations i ON i.session_id=s.id
+                 WHERE s.id=?1 AND i.resume_ordinal=s.resume_count AND i.transcript_epoch=s.transcript_epoch
+                   AND i.state='proven_nondelivery_cleanup_unknown'",
+                [session_id],
+                |r| Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                )),
+            )?;
+            detail["resume_invocation_id"] = id.into();
+            detail["resume_ordinal"] = ordinal.into();
+            detail["transcript_epoch"] = epoch.into();
+            detail["role_generation_id"] = generation.into();
+            process
+                .and_then(|value| serde_json::from_str(&value).ok())
+                .unwrap_or(fallback_process_evidence)
+        } else {
+            fallback_process_evidence
+        };
+        if unspent_resume {
+            detail["launch_state"] = "reserved".into();
+        } else if resumed {
+            Self::correct_dedicated_recheck_guidance(transaction, session_id, &mut detail)?;
+        }
         let existing: Option<(String, String)> = transaction
             .query_row(
                 "SELECT id,detail_json FROM recovery_records
-                 WHERE session_id=?1 AND state='attention_required' ORDER BY created_at LIMIT 1",
-                params![session_id],
+                 WHERE session_id=?1 AND state='attention_required' AND NOT ?2 ORDER BY created_at LIMIT 1",
+                params![session_id, resumed],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some((record, prior)) = existing {
+        let recorded = if let Some((record, prior)) = existing {
             let mut merged = serde_json::from_str::<serde_json::Value>(&prior)
                 .unwrap_or_else(|_| serde_json::json!({}));
             if let (Some(target), Some(source)) = (merged.as_object_mut(), detail.as_object()) {
@@ -7177,7 +8019,7 @@ impl Store {
             transaction.execute(
                 "UPDATE recovery_records SET detail_json=?1,process_identity_json=?2,updated_at=?3 WHERE id=?4",
                 params![merged.to_string(), failed_process_evidence.to_string(), now, record],
-            )?;
+            )?
         } else {
             transaction.execute(
                 "INSERT INTO recovery_records(id,session_id,attempt_id,state,process_identity_json,detail_json,created_at,updated_at)
@@ -7191,10 +8033,140 @@ impl Store {
                     now,
                     session_id
                 ],
-            )?;
+            )?
+        };
+        if recorded != 1 {
+            bail!("Could not record the launch recovery hold.")
         }
-        transaction.commit()?;
         Ok(())
+    }
+
+    // Quiescence can clear process ownership, but cannot repair a conflicting predecessor.
+    pub(crate) fn resume_conflicts(
+        db: &Connection,
+        attempt: &str,
+        session: Option<&str>,
+    ) -> Result<Vec<ResumeConflict>> {
+        let mut statement = db.prepare(
+            "SELECT s.id,rc.state IS 'admitting',a.status='cancelled' AND t.lifecycle='cancelled',
+                    count(r.id),r.id,r.state,r.process_identity_json,
+                    CASE WHEN json_valid(r.detail_json) THEN
+                      i.resume_ordinal>0 AND length(trim(i.transcript_epoch))>0
+                      AND length(trim(r.id))>0 AND s.status IN ('recovery_required','exited')
+                      AND json_extract(r.detail_json,'$.provider_delivery')='proven_nondelivery'
+                      AND (json_extract(r.detail_json,'$.launch_state')='reserved'
+                        OR (r.state='resolved_quiescent'
+                          AND json_extract(r.detail_json,'$.launch_state')='provider_nondelivery_cleanup_unknown'))
+                      AND json_type(r.detail_json,'$.resume_invocation')='true'
+                      AND json_extract(r.detail_json,'$.role_generation_id')=g.id
+                      AND json_extract(r.detail_json,'$.resume_invocation_id')=i.id
+                      AND json_type(r.detail_json,'$.resume_ordinal')='integer'
+                      AND json_extract(r.detail_json,'$.resume_ordinal')=i.resume_ordinal
+                      AND json_type(r.detail_json,'$.exact_retry_allowed_after_positive_quiescence')='false'
+                      AND json_type(r.detail_json,'$.fresh_replacement_allowed_after_positive_quiescence')='false'
+                      AND (rc.state IS NOT 'admitting' OR (rc.attempt_id=a.id AND rc.task_id=t.id))
+                      AND ((r.state='attention_required' AND r.resolved_at IS NULL)
+                        OR (r.resolved_at IS NOT NULL AND s.status='exited'
+                         AND ((r.state='resolved_cancelled' AND EXISTS(
+                           SELECT 1 FROM json_each(r.detail_json,'$.verification.verification') proof
+                           JOIN json_each(CASE WHEN proof.type='object' THEN proof.value END,'$.sessions') member
+                           WHERE CASE WHEN proof.type='object' AND member.type='object' THEN
+                             json_extract(proof.value,'$.attempt_id')=a.id
+                             AND json_extract(member.value,'$.session_id')=s.id END))
+                         OR (r.state='resolved_quiescent'
+                           AND json_extract(r.detail_json,'$.verification.session_id')=s.id
+                           AND json_type(r.detail_json,'$.verification.verification')='object'
+                           AND json_type(r.detail_json,'$.verification.ownership_proof')='text'))))
+                    ELSE 0 END
+             FROM role_generations g JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+             JOIN sessions s ON s.role_generation_id=g.id
+             JOIN resume_invocations i ON i.session_id=s.id AND i.resume_ordinal=s.resume_count
+               AND i.transcript_epoch=s.transcript_epoch
+             LEFT JOIN restart_candidates rc ON rc.session_id=s.id
+             LEFT JOIN recovery_records r ON r.session_id=s.id AND r.attempt_id=g.attempt_id
+               AND CASE WHEN json_valid(r.detail_json) THEN
+                 json_extract(r.detail_json,'$.kind')='provider_nondelivery_cleanup_unknown'
+                 AND json_extract(r.detail_json,'$.transcript_epoch')=i.transcript_epoch
+               ELSE 0 END
+             WHERE g.attempt_id=?1 AND (?2 IS NULL OR s.id=?2) AND g.status NOT IN ('replaced','revoked')
+               AND i.state='proven_nondelivery_cleanup_unknown' AND i.process_identity_json IS NULL
+             GROUP BY i.id",
+        )?;
+        let mut rows = statement.query(params![attempt, session])?;
+        let mut conflicts = Vec::new();
+        while let Some(row) = rows.next()? {
+            let session: String = row.get(0)?;
+            let identity: Option<String> = row.get(6)?;
+            let state = match identity {
+                Some(identity)
+                    if row.get::<_, i64>(3)? == 1
+                        && row.get::<_, Option<bool>>(7)? == Some(true)
+                        && crate::workflow::nondelivery_recovery_identity_current(
+                            db, &session, &identity,
+                        )? =>
+                {
+                    match (row.get::<_, String>(5)?.as_str(), row.get::<_, bool>(2)?) {
+                        ("resolved_cancelled" | "resolved_quiescent", true) => {
+                            ResumeHold::Cancelled
+                        }
+                        ("attention_required", false) => ResumeHold::Open(row.get(4)?),
+                        ("resolved_quiescent", false) => ResumeHold::Confirmed(row.get(4)?),
+                        _ => ResumeHold::Unbound,
+                    }
+                }
+                _ => ResumeHold::Unbound,
+            };
+            conflicts.push(ResumeConflict {
+                state,
+                admitting: row.get(1)?,
+            });
+        }
+        Ok(conflicts)
+    }
+
+    pub(crate) fn held_restart_admission(
+        db: &Connection,
+        attempt: &str,
+        session: &str,
+    ) -> Result<bool> {
+        Ok(Self::resume_conflicts(db, attempt, Some(session))?
+            .iter()
+            .any(ResumeConflict::owns_admission))
+    }
+
+    pub(crate) fn has_resume_conflict(db: &Connection, attempt: &str) -> Result<bool> {
+        Ok(Self::resume_conflicts(db, attempt, None)?
+            .iter()
+            .any(|conflict| !matches!(conflict.state, ResumeHold::Cancelled)))
+    }
+
+    pub(crate) fn require_consistent_resume_history(db: &Connection, attempt: &str) -> Result<()> {
+        if !Self::resume_conflicts(db, attempt, None)?.is_empty() {
+            bail!(
+                "Conflicting resume evidence prevents retry or replacement. Review task recovery."
+            )
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resume_conflict_disposition(
+        db: &Connection,
+        attempt: &str,
+    ) -> Result<Option<(&'static str, &'static str)>> {
+        if !Self::has_resume_conflict(db, attempt)? {
+            return Ok(None);
+        }
+        let active: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+             WHERE g.attempt_id=?1 AND s.status IN ('launch_reserved','running','interrupt_requested'))",
+            [attempt],
+            |r| r.get(0),
+        )?;
+        Ok(Some(if active {
+            ("running", "none")
+        } else {
+            ("held", "paused")
+        }))
     }
 
     pub fn release_restart_hold_for_fresh_dispatch(
@@ -7224,6 +8196,7 @@ impl Store {
         if !matches!(source, "human_continue" | "human_recovery") {
             bail!("To release the restart hold, choose Continue or a recovery action")
         }
+        Self::require_consistent_resume_history(transaction, attempt_id)?;
         let candidates = {
             let mut statement = transaction.prepare(
                 "SELECT rc.session_id,s.status,COALESCE(json_extract(s.exit_json,'$.process_group_quiescent'),0),rc.state,rc.result_json
@@ -7311,6 +8284,33 @@ impl Store {
         Ok(candidates.len())
     }
 
+    fn correct_dedicated_recheck_guidance(
+        db: &Connection,
+        session_id: &str,
+        detail: &mut serde_json::Value,
+    ) -> Result<()> {
+        let dedicated: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s
+             JOIN role_generations g ON g.id=s.role_generation_id
+             JOIN resume_invocations i ON i.session_id=s.id AND i.resume_ordinal=s.resume_count
+               AND i.transcript_epoch=s.transcript_epoch AND i.state='proven_nondelivery_cleanup_unknown'
+             JOIN trip_review_resumes m ON m.invocation_id=i.id AND m.dedicated=1
+             JOIN review_requests r ON r.id=m.request_id AND r.session_id=s.id
+               AND r.role_generation_id=g.id AND r.attempt_id=g.attempt_id
+               AND r.settings_revision=g.config_revision AND r.review_kind='code'
+             WHERE s.id=?1 AND g.role='code_reviewer')",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        // Quiescence alone leaves the attempted epoch in place. A dedicated
+        // recheck requires the restored predecessor.
+        if dedicated && detail.is_object() {
+            detail["exact_retry_allowed_after_positive_quiescence"] = false.into();
+            detail["fresh_replacement_allowed_after_positive_quiescence"] = false.into();
+        }
+        Ok(())
+    }
+
     pub fn preserve_proven_nondelivery_recovery_detail(
         &self,
         session_id: &str,
@@ -7369,6 +8369,7 @@ impl Store {
                     serde_json::Value::Bool(false),
                 );
             }
+            Self::correct_dedicated_recheck_guidance(&transaction, session_id, &mut merged)?;
             transaction.execute(
                 "UPDATE recovery_records SET detail_json=?1,updated_at=?2 WHERE id=?3",
                 params![merged.to_string(), now, record_id],
@@ -7378,22 +8379,177 @@ impl Store {
         Ok(())
     }
 
-    pub fn mark_session_delivery_ambiguous(&self, session_id: &str, reason: &str) -> Result<()> {
+    pub(crate) fn record_terminal_observation(
+        &self,
+        session: &str,
+        owner: &SessionOwner,
+        epoch: &str,
+        process: &str,
+        leader: &crate::domain::ProcessGenerationAnchor,
+        eof: bool,
+        capture_failed: bool,
+    ) -> Result<bool> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if session_owner_in(&tx, session)? != *owner
+            || !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND transcript_epoch=?2
+             AND process_identity_json=?3 AND launch_boot_identity=?4 AND recovery_anchor_json=?5
+             AND recovery_root_pid=json_extract(?5,'$.pid')
+             AND recovery_process_group_id=json_extract(?5,'$.process_group_id')
+             AND status IN ('running','interrupt_requested','recovery_required','exited'))",
+                params![
+                    session,
+                    epoch,
+                    process,
+                    leader.boot_identity,
+                    serde_json::to_string(leader)?
+                ],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(false);
+        }
         let now = Utc::now().to_rfc3339();
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if capture_failed {
+            tx.execute(
+                "UPDATE sessions SET capture_state='failed',capture_error='Terminal output could not be saved.',
+                    updated_at=?1 WHERE id=?2 AND capture_state='capturing'",
+                params![now,session],
+            )?;
+        }
+        let open = unresolved_terminal(&tx, session)?;
+        if open != eof {
+            tx.commit()?;
+            return Ok(true);
+        }
+        let detail = serde_json::json!({
+            "transcript_epoch":epoch,"boot_identity":leader.boot_identity,
+            "process_identity_json":process,"owner":owner
+        });
+        let code = if eof {
+            if !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM audit_events WHERE entity_kind='session'
+                 AND entity_id=?1 AND event_code='session.terminal.unresolved' AND detail_json=?2)",
+                params![session, detail.to_string()],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Ok(false);
+            }
+            "session.terminal.closed"
+        } else {
+            let reason = "Terminal closure is unconfirmed. Check Watch before retrying.";
+            // Keep the Stop clock and any other recovery decision independent of this reader.
+            let (stopping, held) = tx.query_row(
+                "SELECT status='interrupt_requested' AND interrupt_requested_at IS NOT NULL,
+                        EXISTS(SELECT 1 FROM recovery_records WHERE session_id=?1 AND state='attention_required')
+                 FROM sessions WHERE id=?1",
+                [session],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+            )?;
+            if !held && !stopping {
+                Self::hold_delivery_in(&tx, session, reason)?;
+            } else if let SessionOwner::RoleGeneration(generation) = owner {
+                tx.execute(
+                    "INSERT INTO recovery_records(id,session_id,attempt_id,state,process_identity_json,
+                         detail_json,created_at,updated_at)
+                     SELECT ?1,?2,attempt_id,'attention_required',?3,
+                         json_object('kind','terminal_unresolved','reason',?4,'role_generation_id',id,
+                                     'transcript_epoch',?5,'boot_identity',?6),?7,?7
+                     FROM role_generations WHERE id=?8",
+                    params![uuid::Uuid::new_v4().to_string(), session, process, reason, epoch,
+                        leader.boot_identity, now, generation],
+                )?;
+            } else if !held {
+                Self::hold_delivery_in(&tx, session, reason)?;
+            }
+            "session.terminal.unresolved"
+        };
+        tx.execute(
+            "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+             VALUES(?1,?2,'service',?3,'session',?4,?5,?6)",
+            params![uuid::Uuid::new_v4().to_string(),uuid::Uuid::new_v4().to_string(),
+                code,session,detail.to_string(),now],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn hold_invocation(
+        &self,
+        session: &str,
+        owner: &SessionOwner,
+        epoch: &str,
+        process: &str,
+        leader: &crate::domain::ProcessGenerationAnchor,
+        reason: &str,
+    ) -> Result<()> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if session_owner_in(&tx, session)? != *owner || tx.execute(
+            "UPDATE sessions SET process_identity_json=?1 WHERE id=?2 AND transcript_epoch=?3
+               AND recovery_anchor_json=?4 AND launch_boot_identity=?5
+               AND ((status IN ('running','interrupt_requested') AND process_identity_json=?1)
+                 OR (status='launch_reserved' AND launch_state='spawning' AND process_identity_json IS NULL))",
+            params![process, session, epoch, serde_json::to_string(leader)?, leader.boot_identity],
+        )? != 1 {
+            bail!("The process no longer belongs to the active invocation.")
+        }
+        tx.execute(
+            "UPDATE resume_invocations SET process_identity_json=?1
+             WHERE session_id=?2 AND transcript_epoch=?3 AND state='spawning'",
+            params![process, session, epoch],
+        )?;
+        Self::hold_delivery_in(&tx, session, reason)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn hold_failed_interrupt(
+        &self,
+        session: &str,
+        epoch: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_session_epoch(&tx, session, Some(epoch))?;
+        if tx.query_row(
+            "SELECT status='interrupt_requested' FROM sessions WHERE id=?1",
+            [session],
+            |row| row.get::<_, bool>(0),
+        )? {
+            Self::hold_delivery_in(&tx, session, reason)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_session_delivery_ambiguous(&self, session_id: &str, reason: &str) -> Result<()> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::hold_delivery_in(&tx, session_id, reason)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn hold_delivery_in(
+        transaction: &Transaction<'_>,
+        session_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
         if let SessionOwner::ProviderValidationInvocation(invocation_id) =
-            session_owner_in(&transaction, session_id)?
+            session_owner_in(transaction, session_id)?
         {
             hold_uncertain_validation_session_in(
-                &transaction,
+                transaction,
                 session_id,
                 &invocation_id,
                 "delivery_unknown",
                 reason,
                 &now,
             )?;
-            transaction.commit()?;
             return Ok(());
         }
         let (attempt, prior_attention, prior_status, generation, epoch): (String,String,String,String,String) = transaction.query_row(
@@ -7416,9 +8572,13 @@ impl Store {
                 params![session_id, generation, epoch, attempt],
                 |row| row.get::<_, bool>(0),
             )?;
+        // A later survivor or delivery hold must not disarm a reader's pending Stop.
         transaction.execute(
-            "UPDATE sessions SET status='recovery_required',launch_state='delivery_unknown',launch_error=?1,readiness_state='unknown',updated_at=?2 WHERE id=?3",
-            params![reason,now,session_id],
+            "UPDATE sessions SET status=CASE WHEN status='interrupt_requested'
+                    AND interrupt_requested_at IS NOT NULL AND ?4 THEN status ELSE 'recovery_required' END,
+                launch_state='delivery_unknown',launch_error=?1,readiness_state='unknown',updated_at=?2
+             WHERE id=?3",
+            params![reason, now, session_id, unresolved_terminal(transaction, session_id)?],
         )?;
         transaction.execute(
             "UPDATE resume_invocations SET state='delivery_unknown',error=?1,updated_at=?2
@@ -7439,28 +8599,91 @@ impl Store {
             params![now, attempt],
         )?;
         crate::permissions::expire_session_in_transaction(
-            &transaction,
+            transaction,
             session_id,
             "provider session delivery became uncertain",
         )?;
         transaction.execute("INSERT INTO recovery_records(id,session_id,attempt_id,state,process_identity_json,detail_json,created_at,updated_at) SELECT ?1,s.id,rg.attempt_id,'attention_required',s.process_identity_json,?2,?3,?3 FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id WHERE s.id=?4 AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE session_id=?4 AND state='attention_required')",
             params![uuid::Uuid::new_v4().to_string(),serde_json::json!({"kind":"provider_delivery_unknown","reason":reason,"replacement_allowed_after_quiescence":true,"prior_task_attention":prior_attention,"prior_attempt_status":prior_status,"role_generation_id":generation,"transcript_epoch":epoch}).to_string(),now,session_id])?;
-        transaction.commit()?;
         Ok(())
     }
 
+    pub(crate) fn finish_current_resume(
+        transaction: &Transaction<'_>,
+        session_id: &str,
+        now: &str,
+    ) -> Result<()> {
+        transaction.execute(
+            "UPDATE resume_invocations SET state='exited',updated_at=?1
+             WHERE session_id=?2 AND state='running'
+               AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=?2 AND s.status='exited' AND s.resume_count>0
+                 AND s.resume_count=resume_invocations.resume_ordinal
+                 AND s.transcript_epoch=resume_invocations.transcript_epoch
+                 AND s.process_identity_json=resume_invocations.process_identity_json)",
+            params![now, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn settle_confirmed_terminal_stop(
+        transaction: &mut Transaction<'_>,
+        session_id: &str,
+        recovery_id: &str,
+        now: &str,
+    ) -> Result<bool> {
+        let terminal: Option<(String, String, Option<String>, String)> = transaction
+            .query_row(
+                "SELECT r.process_identity_json,json_extract(r.detail_json,'$.transcript_epoch'),
+                        s.interrupt_requested_at,
+                        json_set(s.exit_json,'$.app_stop_requested',json('true'))
+                   FROM recovery_records r JOIN sessions s ON s.id=r.session_id
+                  WHERE r.id=?1 AND r.session_id=?2 AND r.state='resolved_quiescent'
+                    AND json_extract(r.detail_json,'$.kind')='terminal_unresolved'
+                    AND EXISTS(SELECT 1 FROM recovery_records d
+                                WHERE d.session_id=r.session_id AND d.attempt_id=r.attempt_id
+                                  AND d.state='attention_required'
+                                  AND json_extract(d.detail_json,'$.kind')='graceful_stop_deadline')",
+                params![recovery_id, session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((process, epoch, requested_at, exit)) = terminal else {
+            return Ok(false);
+        };
+        // Both incidents must settle together or the deadline loses its Stop actions.
+        if requested_at.is_none()
+            || !Self::settle_graceful_stop_recovery_after_quiescence(
+                transaction,
+                session_id,
+                &epoch,
+                &process,
+                requested_at.as_deref(),
+                &exit,
+                now,
+            )?
+        {
+            bail!("Could not settle the matching Stop deadline. Refresh recovery.")
+        }
+        transaction.execute(
+            "UPDATE sessions SET launch_state='finished',interrupt_requested_at=NULL,exit_json=?1
+              WHERE id=?2",
+            params![exit, session_id],
+        )?;
+        Ok(true)
+    }
+
     fn settle_graceful_stop_recovery_after_quiescence(
-        &self,
         transaction: &mut Transaction<'_>,
         session_id: &str,
         transcript_epoch: &str,
         process_json: &str,
+        requested_at: Option<&str>,
         exit_json: &str,
         now: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let recovery: Option<(String, String, String, String)> = transaction
             .query_row(
-                "SELECT r.id,r.attempt_id,t.id,rg.id
+                &format!("SELECT r.id,r.attempt_id,t.id,rg.id
                    FROM recovery_records r
                    JOIN sessions s ON s.id=r.session_id
                    JOIN role_generations rg ON rg.id=s.role_generation_id
@@ -7470,22 +8693,27 @@ impl Store {
                     AND json_extract(r.detail_json,'$.kind')='graceful_stop_deadline'
                     AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=r.attempt_id)
                     AND r.process_identity_json=?2 AND s.process_identity_json=?2
+                    AND rg.attempt_id=r.attempt_id
                     AND s.transcript_epoch=?3
+                    AND {OBSERVED_CURRENT_ATTEMPT_SQL}
+                    AND json_extract(r.detail_json,'$.interrupt_requested_at') IS ?4
                     AND json_extract(r.detail_json,'$.role_generation_id')=rg.id
                     AND json_extract(r.detail_json,'$.transcript_epoch')=s.transcript_epoch
-                    AND s.status='exited'
+                    AND s.status='exited' AND rg.status='exited'
                     AND COALESCE(json_extract(s.exit_json,'$.process_group_quiescent'),0)=1
-                  ORDER BY r.created_at DESC LIMIT 1",
-                params![session_id, process_json, transcript_epoch],
+                  ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1"),
+                params![session_id, process_json, transcript_epoch, requested_at],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
         let Some((recovery_id, attempt_id, task_id, generation_id)) = recovery else {
-            return Ok(());
+            return Ok(false);
         };
         let other_unresolved_recovery: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM recovery_records
-                            WHERE attempt_id=?1 AND state='attention_required' AND id!=?2)",
+                            WHERE attempt_id=?1 AND state='attention_required' AND id!=?2
+                              AND json_extract(detail_json,'$.kind') IS NOT 'coordinator_failure')
+                 OR EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=?1 AND status='recovery_required')",
             params![attempt_id, recovery_id],
             |row| row.get(0),
         )?;
@@ -7509,297 +8737,18 @@ impl Store {
             params![attempt_id, session_id],
             |row| row.get(0),
         )?;
-        let terminal_restart_disposition: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM restart_candidates
-                            WHERE session_id=?1
-                              AND state IN ('resumed','released_fresh_dispatch','cancelled'))",
-            params![session_id],
-            |row| row.get(0),
-        )?;
-        let emergency_controls = {
-            let mut statement = transaction.prepare(
-                "SELECT id,kind,state,payload_json FROM controls
-                 WHERE attempt_id=?1 AND kind IN ('pause_now','pause_after_role','cancel')
-                   AND state IN ('requested','draining','recovery_required')
-                 ORDER BY created_at,rowid",
-            )?;
-            let rows = statement.query_map([&attempt_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    read_json_object(row.get_ref(3)?),
-                ))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut manager_stop_held = None;
-        let mut manager_changes = Vec::new();
-        {
-            let mut statement = transaction.prepare(
-                "SELECT id,kind,payload_json FROM controls WHERE attempt_id=?1
-                   AND ((kind='manager_stop' AND state='held')
-                     OR (kind='manager_change'
-                       AND state NOT IN ('finished','cancelled','superseded','rejected','failed')))
-                 ORDER BY created_at DESC,rowid DESC",
-            )?;
-            let mut rows = statement.query([&attempt_id])?;
-            while let Some(row) = rows.next()? {
-                let Some(payload) = read_json_object(row.get_ref(2)?) else {
-                    continue;
-                };
-                let kind: String = row.get(1)?;
-                match kind.as_str() {
-                    "manager_stop"
-                        if manager_stop_held.is_none()
-                            && payload
-                                .get("manager_session_id")
-                                .and_then(serde_json::Value::as_str)
-                                == Some(session_id) =>
-                    {
-                        manager_stop_held = Some((row.get::<_, String>(0)?, payload));
-                    }
-                    "manager_change"
-                        if payload
-                            .get("old_generation_id")
-                            .and_then(serde_json::Value::as_str)
-                            == Some(generation_id.as_str()) =>
-                    {
-                        manager_changes.push((row.get::<_, String>(0)?, payload));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let switch_needs_recovery: bool = transaction.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM switch_intents
-                 WHERE attempt_id=?1 AND old_generation_id=?2
-                   AND state NOT IN {SWITCH_NON_HOLD_STATES_SQL})"
-            ),
-            params![attempt_id, generation_id],
-            |row| row.get(0),
-        )?;
-        let disposition = if other_unresolved_recovery
-            || other_unresolved_session_ownership
-            || terminal_restart_disposition
-        {
+        let disposition = if other_unresolved_recovery || other_unresolved_session_ownership {
             "remaining_exact_ownership"
-        } else if let Some((_, kind, _, _)) = emergency_controls.first() {
-            let kind = kind.clone();
-            let requeue = transaction.savepoint()?;
-            for (id, _, state, payload) in emergency_controls {
-                let mut payload = payload.unwrap_or_else(|| {
-                    serde_json::Map::from_iter([("malformed_payload".into(), true.into())])
-                });
-                payload.insert("recovered_quiescent".into(), true.into());
-                payload.insert(
-                    "next_action".into(),
-                    "The exact stopped process is quiescent. Apply this already-requested control without launching or resuming a provider.".into(),
-                );
-                let changed = requeue.execute(
-                    "UPDATE controls SET state='requested',payload_json=?1,updated_at=?2
-                     WHERE id=?3 AND attempt_id=?4 AND state=?5",
-                    params![serde_json::to_string(&payload)?, now, id, attempt_id, state],
-                )?;
-                if changed != 1 {
-                    // Roll back only the requeue batch, preserving the verified exit.
-                    requeue.finish()?;
-                    return Ok(());
-                }
-            }
-            requeue.commit()?;
-            let kind = kind.as_str();
-            transaction.execute(
-                "UPDATE claims SET state='running',updated_at=?1
-                  WHERE attempt_id=?2 AND state='unknown'",
-                params![now, attempt_id],
-            )?;
-            transaction.execute(
-                "UPDATE attempts SET status='running',updated_at=?1 WHERE id=?2",
-                params![now, attempt_id],
-            )?;
-            transaction.execute(
-                "UPDATE tasks SET attention=?1,version=version+CASE WHEN attention=?1 THEN 0 ELSE 1 END,
-                        updated_at=?2 WHERE id=?3",
-                params![
-                    if matches!(kind, "pause_now" | "cancel")
-                        || failure_stop_fence(transaction, &attempt_id)?.is_some()
-                    {
-                        "pause_requested"
-                    } else {
-                        "none"
-                    },
-                    now,
-                    task_id
-                ],
-            )?;
-            match kind {
-                "pause_now" => "pause_now_pending",
-                "pause_after_role" => "pause_after_role_pending",
-                "cancel" => "cancel_pending",
-                _ => "control_pending",
-            }
-        } else if let Some((control_id, mut payload)) = manager_stop_held {
-            payload.extend([
-                ("quiescent".into(), true.into()),
-                ("recovered_quiescent".into(), 1.into()),
-                ("native_resume_forbidden".into(), 1.into()),
-                ("resume_fence_generation_id".into(), generation_id.as_str().into()),
-                ("next_action".into(), "Manager is verified stopped. Continue manager releases only this hold; Change manager requires a new current authority decision.".into()),
-            ]);
-            transaction.execute(
-                "UPDATE controls SET payload_json=?1,updated_at=?2
-                 WHERE id=?3 AND kind='manager_stop' AND state='held'",
-                params![serde_json::to_string(&payload)?, now, control_id],
-            )?;
-            transaction.execute(
-                "UPDATE claims SET state='running',updated_at=?1
-                  WHERE attempt_id=?2 AND state='unknown'",
-                params![now, attempt_id],
-            )?;
-            transaction.execute(
-                "UPDATE attempts SET status='running',updated_at=?1 WHERE id=?2",
-                params![now, attempt_id],
-            )?;
-            transaction.execute(
-                "UPDATE tasks SET attention='none',version=version+CASE WHEN attention='none' THEN 0 ELSE 1 END,
-                        updated_at=?1 WHERE id=?2",
-                params![now, task_id],
-            )?;
-            "manager_stop_quiescent"
-        } else if switch_needs_recovery || !manager_changes.is_empty() {
-            let switches = {
-                let mut statement = transaction.prepare(&format!(
-                    "SELECT id,handoff_json FROM switch_intents
-                     WHERE attempt_id=?1 AND old_generation_id=?2
-                       AND state NOT IN {SWITCH_SETTLED_STATES_SQL}"
-                ))?;
-                let rows = statement.query_map(params![attempt_id, generation_id], |row| {
-                    Ok((row.get::<_, String>(0)?, read_json_object(row.get_ref(1)?)))
-                })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for (id, handoff) in switches {
-                let mut handoff = handoff.unwrap_or_else(|| {
-                    serde_json::Map::from_iter([("malformed_handoff".into(), true.into())])
-                });
-                handoff.extend([
-                    ("recovery_failure".into(), "The old generation stopped after exact recovery; submit a corrected current switch rather than dispatching from this recovered intent.".into()),
-                    ("native_resume_forbidden".into(), 1.into()),
-                    ("resume_fence_generation_id".into(), generation_id.as_str().into()),
-                ]);
-                transaction.execute(
-                    "UPDATE switch_intents SET state='rejected',handoff_json=?1,updated_at=?2
-                     WHERE id=?3",
-                    params![serde_json::to_string(&handoff)?, now, id],
-                )?;
-            }
-            for (id, mut payload) in manager_changes {
-                payload.extend([
-                    ("failure".into(), "The old manager stopped after exact recovery.".into()),
-                    ("next_action".into(), "Submit a corrected manager change with the current task version; this recovery never dispatches a replacement automatically.".into()),
-                    ("native_resume_forbidden".into(), 1.into()),
-                    ("resume_fence_generation_id".into(), generation_id.as_str().into()),
-                ]);
-                transaction.execute(
-                    "UPDATE controls SET state='failed',payload_json=?1,updated_at=?2 WHERE id=?3",
-                    params![serde_json::to_string(&payload)?, now, id],
-                )?;
-            }
-            transaction.execute(
-                "UPDATE claims SET state='running',updated_at=?1
-                  WHERE attempt_id=?2 AND state='unknown'",
-                params![now, attempt_id],
-            )?;
-            transaction.execute(
-                "UPDATE attempts SET status='running',updated_at=?1 WHERE id=?2",
-                params![now, attempt_id],
-            )?;
-            transaction.execute(
-                "UPDATE tasks SET attention='none',version=version+CASE WHEN attention='none' THEN 0 ELSE 1 END,
-                        updated_at=?1 WHERE id=?2",
-                params![now, task_id],
-            )?;
-            "switch_rejected_after_quiescence"
+        } else if let Some(disposition) = Self::finish_graceful_stops(
+            transaction,
+            &attempt_id,
+            &task_id,
+            Some((session_id, &generation_id)),
+            now,
+        )? {
+            disposition
         } else {
-            transaction.execute(
-                "UPDATE claims SET state='running',updated_at=?1
-                  WHERE attempt_id=?2 AND state='unknown'",
-                params![now, attempt_id],
-            )?;
-            transaction.execute(
-                "UPDATE attempts SET status='restart_parked',updated_at=?1 WHERE id=?2",
-                params![now, attempt_id],
-            )?;
-            transaction.execute(
-                "UPDATE tasks SET attention='restart_parked',
-                         version=version+CASE WHEN attention='restart_parked' THEN 0 ELSE 1 END,
-                         updated_at=?1 WHERE id=?2",
-                params![now, task_id],
-            )?;
-            transaction.execute(
-                "UPDATE sessions SET desired_running=0 WHERE id=?1",
-                params![session_id],
-            )?;
-            let prior_candidate: Option<(String, String)> = transaction
-                .query_row(
-                    "SELECT state,result_json FROM restart_candidates WHERE session_id=?1",
-                    params![session_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if prior_candidate.as_ref().is_some_and(|(state, _)| {
-                !matches!(
-                    state.as_str(),
-                    "pending_reconciliation"
-                        | "parked"
-                        | "queued_capacity"
-                        | "failed"
-                        | "blocked"
-                        | "skipped"
-                        | "admitting"
-                )
-            }) {
-                bail!("graceful-stop recovery found an unsupported restart candidate state")
-            }
-            let mut candidate_result = RestartCandidateResult::parse(
-                prior_candidate
-                    .as_ref()
-                    .map(|(_, result)| result.as_str())
-                    .unwrap_or("{}"),
-            )?;
-            if let Some((state, _)) = prior_candidate.as_ref() {
-                candidate_result.validate_candidate_state(state, session_id)?;
-            }
-            candidate_result.restart.terminalize_batch();
-            candidate_result.set(
-                "kind",
-                serde_json::Value::String("graceful_stop_quiescent".to_owned()),
-            );
-            candidate_result.set("native_resume_forbidden", serde_json::Value::Bool(true));
-            candidate_result.set(
-                "fresh_dispatch_requires_explicit_continue",
-                serde_json::Value::Bool(true),
-            );
-            candidate_result.set("automatic_resume", serde_json::Value::Bool(false));
-            candidate_result.set("fresh_dispatch_started", serde_json::Value::Bool(false));
-            transaction.execute(
-                "INSERT INTO restart_candidates(session_id,attempt_id,task_id,source,state,reason,result_json,created_at,updated_at)
-                 VALUES(?1,?2,?3,'graceful_stop_recovery','parked',?4,?5,?6,?6)
-                 ON CONFLICT(session_id) DO UPDATE SET
-                   source=excluded.source,state=excluded.state,reason=excluded.reason,
-                   result_json=excluded.result_json,updated_at=excluded.updated_at",
-                params![
-                    session_id,
-                    attempt_id,
-                    task_id,
-                    "exact graceful-stop recovery reached positive quiescence; native resume remains blocked until you release the fresh-dispatch hold separately",
-                    candidate_result.encode()?,
-                    now
-                ],
-            )?;
-            "fresh_dispatch_hold_available"
+            return Ok(false);
         };
         let resolution = serde_json::json!({
             "process_group_quiescent":true,
@@ -7843,7 +8792,707 @@ impl Store {
                 now
             ],
         )?;
-        Ok(())
+        Ok(true)
+    }
+
+    fn recovered_refusal_snapshot(
+        db: &Connection,
+        session: &str,
+        ordinal: i64,
+        epoch: &str,
+        prior_process: Option<&crate::domain::ProcessIdentity>,
+    ) -> Result<String> {
+        // Older records have no invocation key. Identical childless failures on
+        // one boot cannot share a resolution, even when their evidence matches.
+        // A malformed record matching this process must count against uniqueness.
+        let mut statement = db.prepare(
+            "SELECT i.prior_exit_json,i.process_identity_json,r.detail_json,
+                    r.state='resolved_quiescent' AND r.resolved_at IS NOT NULL AND json_valid(r.detail_json)
+             FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+             JOIN resume_invocations i ON i.session_id=s.id
+             JOIN recovery_records r ON r.session_id=s.id AND r.attempt_id=g.attempt_id
+               AND r.process_identity_json=i.process_identity_json
+             WHERE s.id=?1 AND i.resume_ordinal=?2 AND i.transcript_epoch=?3
+               AND i.state='proven_nondelivery_cleanup_unknown'
+               AND NOT EXISTS(SELECT 1 FROM trip_review_resumes m WHERE m.invocation_id=i.id AND m.dedicated=1)
+               AND CASE WHEN json_valid(r.detail_json) THEN
+                 json_extract(r.detail_json,'$.kind')='provider_nondelivery_cleanup_unknown'
+                 AND ((json_extract(r.detail_json,'$.resume_invocation_id')=i.id
+                   AND json_extract(r.detail_json,'$.resume_ordinal')=i.resume_ordinal
+                   AND json_extract(r.detail_json,'$.transcript_epoch')=i.transcript_epoch
+                   AND json_extract(r.detail_json,'$.role_generation_id')=g.id)
+                 OR (json_type(r.detail_json,'$.resume_invocation_id') IS NULL
+                   AND json_type(r.detail_json,'$.resume_ordinal') IS NULL
+                   AND json_type(r.detail_json,'$.transcript_epoch') IS NULL
+                   AND json_type(r.detail_json,'$.role_generation_id') IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM resume_invocations other WHERE other.session_id=s.id
+                     AND other.id!=i.id AND other.state='proven_nondelivery_cleanup_unknown'
+                     AND other.process_identity_json=i.process_identity_json)))
+               ELSE 1 END",
+        )?;
+        let mut records = statement.query(params![session, ordinal, epoch])?;
+        let record = records.next()?.context("Missing resolved resume refusal")?;
+        let raw: String = record.get(0)?;
+        let process: serde_json::Value = serde_json::from_str(&record.get::<_, String>(1)?)?;
+        let record_detail: String = record.get(2)?;
+        let detail: serde_json::Value = serde_json::from_str(&record_detail)?;
+        let resolved: bool = record.get(3)?;
+        if !resolved
+            || records.next()?.is_some()
+            || detail["provider_delivery"] != "proven_nondelivery"
+            || detail["resume_invocation"] != true
+            || detail["exact_retry_allowed_after_positive_quiescence"] != true
+            || detail["verification"]["session_id"] != session
+            || detail
+                .get("failed_invocation_process_evidence")
+                .is_some_and(|v| v != &process)
+            || detail
+                .get("resume_invocation_state")
+                .is_some_and(|v| v != "proven_nondelivery_cleanup_unknown")
+        {
+            bail!("The resume refusal is not uniquely cleared for retry.")
+        }
+        let boot = process["launch_boot_identity"]
+            .as_str()
+            .context("Missing launch boot")?;
+        let binding = PriorCapture::binding(db, session, epoch, Some(boot), ordinal)?;
+        let capture = PriorCapture::decode(db, &binding, &raw)?;
+        let previous: Option<crate::domain::ProcessIdentity> = capture
+            .process
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
+        if previous.as_ref() != prior_process {
+            bail!("The refused resume has a different predecessor.")
+        }
+        // Confirmation merge-patches recovery detail, but the successor keeps
+        // the full exit, including null proof fields. Compare the same projection.
+        let verification: String = db.query_row(
+            "WITH successor AS (
+                SELECT CASE WHEN state='proven_nondelivery_cleanup_unknown'
+                    THEN json_extract(prior_exit_json,'$._prior_capture.exit') ELSE prior_exit_json END AS exit
+                FROM resume_invocations WHERE session_id=?1 AND resume_ordinal=?2+1
+                  AND prior_transcript_epoch=?3)
+             SELECT json_extract(exit,'$.verification') FROM successor
+             WHERE json_type(exit,'$.verification')='object'
+               AND (json_type(exit,'$.verification.admission_proof')='null'
+                 OR (json_type(exit,'$.verification.admission_proof.applicable')='true'
+                   AND json_extract(exit,'$.verification.admission_proof.invocation_epoch')=?3
+                   AND json_extract(exit,'$.verification.admission_proof.session_epoch')=?3))
+               AND json_extract(?4,'$.verification')=json_patch('{}',json_extract(exit,'$.verification'))",
+            params![session, ordinal, epoch, record_detail],
+            |r| r.get(0),
+        ).context("The successor lacks the confirmed resume proof")?;
+        let verification: serde_json::Value = serde_json::from_str(&verification)?;
+        if verification["ownership_proof"]
+            .as_str()
+            .is_none_or(|proof| {
+                proof.len() != 64 || !proof.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            || verification["verification"]["recorded_identities"]
+                .as_u64()
+                .is_none()
+            || detail["human_annotation"]
+                .as_str()
+                .is_none_or(|text| text.trim().is_empty())
+        {
+            bail!("The resume refusal is missing its ownership proof or confirmation.")
+        }
+        Self::confirmed_wrapper_snapshot(&detail, &process, boot, &verification)
+    }
+
+    fn confirmed_wrapper_snapshot(
+        detail: &serde_json::Value,
+        process: &serde_json::Value,
+        boot: &str,
+        verification: &serde_json::Value,
+    ) -> Result<String> {
+        let proof = &verification["verification"];
+        let anchor: Option<crate::domain::ProcessGenerationAnchor> = serde_json::from_value(
+            process
+                .get("wrapper_anchor")
+                .context("Missing wrapper evidence")?
+                .clone(),
+        )?;
+        let root = process.get("root_pid").context("Missing wrapper root")?;
+        let group = process
+            .get("process_group_id")
+            .context("Missing wrapper group")?;
+        let exact_wrapper = match &anchor {
+            Some(a) => {
+                a.process_group_id > 1
+                    && i32::try_from(a.pid) == Ok(a.process_group_id)
+                    && *root == a.pid
+                    && *group == a.process_group_id
+                    && a.boot_identity == boot
+                    && !a.native_start_marker.trim().is_empty()
+            }
+            None => {
+                root.is_null()
+                    && group.is_null()
+                    && process["observed_members"] == serde_json::json!([])
+            }
+        };
+        let verified = match proof["source"].as_str() {
+            Some("operating_system_boot_changed") => {
+                proof["recorded_boot"] == boot
+                    && proof["current_boot"].as_str().is_some_and(|current| {
+                        crate::supervisor::boot_identity_proves_reboot(boot, current)
+                    })
+            }
+            Some(
+                "generation_anchor_and_group_absent"
+                | "generation_anchor_pid_reused_group_absent"
+                | "process_group_leader_generation_replaced",
+            ) => {
+                anchor.as_ref().is_some_and(|a| {
+                    proof["source"] != "process_group_leader_generation_replaced"
+                        || proof["replacement_start"].as_str().is_some_and(|start| {
+                            !start.trim().is_empty()
+                                && !crate::domain::same_process_start(start, &a.native_start_marker)
+                        })
+                }) && proof["anchor_pid"] == *root
+                    && proof["process_group_id"] == *group
+            }
+            _ => false,
+        };
+        if !exact_wrapper || !verified {
+            bail!("The recovered wrapper does not match the confirmed process evidence.")
+        }
+        let exit = serde_json::json!({
+            "process_group_quiescent":true,"source":"recorded_process_inventory_reconciled",
+            "verification":verification,"human_annotation":detail["human_annotation"]
+        });
+        let anchor = anchor.as_ref().map(serde_json::to_string).transpose()?;
+        Ok(serde_json::json!([exit.to_string(), boot, anchor, root, group]).to_string())
+    }
+
+    fn restart_history_matches(
+        db: &Connection,
+        session: &str,
+        restart: i64,
+        stopped: i64,
+    ) -> Result<bool> {
+        let mut statement = db.prepare(
+            "WITH history AS (
+               SELECT *,CASE WHEN state='proven_nondelivery_cleanup_unknown'
+                 THEN json_extract(prior_exit_json,'$._prior_capture.exit') ELSE prior_exit_json END AS original_exit
+               FROM resume_invocations WHERE session_id=?1 AND resume_ordinal>=?2
+             )
+             SELECT resume_ordinal,transcript_epoch,state,process_identity_json,
+                    prior_transcript_epoch,prior_recovery_process_group_id,
+                    json_extract(prior_recovery_anchor_json,'$.native_start_marker') AS leader_start,
+                    json_array(original_exit,prior_launch_boot_identity,prior_recovery_anchor_json,
+                               prior_recovery_root_pid,prior_recovery_process_group_id) AS snapshot,
+                    json_extract(original_exit,'$.process_group_quiescent')=1
+                      AND json_extract(original_exit,'$.delivery') IS NULL
+                      AND NOT EXISTS(SELECT 1 FROM json_tree(original_exit) GROUP BY parent,key
+                                     HAVING key='_prior_capture' OR count(*)>1)
+                      AND (prior_recovery_root_pid IS NULL OR prior_recovery_root_pid=prior_recovery_process_group_id)
+                      AND (prior_recovery_anchor_json IS NULL OR (
+                        length(trim(prior_launch_boot_identity))>0
+                        AND json_extract(prior_recovery_anchor_json,'$.pid')=prior_recovery_root_pid
+                        AND json_extract(prior_recovery_anchor_json,'$.process_group_id')=prior_recovery_process_group_id
+                        AND json_extract(prior_recovery_anchor_json,'$.boot_identity')=prior_launch_boot_identity
+                        AND length(trim(json_extract(prior_recovery_anchor_json,'$.native_start_marker')))>0))
+                      AS prior_quiescent,
+                    process_identity_json IS NULL OR (
+                      json_type(process_identity_json,'$.provider_spawned')='false'
+                      AND length(trim(json_extract(process_identity_json,'$.launch_boot_identity')))>0
+                      AND json_type(process_identity_json,'$.observed_members')='array'
+                      AND json_type(process_identity_json,'$.pid') IS NULL) AS not_spawned
+             FROM history ORDER BY resume_ordinal",
+        )?;
+        let mut rows = statement.query(params![session, restart])?;
+        let mut delivered: Option<(String, crate::domain::ProcessIdentity)> = None;
+        let mut recovered_epoch: Option<String> = None;
+        let mut refused_snapshot: Option<String> = None;
+        for ordinal in restart..=stopped {
+            let Some(row) = rows.next()? else {
+                return Ok(false);
+            };
+            let epoch: String = row.get("transcript_epoch")?;
+            let state: String = row.get("state")?;
+            if row.get::<_, i64>("resume_ordinal")? != ordinal || epoch.trim().is_empty() {
+                return Ok(false);
+            }
+            if let Some((prior_epoch, prior)) = &delivered {
+                let predecessor: Option<String> = row.get("prior_transcript_epoch")?;
+                let group: Option<i32> = row.get("prior_recovery_process_group_id")?;
+                let leader_start: Option<String> = row.get("leader_start")?;
+                let matching_provider = group == Some(prior.process_group_id)
+                    && (i32::try_from(prior.pid) != Ok(prior.process_group_id)
+                        || leader_start.as_deref().is_none_or(|start| {
+                            crate::domain::same_process_start(start, &prior.native_start_marker)
+                        }));
+                if predecessor.as_ref() != Some(recovered_epoch.as_ref().unwrap_or(prior_epoch))
+                    || row.get::<_, Option<bool>>("prior_quiescent")? != Some(true)
+                    || (recovered_epoch.is_none() && !matching_provider)
+                {
+                    return Ok(false);
+                }
+                let snapshot: String = row.get("snapshot")?;
+                if refused_snapshot
+                    .as_ref()
+                    .is_some_and(|saved| saved != &snapshot)
+                {
+                    return Ok(false);
+                }
+                if state == "proven_nondelivery"
+                    && row.get::<_, Option<bool>>("not_spawned")? == Some(true)
+                {
+                    refused_snapshot = Some(snapshot);
+                    continue;
+                }
+                // Unlike a clean refusal, recovery preserves the attempted epoch
+                // and wrapper snapshot. The last delivered provider stays unchanged.
+                if state == "proven_nondelivery_cleanup_unknown"
+                    && row.get::<_, Option<bool>>("not_spawned")? == Some(true)
+                {
+                    refused_snapshot = Some(Self::recovered_refusal_snapshot(
+                        db,
+                        session,
+                        ordinal,
+                        &epoch,
+                        recovered_epoch.is_none().then_some(prior),
+                    )?);
+                    recovered_epoch = Some(epoch);
+                    continue;
+                }
+            }
+            if state != "exited" {
+                return Ok(false);
+            }
+            let process: crate::domain::ProcessIdentity =
+                serde_json::from_str(&row.get::<_, String>("process_identity_json")?)?;
+            if process.pid <= 1
+                || process.process_group_id <= 1
+                || process.native_start_marker.trim().is_empty()
+                || process.observed_started_at.trim().is_empty()
+                || delivered.as_ref().is_some_and(|(_, prior)| {
+                    prior.pid == process.pid
+                        && crate::domain::same_process_start(
+                            &prior.native_start_marker,
+                            &process.native_start_marker,
+                        )
+                })
+            {
+                return Ok(false);
+            }
+            delivered = Some((epoch, process));
+            recovered_epoch = None;
+            refused_snapshot = None;
+        }
+        Ok(delivered.is_some() && refused_snapshot.is_none() && rows.next()?.is_none())
+    }
+
+    fn stopped_restart_candidate(
+        transaction: &Transaction<'_>,
+        session: &str,
+        attempt: &str,
+        task: &str,
+    ) -> Result<RestartCandidateResult> {
+        let candidate: Option<(String, String, bool, Option<i64>)> = transaction
+            .query_row(
+                "SELECT rc.state,rc.result_json,rc.attempt_id=?2 AND rc.task_id=?3,
+                        (SELECT i.resume_ordinal FROM resume_invocations i JOIN sessions s ON s.id=i.session_id
+                          WHERE s.id=rc.session_id AND s.status='exited' AND i.state='exited'
+                            AND i.resume_ordinal=s.resume_count AND i.resume_ordinal>0
+                            AND i.transcript_epoch=s.transcript_epoch AND trim(i.transcript_epoch)!=''
+                            AND i.process_identity_json=s.process_identity_json)
+                   FROM restart_candidates rc WHERE rc.session_id=?1",
+                params![session, attempt, task],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((state, raw, owned, exited_ordinal)) = candidate else {
+            return RestartCandidateResult::parse("{}");
+        };
+        let result = RestartCandidateResult::parse(&raw)?;
+        result.validate_candidate_state(&state, session)?;
+        if !owned
+            || matches!(
+                state.as_str(),
+                "admitting" | "released_fresh_dispatch" | "cancelled"
+            )
+        {
+            bail!("The restart decision changed. Refresh recovery.")
+        }
+        if state == "resumed" {
+            let (Some(ordinal), Some(admission), Some(outcome)) = (
+                exited_ordinal,
+                result.get("last_admission"),
+                result.get("last_resume_outcome"),
+            ) else {
+                bail!("The completed restart is missing its session evidence. Refresh recovery.")
+            };
+            let restart_ordinal = admission["expected_resume_ordinal"]
+                .as_i64()
+                .filter(|value| *value > 0)
+                .context("The completed restart is missing its ordinal. Refresh recovery.")?;
+            if outcome["state"] != "resumed"
+                || outcome["delivery"] != "running"
+                || outcome["invocation_state"] != "running"
+                || outcome["admission_id"]
+                    .as_str()
+                    .is_none_or(|id| id.trim().is_empty())
+                || outcome["admission_id"] != admission["id"]
+                || outcome["expected_resume_ordinal"] != restart_ordinal
+                || result.restart.next_due_at.is_some()
+                || !Self::restart_history_matches(transaction, session, restart_ordinal, ordinal)?
+            {
+                bail!("The completed restart does not match the stopped session. Refresh recovery.")
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn finish_graceful_stops(
+        transaction: &mut Transaction<'_>,
+        attempt_id: &str,
+        task_id: &str,
+        current: Option<(&str, &str)>,
+        now: &str,
+    ) -> Result<Option<&'static str>> {
+        // An exit can precede the last terminal or sibling confirmation. Consume
+        // only the outstanding disposition, keeping the original exit and audit.
+        let mut stops = BTreeMap::new();
+        let mut deferred = Vec::new();
+        {
+            let mut statement = transaction.prepare(&format!(
+                "SELECT r.id,s.id,g.id,s.exit_json,json_extract(r.detail_json,'$.quiescence_resolution.exit')
+                   FROM recovery_records r JOIN sessions s ON s.id=r.session_id
+                   JOIN role_generations g ON g.id=s.role_generation_id AND g.attempt_id=r.attempt_id
+                   JOIN attempts a ON a.id=r.attempt_id JOIN tasks t ON t.id=a.task_id
+                  WHERE r.attempt_id=?1 AND a.task_id=?2 AND a.status='needs_recovery'
+                    AND {OBSERVED_CURRENT_ATTEMPT_SQL}
+                    AND r.state='resolved_graceful_stop_quiescent' AND r.resolved_at IS NOT NULL
+                    AND json_extract(r.detail_json,'$.kind')='graceful_stop_deadline'
+                    AND json_extract(r.detail_json,'$.next_disposition')='remaining_exact_ownership'
+                    AND json_extract(r.detail_json,'$.quiescence_resolution.next_disposition')='remaining_exact_ownership'
+                    AND json_extract(r.detail_json,'$.quiescence_resolution.process_group_quiescent')=1
+                    AND json_extract(r.detail_json,'$.quiescence_resolution.session_id')=s.id
+                    AND json_extract(r.detail_json,'$.quiescence_resolution.transcript_epoch')=s.transcript_epoch
+                    AND json_extract(r.detail_json,'$.role_generation_id')=g.id
+                    AND json_extract(r.detail_json,'$.transcript_epoch')=s.transcript_epoch
+                    AND r.process_identity_json=s.process_identity_json
+                    AND s.status='exited' AND s.launch_state='finished' AND g.status='exited'
+                    AND s.interrupt_requested_at IS NULL
+                    AND json_extract(s.exit_json,'$.app_stop_requested')=1
+                    AND json_extract(s.exit_json,'$.process_group_quiescent')=1
+                    AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=a.id)
+                    AND NOT EXISTS(SELECT 1 FROM recovery_records newer WHERE newer.session_id=s.id
+                      AND json_extract(newer.detail_json,'$.kind')='graceful_stop_deadline'
+                      AND (newer.created_at>r.created_at OR (newer.created_at=r.created_at AND newer.rowid>r.rowid)))"
+            ))?;
+            let mut rows = statement.query(params![attempt_id, task_id])?;
+            while let Some(row) = rows.next()? {
+                let exit: String = row.get(3)?;
+                let recorded: String = row.get(4)?;
+                if serde_json::from_str::<serde_json::Value>(&exit)?
+                    != serde_json::from_str::<serde_json::Value>(&recorded)?
+                {
+                    bail!("The stopped session changed. Refresh recovery.")
+                }
+                deferred.push(row.get::<_, String>(0)?);
+                stops.insert(row.get::<_, String>(1)?, row.get::<_, String>(2)?);
+            }
+        }
+        if let Some((session, generation)) = current {
+            stops.insert(session.to_owned(), generation.to_owned());
+        }
+        if stops.is_empty() {
+            return Ok(None);
+        }
+        if current.is_none()
+            && transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+                                WHERE g.attempt_id=?1 AND s.status='recovery_required')
+                     OR EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=?1 AND status='recovery_required')",
+                [attempt_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            bail!("Another agent or check still needs recovery. Refresh recovery.")
+        }
+        let candidates = stops
+            .keys()
+            .map(|session| {
+                let candidate =
+                    Self::stopped_restart_candidate(transaction, session, attempt_id, task_id)?;
+                Ok((session, candidate))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let emergency_controls = {
+            let mut statement = transaction.prepare(
+                "SELECT id,kind,state,payload_json FROM controls
+                 WHERE attempt_id=?1 AND kind IN ('pause_now','pause_after_role','cancel')
+                   AND state IN ('requested','draining','recovery_required')
+                 ORDER BY created_at,rowid",
+            )?;
+            let rows = statement.query_map([attempt_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    read_json_object(row.get_ref(3)?),
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut manager_stop_held = None;
+        let mut manager_changes = Vec::new();
+        {
+            let mut statement = transaction.prepare(
+                "SELECT id,kind,payload_json FROM controls WHERE attempt_id=?1
+                   AND ((kind='manager_stop' AND state='held')
+                     OR (kind='manager_change'
+                       AND state NOT IN ('finished','cancelled','superseded','rejected','failed')))
+                 ORDER BY created_at DESC,rowid DESC",
+            )?;
+            let mut rows = statement.query([attempt_id])?;
+            while let Some(row) = rows.next()? {
+                let Some(payload) = read_json_object(row.get_ref(2)?) else {
+                    continue;
+                };
+                let kind: String = row.get(1)?;
+                match kind.as_str() {
+                    "manager_stop" if manager_stop_held.is_none() => {
+                        if let Some(generation) = payload
+                            .get("manager_session_id")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|session| stops.get(session))
+                        {
+                            manager_stop_held =
+                                Some((row.get::<_, String>(0)?, generation, payload));
+                        }
+                    }
+                    "manager_change" => {
+                        if let Some(generation) = payload
+                            .get("old_generation_id")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|old| stops.values().find(|id| id.as_str() == old))
+                        {
+                            manager_changes.push((row.get::<_, String>(0)?, generation, payload));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let generations = serde_json::to_string(&stops)?;
+        let switch_needs_recovery: bool = transaction.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM switch_intents
+                 WHERE attempt_id=?1 AND old_generation_id IN (SELECT value FROM json_each(?2))
+                   AND state NOT IN {SWITCH_NON_HOLD_STATES_SQL})"
+            ),
+            params![attempt_id, generations],
+            |row| row.get(0),
+        )?;
+        let disposition = if let Some((_, kind, _, _)) = emergency_controls.first() {
+            let kind = kind.clone();
+            let requeue = transaction.savepoint()?;
+            for (id, _, state, payload) in emergency_controls {
+                let mut payload = payload.unwrap_or_else(|| {
+                    serde_json::Map::from_iter([("malformed_payload".into(), true.into())])
+                });
+                payload.insert("recovered_quiescent".into(), true.into());
+                payload.insert(
+                    "next_action".into(),
+                    "The exact stopped process is quiescent. Apply this already-requested control without launching or resuming a provider.".into(),
+                );
+                let changed = requeue.execute(
+                    "UPDATE controls SET state='requested',payload_json=?1,updated_at=?2
+                     WHERE id=?3 AND attempt_id=?4 AND state=?5",
+                    params![serde_json::to_string(&payload)?, now, id, attempt_id, state],
+                )?;
+                if changed != 1 {
+                    // Ordinary exits can commit even when the control batch must roll back.
+                    requeue.finish()?;
+                    if current.is_none() {
+                        bail!("Could not restore the pending Stop control. Refresh recovery.")
+                    }
+                    return Ok(None);
+                }
+            }
+            requeue.commit()?;
+            let kind = kind.as_str();
+            transaction.execute(
+                "UPDATE claims SET state='running',updated_at=?1
+                  WHERE attempt_id=?2 AND state='unknown'",
+                params![now, attempt_id],
+            )?;
+            transaction.execute(
+                "UPDATE attempts SET status='running',updated_at=?1 WHERE id=?2",
+                params![now, attempt_id],
+            )?;
+            transaction.execute(
+                "UPDATE tasks SET attention=?1,version=version+CASE WHEN attention=?1 THEN 0 ELSE 1 END,
+                        updated_at=?2 WHERE id=?3",
+                params![
+                    if matches!(kind, "pause_now" | "cancel")
+                        || failure_stop_fence(transaction, attempt_id)?.is_some()
+                    {
+                        "pause_requested"
+                    } else {
+                        "none"
+                    },
+                    now,
+                    task_id
+                ],
+            )?;
+            match kind {
+                "pause_now" => "pause_now_pending",
+                "pause_after_role" => "pause_after_role_pending",
+                "cancel" => "cancel_pending",
+                _ => "control_pending",
+            }
+        } else if let Some((control_id, generation_id, mut payload)) = manager_stop_held {
+            payload.extend([
+                ("quiescent".into(), true.into()),
+                ("recovered_quiescent".into(), 1.into()),
+                ("native_resume_forbidden".into(), 1.into()),
+                ("resume_fence_generation_id".into(), generation_id.as_str().into()),
+                ("next_action".into(), "Manager is verified stopped. Continue manager releases only this hold; Change manager requires a new current authority decision.".into()),
+            ]);
+            transaction.execute(
+                "UPDATE controls SET payload_json=?1,updated_at=?2
+                 WHERE id=?3 AND kind='manager_stop' AND state='held'",
+                params![serde_json::to_string(&payload)?, now, control_id],
+            )?;
+            transaction.execute(
+                "UPDATE claims SET state='running',updated_at=?1
+                  WHERE attempt_id=?2 AND state='unknown'",
+                params![now, attempt_id],
+            )?;
+            transaction.execute(
+                "UPDATE attempts SET status='running',updated_at=?1 WHERE id=?2",
+                params![now, attempt_id],
+            )?;
+            transaction.execute(
+                "UPDATE tasks SET attention='none',version=version+CASE WHEN attention='none' THEN 0 ELSE 1 END,
+                        updated_at=?1 WHERE id=?2",
+                params![now, task_id],
+            )?;
+            "manager_stop_quiescent"
+        } else if switch_needs_recovery || !manager_changes.is_empty() {
+            let switches = {
+                let mut statement = transaction.prepare(&format!(
+                    "SELECT id,old_generation_id,handoff_json FROM switch_intents
+                     WHERE attempt_id=?1 AND old_generation_id IN (SELECT value FROM json_each(?2))
+                       AND state NOT IN {SWITCH_SETTLED_STATES_SQL}"
+                ))?;
+                let rows = statement.query_map(params![attempt_id, generations], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        read_json_object(row.get_ref(2)?),
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, generation_id, handoff) in switches {
+                let mut handoff = handoff.unwrap_or_else(|| {
+                    serde_json::Map::from_iter([("malformed_handoff".into(), true.into())])
+                });
+                handoff.extend([
+                    ("recovery_failure".into(), "The old generation stopped after exact recovery; submit a corrected current switch rather than dispatching from this recovered intent.".into()),
+                    ("native_resume_forbidden".into(), 1.into()),
+                    ("resume_fence_generation_id".into(), generation_id.as_str().into()),
+                ]);
+                transaction.execute(
+                    "UPDATE switch_intents SET state='rejected',handoff_json=?1,updated_at=?2
+                     WHERE id=?3",
+                    params![serde_json::to_string(&handoff)?, now, id],
+                )?;
+            }
+            for (id, generation_id, mut payload) in manager_changes {
+                payload.extend([
+                    ("failure".into(), "The old manager stopped after exact recovery.".into()),
+                    ("next_action".into(), "Submit a corrected manager change with the current task version; this recovery never dispatches a replacement automatically.".into()),
+                    ("native_resume_forbidden".into(), 1.into()),
+                    ("resume_fence_generation_id".into(), generation_id.as_str().into()),
+                ]);
+                transaction.execute(
+                    "UPDATE controls SET state='failed',payload_json=?1,updated_at=?2 WHERE id=?3",
+                    params![serde_json::to_string(&payload)?, now, id],
+                )?;
+            }
+            transaction.execute(
+                "UPDATE claims SET state='running',updated_at=?1
+                  WHERE attempt_id=?2 AND state='unknown'",
+                params![now, attempt_id],
+            )?;
+            transaction.execute(
+                "UPDATE attempts SET status='running',updated_at=?1 WHERE id=?2",
+                params![now, attempt_id],
+            )?;
+            transaction.execute(
+                "UPDATE tasks SET attention='none',version=version+CASE WHEN attention='none' THEN 0 ELSE 1 END,
+                        updated_at=?1 WHERE id=?2",
+                params![now, task_id],
+            )?;
+            "switch_rejected_after_quiescence"
+        } else {
+            transaction.execute(
+                "UPDATE claims SET state='running',updated_at=?1
+                  WHERE attempt_id=?2 AND state='unknown'",
+                params![now, attempt_id],
+            )?;
+            let (status, attention) = Self::resume_conflict_disposition(transaction, attempt_id)?
+                .unwrap_or(("restart_parked", "restart_parked"));
+            transaction.execute(
+                "UPDATE attempts SET status=?3,updated_at=?1 WHERE id=?2",
+                params![now, attempt_id, status],
+            )?;
+            transaction.execute(
+                "UPDATE tasks SET attention=?3,version=version+CASE WHEN attention=?3 THEN 0 ELSE 1 END,
+                         updated_at=?1 WHERE id=?2",
+                params![now, task_id, attention],
+            )?;
+            for (session_id, mut candidate_result) in candidates {
+                transaction.execute(
+                    "UPDATE sessions SET desired_running=0 WHERE id=?1",
+                    params![session_id],
+                )?;
+                candidate_result.restart.terminalize_batch();
+                candidate_result.set("kind", "graceful_stop_quiescent".into());
+                candidate_result.set("native_resume_forbidden", true.into());
+                candidate_result.set("fresh_dispatch_requires_explicit_continue", true.into());
+                candidate_result.set("automatic_resume", false.into());
+                candidate_result.set("fresh_dispatch_started", false.into());
+                transaction.execute(
+                    "INSERT INTO restart_candidates(session_id,attempt_id,task_id,source,state,reason,result_json,created_at,updated_at)
+                     VALUES(?1,?2,?3,'graceful_stop_recovery','parked',?4,?5,?6,?6)
+                     ON CONFLICT(session_id) DO UPDATE SET
+                       source=excluded.source,state=excluded.state,reason=excluded.reason,
+                       result_json=excluded.result_json,updated_at=excluded.updated_at",
+                    params![
+                        session_id,
+                        attempt_id,
+                        task_id,
+                        "exact graceful-stop recovery reached positive quiescence; native resume remains blocked until you release the fresh-dispatch hold separately",
+                        candidate_result.encode()?,
+                        now
+                    ],
+                )?;
+            }
+            "fresh_dispatch_hold_available"
+        };
+        for id in deferred {
+            if transaction.execute(
+                "UPDATE recovery_records SET updated_at=?1,
+                   detail_json=json_set(detail_json,'$.next_disposition',?2)
+                 WHERE id=?3 AND state='resolved_graceful_stop_quiescent'
+                   AND json_extract(detail_json,'$.next_disposition')='remaining_exact_ownership'",
+                params![now, disposition, id],
+            )? != 1
+            {
+                bail!("The pending Stop decision changed. Refresh recovery.")
+            }
+        }
+        Ok(Some(disposition))
     }
 
     pub fn update_session_exit(
@@ -7859,15 +9508,36 @@ impl Store {
             process_json,
             exit_json,
             ExecutionExitEvidence::QuiescenceOnly,
+            None,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn update_session_observed_exit(
         &self,
         session_id: &str,
         transcript_epoch: &str,
         process_json: &str,
         exit_json: &str,
+    ) -> Result<bool> {
+        let members = self.session_members(session_id, transcript_epoch, process_json)?;
+        self.settle_attached_exit(
+            session_id,
+            transcript_epoch,
+            process_json,
+            exit_json,
+            &members,
+        )
+    }
+
+    /// `members` are the recorded identities the caller found absent.
+    pub(crate) fn settle_attached_exit(
+        &self,
+        session_id: &str,
+        transcript_epoch: &str,
+        process_json: &str,
+        exit_json: &str,
+        members: &[MemberIdentity],
     ) -> Result<bool> {
         let observation = Stage::SessionExit.start();
         let result = self.update_session_exit_with_observation(
@@ -7876,6 +9546,7 @@ impl Store {
             process_json,
             exit_json,
             ExecutionExitEvidence::CompletionObserved,
+            Some(members),
         );
         observation.finish(match &result {
             Ok(true) => Outcome::Ok,
@@ -7892,11 +9563,16 @@ impl Store {
         process_json: &str,
         exit_json: &str,
         evidence: ExecutionExitEvidence,
+        absent_members: Option<&[MemberIdentity]>,
     ) -> Result<bool> {
+        let reader =
+            self.readers
+                .reader_binding(session_id, transcript_epoch, process_json, true)?;
         let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
         let mut transaction =
             connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_reader_binding(&transaction, session_id, reader)?;
         let prior_stop: Option<(String, Option<String>)> = transaction
             .query_row(
                 "SELECT status,interrupt_requested_at FROM sessions
@@ -7910,8 +9586,23 @@ impl Store {
             transaction.commit()?;
             return Ok(false);
         };
+        if !members_unchanged(&transaction, session_id, absent_members)? {
+            return Ok(false);
+        }
         manager_notice::retire_session(&transaction, session_id)?;
         let mut exit = serde_json::from_str::<serde_json::Value>(exit_json)?;
+        if let Some(proof) = exit.get("verification") {
+            crate::workflow::revalidate_admission_proofs(&transaction, proof)?;
+        }
+        if unresolved_terminal(&transaction, session_id)? {
+            let proof = &exit["verification"];
+            if proof["session_id"] != session_id
+                || proof["ownership_proof"].as_str().is_none()
+                || proof["verification"]["source"] != "operating_system_boot_changed"
+            {
+                return Ok(false);
+            }
+        }
         // Preserve general stop intent before clearing the interrupt marker.
         exit.as_object_mut()
             .ok_or_else(|| anyhow!("session exit record must be a JSON object"))?
@@ -7958,12 +9649,7 @@ impl Store {
                 observed_at,
             )?;
         }
-        transaction.execute(
-            "UPDATE resume_invocations SET state='exited',updated_at=?1
-             WHERE session_id=?2 AND transcript_epoch=?3 AND process_identity_json=?4
-               AND state='running'",
-            params![now, session_id, transcript_epoch, process_json],
-        )?;
+        Self::finish_current_resume(&transaction, session_id, &now)?;
         crate::trip::settle_runtime_probe_exit(&transaction, session_id, &now)?;
         transaction.execute(
             "UPDATE role_generations SET status='exited',updated_at=?1 WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?2) AND status NOT IN ('replaced','revoked')",
@@ -7986,11 +9672,12 @@ impl Store {
             process_json,
             &now,
         )?;
-        self.settle_graceful_stop_recovery_after_quiescence(
+        Self::settle_graceful_stop_recovery_after_quiescence(
             &mut transaction,
             session_id,
             transcript_epoch,
             process_json,
+            interrupt_requested_at.as_deref(),
             &recorded_exit,
             &now,
         )?;
@@ -9182,6 +10869,7 @@ impl Store {
         };
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_consistent_resume_history(&transaction, attempt_id)?;
         let verifying: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1 AND kind='main_checkout_verify'
             AND state='native_requested' AND json_extract(payload_json,'$.actor')=?2)",params![attempt_id,role.to_string()], |row|row.get(0))?;
         // Each exploration is a fresh read-only session, so it starts on the
@@ -9477,6 +11165,7 @@ impl Store {
              JOIN workspaces w ON w.attempt_id=si.attempt_id
              WHERE si.id=?1 AND si.state='ready_for_dispatch' AND w.state='ready'",
             params![intent_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?)))?;
+        Self::require_consistent_resume_history(&transaction, &attempt_id)?;
         if !validation_dispatch {
             require_switch_dispatch_unpaused(&transaction, &attempt_id)?;
         }
@@ -9912,6 +11601,7 @@ impl Store {
             params![context.workspace.to_string_lossy(),context.permit_id],
             |row| row.get(0),
         )?;
+        Self::require_consistent_resume_history(&transaction, &attempt_id)?;
         anyhow::ensure!(
             gate::pin(&transaction, &attempt_id).context(gate::Held)? == context.target_pin,
             gate::Held
@@ -11797,8 +13487,21 @@ impl Store {
             expected_control_revision,
             action,
         )?;
+        if let Some(saved) = self.cmux_keyboard_control_receipt(
+            operation_id,
+            service_boot_id,
+            session_id,
+            surface_route_id,
+            expected_binding_revision,
+            expected_control_revision,
+            action,
+        )? {
+            return Ok(saved);
+        }
         let mut connection = self.admission_connection()?;
-        let transaction = connection.transaction()?;
+        let inspection = matches!(action, CmuxKeyboardControlAction::Acquire)
+            .then(|| InspectedInput::read(&mut connection, session_id));
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some((stored_hash, stored_result)) = transaction
             .query_row(
                 "SELECT request_hash,result_json FROM operation_receipts
@@ -11825,8 +13528,15 @@ impl Store {
         {
             bail!("cmux keyboard-control request is stale or does not belong to the exact current surface")
         }
-        if matches!(action, CmuxKeyboardControlAction::Acquire) {
-            require_terminal_input(&transaction, session_id)?;
+        if let Some(inspection) = inspection {
+            inspection?.recheck(&transaction, session_id)?;
+            require_input_epoch(&transaction, session_id, &surface.binding.transcript_epoch)?;
+            require_input_process(
+                &transaction,
+                session_id,
+                &serde_json::to_string(&surface.binding.process)?,
+                &surface.binding.role_generation_id,
+            )?;
         }
         let desired_input_state = action.desired_input_state();
         let next_revision = expected_control_revision
@@ -12526,6 +14236,21 @@ impl Store {
         &self,
         binding: &AttachmentBinding,
     ) -> Result<AttachmentTranscriptAccess> {
+        self.transcript_access(binding, false)
+    }
+
+    pub(crate) fn draining_transcript_access(
+        &self,
+        binding: &AttachmentBinding,
+    ) -> Result<AttachmentTranscriptAccess> {
+        self.transcript_access(binding, true)
+    }
+
+    fn transcript_access(
+        &self,
+        binding: &AttachmentBinding,
+        root_exited: bool,
+    ) -> Result<AttachmentTranscriptAccess> {
         let connection = self.lock()?;
         let process_json = serde_json::to_string(&binding.process)?;
         let state: Option<(String, String, String, bool, i64)> = connection
@@ -12554,6 +14279,14 @@ impl Store {
             )
             .optional()?;
         match state {
+            Some((session, generation, capture, _, _))
+                if root_exited
+                    && session == "interrupt_requested"
+                    && generation == "running"
+                    && capture == "capturing" =>
+            {
+                Ok(AttachmentTranscriptAccess::CaptureDraining)
+            }
             Some((session, generation, _, _, _))
                 if session == "running" && generation == "running" =>
             {
@@ -12589,8 +14322,14 @@ impl Store {
     ) -> Result<()> {
         let connection = self.lock()?;
         connection.execute(
-            "UPDATE sessions SET capture_state = 'failed', capture_error = ?1, updated_at = ?2 WHERE id = ?3 AND transcript_epoch=?4",
-            params![reason, Utc::now().to_rfc3339(), session_id, transcript_epoch],
+            "UPDATE sessions SET capture_state='failed',capture_error=?1,updated_at=?2
+             WHERE id=?3 AND transcript_epoch=?4 AND capture_state!='failed'",
+            params![
+                reason,
+                Utc::now().to_rfc3339(),
+                session_id,
+                transcript_epoch
+            ],
         )?;
         Ok(())
     }
@@ -13019,7 +14758,7 @@ impl Store {
         Ok(())
     }
 
-    fn mark_interrupt_requested_in(
+    pub(crate) fn mark_interrupt_requested_in(
         transaction: &Transaction<'_>,
         session_id: &str,
         now: &str,
@@ -13299,13 +15038,16 @@ impl Store {
             &receipt.session_id,
             "graceful stop exceeded its exact process deadline",
         )?;
-        transaction.execute(
+        let inserted = transaction.execute(
             "INSERT INTO recovery_records(id,session_id,attempt_id,state,process_identity_json,detail_json,created_at,updated_at)
              SELECT ?1,?2,?3,'attention_required',?4,?5,?6,?6
              WHERE NOT EXISTS(
                  SELECT 1 FROM recovery_records WHERE session_id=?2 AND state='attention_required'
                    AND json_extract(detail_json,'$.kind')='graceful_stop_deadline'
                    AND json_extract(detail_json,'$.interrupt_requested_at')=?7
+                   AND attempt_id=?3 AND process_identity_json=?4
+                   AND json_extract(detail_json,'$.transcript_epoch')=?8
+                   AND json_extract(detail_json,'$.role_generation_id')=?9
              )",
             params![
                 uuid::Uuid::new_v4().to_string(),
@@ -13325,9 +15067,15 @@ impl Store {
                     "replacement_allowed_after_quiescence":!ending
                 }).to_string(),
                 now,
-                receipt.interrupt_requested_at
+                receipt.interrupt_requested_at,
+                receipt.transcript_epoch,
+                receipt.generation_id
             ],
         )?;
+        if inserted == 0 {
+            transaction.commit()?;
+            return Ok(false);
+        }
         transaction.execute(
             "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
              VALUES(?1,?2,'service','session.graceful_stop.deadline_elapsed','session',?3,?4,?5)",
@@ -13939,6 +15687,7 @@ impl Store {
         &self,
         receipt: &SetupRetainedFirstTurnStopTimeoutReceipt,
         process_observation: &serde_json::Value,
+        absent_members: Option<&[MemberIdentity]>,
     ) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
@@ -13953,8 +15702,18 @@ impl Store {
         {
             return Ok(false);
         }
+        if !members_unchanged(&transaction, &receipt.session_id, absent_members)? {
+            return Ok(false);
+        }
+        crate::workflow::revalidate_admission_proofs(&transaction, process_observation)?;
+        if unresolved_terminal(&transaction, &receipt.session_id)?
+            && process_observation["verification"]["source"] != "operating_system_boot_changed"
+        {
+            return Ok(false);
+        }
         let exit = serde_json::json!({
-            "success":true,
+            "success":process_observation["success"],
+            "app_stop_requested":true,
             "process_group_quiescent":true,
             "source":"setup_retained_first_turn_stop_timeout_reconciliation",
             "verification":process_observation,
@@ -14223,6 +15982,7 @@ impl Store {
             "SELECT rg.attempt_id,s.setup_permit_id,a.status FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id JOIN attempts a ON a.id=rg.attempt_id WHERE s.id=?1",
             params![session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
         )?;
+        Self::require_consistent_resume_history(&transaction, &admission_attempt)?;
         inherited?.recheck(&transaction, &admission_attempt)?;
         gate::ordinary(&transaction, &admission_attempt, TargetStep::FreshWork)?;
         let main = launch.security_policy.get("checkout_scope").is_some();
@@ -14679,6 +16439,7 @@ impl Store {
             "SELECT rg.attempt_id,s.setup_permit_id FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id WHERE s.id=?1",
             params![session_id], |row| Ok((row.get(0)?,row.get(1)?))
         )?;
+        Self::require_consistent_resume_history(&tx, &admission_attempt)?;
         crate::trip::require_attempt_ready(&tx, &admission_attempt, setup_permit.as_deref())?;
         let frozen_launch: String = tx.query_row(
             "SELECT launch_config_json FROM sessions WHERE id=?1",
@@ -14839,12 +16600,19 @@ impl Store {
             if let Some(admission) = restart_admission {
                 require_current_restart_admission(tx, session_id, admission)?;
             }
-            require_session_failure_stop_released(tx, session_id)?;
+            let attempt: String = tx.query_row(
+                "SELECT g.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+                 WHERE s.id=?1",
+                [session_id],
+                |r| r.get(0),
+            )?;
+            require_failure_stop_released(tx, &attempt)?;
             if let Some(receipt) = browser_receipt {
                 if let Some(existing) = receipt.replay_or_check_epoch(tx, session_id)? {
                     return Ok(Some(BrowserLaunchReservation::Existing(existing)));
                 }
             }
+            Self::require_consistent_resume_history(tx, &attempt)?;
             Ok(None)
         };
         if let Some(existing) = check_reservation(&read)? {
@@ -15281,7 +17049,7 @@ impl Store {
         if !matches!(purpose, InputLeasePurpose::AutomatedGuidance) {
             // A keyboard lease can consume the bridge's only wake. Settle an
             // unclaimed answer atomically with the lease, even if nobody types.
-            // require_terminal_input already fences an outstanding claim.
+            // require_interactive_terminal already fences an outstanding claim.
             transaction.execute(
                 "UPDATE guidance_messages SET state='cancelled',reason=?3
                  WHERE role_generation_id=?2 AND state='queued' AND reason='mobile_manager_reply'
@@ -16258,18 +18026,6 @@ fn require_interactive_terminal(connection: &Connection, session_id: &str) -> Re
     Ok(())
 }
 
-fn require_terminal_input(connection: &Connection, session_id: &str) -> Result<()> {
-    require_interactive_terminal(connection, session_id)?;
-    let attempt: Option<String> = connection.query_row(
-        "SELECT o.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
-         JOIN task_branch_owners o ON o.attempt_id=g.attempt_id WHERE s.id=?1",
-        [session_id], |r| r.get(0)).optional()?;
-    if let Some(attempt) = attempt {
-        crate::workspace::branch::verify(connection, &attempt)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn verify_reminder_input(
     connection: &mut Connection,
     binding: &AttachmentBinding,
@@ -16348,6 +18104,268 @@ fn verify_current_input_lease(
         require_session_failure_stop_released(connection, session_id)?;
     }
     Ok(())
+}
+
+fn require_reader_binding(
+    db: &Connection,
+    session: &str,
+    reader: Option<(SessionOwner, String)>,
+) -> Result<()> {
+    if let Some((owner, anchor)) = reader {
+        if session_owner_in(db, session)? != owner
+            || !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND recovery_anchor_json=?2
+              AND launch_boot_identity=json_extract(?2,'$.boot_identity')
+              AND recovery_root_pid=json_extract(?2,'$.pid')
+              AND recovery_process_group_id=json_extract(?2,'$.process_group_id'))",
+                params![session, anchor],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            bail!("The terminal owner changed before process publication.")
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct SessionGeneration<'a> {
+    pub(crate) session: &'a str,
+    pub(crate) epoch: &'a str,
+    pub(crate) process: Option<&'a crate::domain::ProcessIdentity>,
+    pub(crate) leader: &'a crate::domain::ProcessGenerationAnchor,
+}
+
+impl SessionGeneration<'_> {
+    // Without an anchor, same-boot absence can never be proven, so members add nothing.
+    fn accepts_members(&self, db: &Connection) -> Result<bool> {
+        let (unsettled, spawning, current, process, anchor): (
+            bool,
+            bool,
+            bool,
+            Option<String>,
+            Option<String>,
+        ) = db.query_row(
+            "SELECT s.status IN ('launch_reserved','running','interrupt_requested','recovery_required')
+                 OR (s.status='exited' AND coalesce(json_extract(CASE WHEN json_valid(s.exit_json)
+                       THEN s.exit_json END,'$.process_group_quiescent'),0)!=1
+                     AND NOT EXISTS(SELECT 1 FROM recovery_records r
+                       WHERE r.session_id=s.id AND r.state LIKE 'resolved%')),
+               s.status='launch_reserved' AND s.launch_state='spawning',
+               s.transcript_epoch=?2 AND coalesce(s.launch_boot_identity,?3)=?3
+                 AND coalesce(s.recovery_root_pid,?4)=?4
+                 AND coalesce(s.recovery_process_group_id,?5)=?5,
+               s.process_identity_json,s.recovery_anchor_json
+             FROM sessions s WHERE s.id=?1",
+            params![
+                self.session,
+                self.epoch,
+                self.leader.boot_identity,
+                i64::from(self.leader.pid),
+                self.leader.process_group_id
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        let Some(anchor) = anchor.filter(|_| unsettled) else {
+            return Ok(false);
+        };
+        let anchor: crate::domain::ProcessGenerationAnchor = serde_json::from_str(&anchor)?;
+        let process: Option<crate::domain::ProcessIdentity> =
+            process.as_deref().map(serde_json::from_str).transpose()?;
+        // The observer knows the provider before launch publishes its identity.
+        let same_process = process.as_ref() == self.process || (spawning && self.process.is_some());
+        if !current || !same_process || anchor != *self.leader {
+            bail!("The session generation changed before its processes were retained.")
+        }
+        require_current_anchor(db, self.session, self.leader)?;
+        Ok(true)
+    }
+}
+
+pub(crate) struct SessionMember {
+    pub(crate) pid: u32,
+    pub(crate) parent: Option<u32>,
+    pub(crate) group: i32,
+    pub(crate) start: String,
+}
+
+impl SessionMember {
+    fn is(&self, pid: u32, start: &str) -> bool {
+        self.pid == pid && crate::domain::same_process_start(&self.start, start)
+    }
+}
+
+pub(crate) type MemberIdentity = (u32, String);
+
+fn recorded_members(db: &Connection, session: &str) -> Result<Vec<MemberIdentity>> {
+    Ok(db
+        .prepare(
+            "SELECT pid,native_start_marker FROM session_processes WHERE session_id=?1
+             ORDER BY pid,native_start_marker",
+        )?
+        .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+// Recovery can record a member after the caller checked its inventory.
+fn members_unchanged(
+    db: &Connection,
+    session: &str,
+    absent: Option<&[MemberIdentity]>,
+) -> Result<bool> {
+    Ok(match absent {
+        Some(absent) => recorded_members(db, session)? == absent,
+        None => true,
+    })
+}
+
+fn unrecorded_members<'a>(
+    db: &Connection,
+    session: &str,
+    observed: &'a [SessionMember],
+) -> Result<Vec<&'a SessionMember>> {
+    let recorded = recorded_members(db, session)?;
+    Ok(observed
+        .iter()
+        .filter(|member| !recorded.iter().any(|(pid, start)| member.is(*pid, start)))
+        .collect())
+}
+
+fn cleanup_member_evidence(db: &Connection, session: &str) -> Result<Vec<serde_json::Value>> {
+    Ok(db
+        .prepare(
+            "SELECT pid,parent_pid,process_group_id,native_start_marker FROM session_processes
+             WHERE session_id=?1 ORDER BY pid,native_start_marker",
+        )?
+        .query_map([session], |row| {
+            Ok(serde_json::json!({
+                "pid":row.get::<_,i64>(0)?,
+                "parent_pid":row.get::<_,Option<i64>>(1)?,
+                "process_group_id":row.get::<_,i32>(2)?,
+                "native_start_marker":row.get::<_,String>(3)?
+            }))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+struct CleanupHold {
+    id: String,
+    identity: String,
+    bound: bool,
+    current: bool,
+}
+
+impl CleanupHold {
+    fn open(db: &Connection, session: &str) -> Result<Vec<Self>> {
+        let mut statement = db.prepare(
+            "WITH holds AS (SELECT id,attempt_id,session_id,process_identity_json,
+                 CASE WHEN json_valid(detail_json) THEN detail_json END AS detail
+               FROM recovery_records WHERE session_id=?1 AND state='attention_required'
+                 AND process_identity_json IS NOT NULL)
+             SELECT h.id,h.process_identity_json,
+               g.attempt_id IS h.attempt_id AND (s.resume_count=0 OR (i.id IS NOT NULL
+                 AND json_extract(h.detail,'$.resume_invocation_id') IS i.id
+                 AND json_extract(h.detail,'$.resume_ordinal') IS i.resume_ordinal
+                 AND json_extract(h.detail,'$.transcript_epoch') IS i.transcript_epoch
+                 AND json_extract(h.detail,'$.role_generation_id') IS g.id))
+             FROM holds h JOIN sessions s ON s.id=h.session_id
+             LEFT JOIN role_generations g ON g.id=s.role_generation_id
+             LEFT JOIN resume_invocations i ON i.session_id=s.id
+               AND i.resume_ordinal=s.resume_count AND i.transcript_epoch=s.transcript_epoch
+             WHERE json_extract(h.detail,'$.kind')='provider_nondelivery_cleanup_unknown'",
+        )?;
+        let mut rows = statement.query([session])?;
+        let mut holds = Vec::new();
+        while let Some(row) = rows.next()? {
+            let identity: String = row.get(1)?;
+            holds.push(Self {
+                id: row.get(0)?,
+                current: crate::workflow::nondelivery_recovery_identity_current(
+                    db, session, &identity,
+                )?,
+                identity,
+                bound: row.get(2)?,
+            });
+        }
+        Ok(holds)
+    }
+
+    // New rows must never make a previously mismatched hold current.
+    fn carry_members(db: &Connection, session: &str, holds: &[Self]) -> Result<()> {
+        let current = |identity: &str| {
+            crate::workflow::nondelivery_recovery_identity_current(db, session, identity)
+        };
+        let mut outdated = Vec::new();
+        for hold in holds {
+            match (hold.current, current(&hold.identity)?) {
+                (false, true) => bail!("A recovery hold does not match its recorded processes."),
+                (true, false) => outdated.push(hold),
+                _ => {}
+            }
+        }
+        let hold = match outdated.as_slice() {
+            [] => return Ok(()),
+            [hold] if hold.bound => hold,
+            _ => bail!("The recovery hold for these processes is ambiguous."),
+        };
+        let mut evidence: serde_json::Value = serde_json::from_str(&hold.identity)?;
+        evidence["observed_members"] = cleanup_member_evidence(db, session)?.into();
+        let evidence = evidence.to_string();
+        let updated = db.execute(
+            "UPDATE recovery_records SET process_identity_json=?1
+             WHERE id=?2 AND session_id=?3 AND state='attention_required' AND process_identity_json=?4",
+            params![evidence, hold.id, session, hold.identity],
+        )?;
+        if updated != 1 || !current(&evidence)? {
+            bail!("Could not retain the observed processes in the recovery hold.")
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn require_current_anchor(
+    db: &Connection,
+    session: &str,
+    anchor: &crate::domain::ProcessGenerationAnchor,
+) -> Result<()> {
+    let prior: Option<String> = db.query_row(
+        "SELECT ri.prior_recovery_anchor_json FROM sessions s LEFT JOIN resume_invocations ri
+           ON ri.session_id=s.id AND ri.transcript_epoch=s.transcript_epoch
+           AND ri.resume_ordinal=s.resume_count WHERE s.id=?1
+           AND (s.resume_count=0 OR ri.id IS NOT NULL)",
+        [session],
+        |row| row.get(0),
+    )?;
+    if let Some(raw) = prior {
+        let prior: crate::domain::ProcessGenerationAnchor = serde_json::from_str(&raw)?;
+        if prior.pid == anchor.pid
+            && crate::domain::same_process_start(
+                &prior.native_start_marker,
+                &anchor.native_start_marker,
+            )
+            && !crate::supervisor::boot_identity_proves_reboot(
+                &prior.boot_identity,
+                &anchor.boot_identity,
+            )
+        {
+            bail!("The recorded process belongs to the prior invocation.")
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn unresolved_terminal(db: &Connection, session: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM audit_events opened JOIN sessions s ON s.id=opened.entity_id
+         WHERE opened.entity_id=?1 AND opened.entity_kind='session'
+           AND opened.event_code='session.terminal.unresolved'
+           AND json_extract(opened.detail_json,'$.transcript_epoch')=s.transcript_epoch
+           AND NOT EXISTS(SELECT 1 FROM audit_events closed
+             WHERE closed.entity_kind='session' AND closed.entity_id=s.id
+               AND closed.event_code='session.terminal.closed' AND closed.rowid>opened.rowid
+               AND closed.detail_json=opened.detail_json))",
+        [session],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn session_owner_in(connection: &Connection, session_id: &str) -> Result<SessionOwner> {
@@ -17676,6 +19694,7 @@ impl Store {
         if existing_schedule_reservation_in(&transaction, context, launch, true)? {
             return Ok(());
         }
+        Self::require_consistent_resume_history(&transaction, &context.attempt_id)?;
         let admission = admission?;
         target_admission::single(
             &transaction,
@@ -17950,6 +19969,7 @@ impl Store {
         if existing_schedule_reservation_in(&transaction, context, launch, false)? {
             return Ok(());
         }
+        Self::require_consistent_resume_history(&transaction, &context.attempt_id)?;
         let admission = admission?;
         target_admission::single(
             &transaction,

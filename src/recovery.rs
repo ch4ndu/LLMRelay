@@ -7,7 +7,7 @@ use crate::domain::{
     RestartPreview, RestartPreviewClassification, RestartPreviewSession, RestartPreviewSnapshot,
     DECISION_SCHEMA_V1,
 };
-use crate::store::Store;
+use crate::store::{ResumeHold, SessionGeneration, SessionMember, Store};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -186,6 +186,15 @@ struct SessionProcessFacts {
     launch_boot_identity: Option<String>,
     recorded_processes: RecordedProcesses,
     admission_proof: Option<serde_json::Value>,
+    epoch: String,
+    owner: Option<crate::domain::SessionOwner>,
+    prior_anchor: Option<String>,
+    root_pid: Option<u32>,
+    terminal_open: bool,
+    attached_reader_open: bool,
+    capture_settled: bool,
+    invocation_matches: bool,
+    pre_spawn_refusal: bool,
 }
 
 impl SessionProcessFacts {
@@ -197,7 +206,146 @@ impl SessionProcessFacts {
             launch_boot_identity: row.get("launch_boot_identity")?,
             recorded_processes: Vec::new(),
             admission_proof: None,
+            epoch: String::new(),
+            owner: None,
+            prior_anchor: None,
+            root_pid: None,
+            terminal_open: false,
+            attached_reader_open: false,
+            capture_settled: false,
+            invocation_matches: false,
+            pre_spawn_refusal: false,
         })
+    }
+
+    fn load_invocation(&mut self, db: &Connection, session: &str) -> Result<()> {
+        self.admission_proof = admission_proof_snapshot(db, session)?;
+        self.owner = Some(crate::store::session_owner_in(db, session)?);
+        (
+            self.epoch,
+            self.prior_anchor,
+            self.root_pid,
+            self.pre_spawn_refusal,
+            self.capture_settled,
+            self.invocation_matches,
+        ) = db.query_row(
+            "SELECT s.transcript_epoch,ri.prior_recovery_anchor_json,s.recovery_root_pid,
+               s.status='launch_failed' AND s.launch_state='failed'
+               AND CASE WHEN json_valid(s.exit_json) THEN json_extract(s.exit_json,'$.delivery') END
+                   IS 'proven_nondelivery'
+               AND s.process_identity_json IS NULL AND s.recovery_anchor_json IS NULL
+               AND s.recovery_process_group_id IS NULL AND s.recovery_root_pid IS NULL,
+               s.capture_state IN ('complete','failed'),
+               s.resume_count=0 OR s.launch_state='finished' OR ri.resume_ordinal IS s.resume_count
+             FROM sessions s LEFT JOIN resume_invocations ri ON ri.session_id=s.id
+                AND ri.transcript_epoch=s.transcript_epoch WHERE s.id=?1",
+            [session],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?;
+        self.terminal_open = crate::store::unresolved_terminal(db, session)?;
+        if self.terminal_open && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_events WHERE entity_kind='session' AND entity_id=?1
+              AND event_code='session.terminal.unresolved'
+              AND json_extract(detail_json,'$.transcript_epoch')=?2
+              AND json_extract(detail_json,'$.boot_identity')=?3
+              AND json_extract(detail_json,'$.process_identity_json')=?4
+              AND json_extract(detail_json,'$.owner.kind')=json_extract(?5,'$.kind')
+              AND json_extract(detail_json,'$.owner.id')=json_extract(?5,'$.id'))",
+            params![session, self.epoch, self.launch_boot_identity, self.process_identity_json,
+                serde_json::to_string(&self.owner)?],
+            |r| r.get::<_, bool>(0),
+        )? {
+            bail!("The recorded open terminal does not match this invocation.")
+        }
+        Ok(())
+    }
+
+    /// The recorded anchor and whether it still names the prior invocation.
+    fn generation(
+        &self,
+    ) -> std::result::Result<(Option<ProcessGenerationAnchor>, bool), &'static str> {
+        let parse_anchor = |raw: &str| serde_json::from_str::<ProcessGenerationAnchor>(raw);
+        let (Ok(current), Ok(prior)) = (
+            self.recovery_anchor_json
+                .as_deref()
+                .map(parse_anchor)
+                .transpose(),
+            self.prior_anchor.as_deref().map(parse_anchor).transpose(),
+        ) else {
+            return Err("Malformed session generation anchor");
+        };
+        if current.as_ref().is_some_and(|anchor| {
+            self.launch_boot_identity
+                .as_ref()
+                .is_some_and(|boot| boot != &anchor.boot_identity)
+                || self.root_pid.is_some_and(|pid| pid != anchor.pid)
+                || self
+                    .recovery_process_group_id
+                    .is_some_and(|group| group != anchor.process_group_id)
+        }) {
+            return Err("Conflicting session generation evidence");
+        }
+        let stale_prior = current
+            .as_ref()
+            .zip(prior.as_ref())
+            .is_some_and(|(now, old)| {
+                now.pid == old.pid
+                    && now.boot_identity == old.boot_identity
+                    && same_process_start(&now.native_start_marker, &old.native_start_marker)
+            })
+            || self
+                .admission_proof
+                .as_ref()
+                .is_some_and(admission_uses_prior_generation);
+        Ok((current, stale_prior))
+    }
+
+    fn retain_members(
+        &self,
+        store: &Store,
+        session: &str,
+        snapshot: &ProcessSnapshot,
+    ) -> Result<bool> {
+        let (Ok(inventory), Ok(boot), Ok((Some(leader), false)), true) = (
+            &snapshot.inventory,
+            &snapshot.boot_identity,
+            self.generation(),
+            self.invocation_matches,
+        ) else {
+            return Ok(false);
+        };
+        if leader.boot_identity != *boot {
+            return Ok(false);
+        }
+        retain_group_members(
+            store,
+            session,
+            &self.epoch,
+            self.process_identity_json.as_deref(),
+            &leader,
+            inventory,
+        )
+    }
+
+    fn observe_reader(&mut self, store: &Store, session: &str) -> Result<()> {
+        self.attached_reader_open = store.readers.reader_open(
+            session,
+            self.owner.as_ref().context("Missing invocation owner")?,
+            &self.epoch,
+            self.process_identity_json.as_deref(),
+            self.recovery_anchor_json.as_deref(),
+            self.capture_settled,
+        )?;
+        Ok(())
     }
 }
 
@@ -581,6 +729,10 @@ fn load_restart_session_facts(
                 facts.task_access_hold = Some(RestartGate::CurrentAttemptMissing);
                 continue;
             }
+            if Store::has_resume_conflict(connection, &facts.attempt_id)? {
+                facts.task_access_hold = Some(RestartGate::NativeBindingUnavailable);
+                continue;
+            }
             use crate::workflow::task_access::restart_allowed_in;
             // A task grant replaces only the project queue check. Revocation
             // requires a new, explicit request even for a previously queued batch.
@@ -677,6 +829,11 @@ pub fn prepare_restart_candidates(store: &Store) -> Result<Vec<serde_json::Value
         .collect::<Vec<_>>();
     let mut results = Vec::new();
     for facts in rows {
+        let conflicts =
+            Store::resume_conflicts(&transaction, &facts.attempt_id, Some(&facts.session_id))?;
+        if conflicts.iter().any(|conflict| conflict.owns_admission()) {
+            continue;
+        }
         if let Some(error) = facts.candidate_metadata_error.as_deref() {
             bail!(
                 "restart candidate {} has invalid durable accounting: {error}",
@@ -703,7 +860,9 @@ pub fn prepare_restart_candidates(store: &Store) -> Result<Vec<serde_json::Value
                 facts.session_id
             )
         }
-        if facts.task_access_hold == Some(RestartGate::CurrentAttemptMissing) {
+        if !conflicts.is_empty()
+            || facts.task_access_hold == Some(RestartGate::CurrentAttemptMissing)
+        {
             continue;
         }
         if facts.candidate_state.as_deref() == Some("admitting") {
@@ -814,15 +973,32 @@ pub fn reconcile_restart_candidates(store: &Store) -> Result<Vec<serde_json::Val
     };
     let mut results = Vec::new();
     for (session, expected_result) in pending {
-        match verify_session_quiescent(store, &session) {
+        let verification = verify_session_quiescent(store, &session).and_then(|proof| {
+            // Automatic restart owns only the prior-boot incident. Leave a
+            // separate operator decision in place, even after terminal EOF.
+            if store.lock()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM recovery_records r JOIN restart_candidates c
+                 ON c.session_id=r.session_id WHERE r.session_id=?1 AND r.state='attention_required'
+                   AND (r.attempt_id IS NOT c.attempt_id OR json_extract(r.detail_json,'$.kind') IS NOT NULL))",
+                [&session], |row| row.get::<_, bool>(0),
+            )? {
+                bail!("A separate session recovery decision is still pending.")
+            }
+            Ok(proof)
+        });
+        match verification {
             Ok(verified) => {
                 let now = Utc::now().to_rfc3339();
                 let mut connection = store.lock()?;
-                let tx = connection.transaction()?;
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                crate::workflow::revalidate_admission_proofs(&tx, &verified)?;
                 let current: Option<(String, String, String)> = tx
                     .query_row(
-                        "SELECT attempt_id,task_id,result_json FROM restart_candidates
-                         WHERE session_id=?1 AND state='pending_reconciliation' AND result_json=?2",
+                        "SELECT c.attempt_id,c.task_id,c.result_json FROM restart_candidates c
+                         JOIN sessions s ON s.id=c.session_id
+                         JOIN role_generations g ON g.id=s.role_generation_id AND g.attempt_id=c.attempt_id
+                         JOIN attempts a ON a.id=g.attempt_id AND a.task_id=c.task_id
+                         WHERE c.session_id=?1 AND c.state='pending_reconciliation' AND c.result_json=?2",
                         params![session, expected_result],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
@@ -831,7 +1007,9 @@ pub fn reconcile_restart_candidates(store: &Store) -> Result<Vec<serde_json::Val
                     tx.rollback()?;
                     continue;
                 };
-                if !restart_owner(&tx, &task, &attempt, &session)? {
+                if !restart_owner(&tx, &task, &attempt, &session)?
+                    || !Store::resume_conflicts(&tx, &attempt, Some(&session))?.is_empty()
+                {
                     tx.rollback()?;
                     continue;
                 }
@@ -845,17 +1023,29 @@ pub fn reconcile_restart_candidates(store: &Store) -> Result<Vec<serde_json::Val
                 }
                 candidate_result.restart.admission = None;
                 candidate_result.set("verification", verified.clone());
-                tx.execute("UPDATE recovery_records SET state='resolved_quiescent',resolved_at=?1,updated_at=?1,detail_json=json_set(detail_json,'$.machine_verification',json(?2)) WHERE session_id=?3 AND state='attention_required'",params![now,verified.to_string(),session])?;
+                tx.execute(
+                    "UPDATE recovery_records SET state='resolved_quiescent',resolved_at=?1,updated_at=?1,
+                       detail_json=json_set(detail_json,'$.machine_verification',json(?2))
+                     WHERE session_id=?3 AND attempt_id=?4 AND state='attention_required'
+                       AND json_extract(detail_json,'$.kind') IS NULL",
+                    params![now, verified.to_string(), session, attempt],
+                )?;
                 tx.execute("UPDATE sessions SET status='exited',launch_state='finished',readiness_state='unknown',exit_json=?1,interrupt_requested_at=NULL,updated_at=?2 WHERE id=?3",params![serde_json::json!({"process_group_quiescent":true,"source":"restart_machine_reconciliation","verification":verified}).to_string(),now,session])?;
                 tx.execute("UPDATE role_generations SET status='exited',updated_at=?1 WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?2) AND status NOT IN ('replaced','revoked')",params![now,session])?;
                 tx.execute("UPDATE role_credentials SET revoked_at=COALESCE(revoked_at,?1) WHERE role_generation_id=(SELECT role_generation_id FROM sessions WHERE id=?2)",params![now,session])?;
+                let (status, attention) = Store::resume_conflict_disposition(&tx, &attempt)?
+                    .unwrap_or(("restart_parked", "restart_parked"));
                 tx.execute(
-                    "UPDATE attempts SET status='restart_parked',updated_at=?1 WHERE id=?2",
-                    params![now, attempt],
+                    "UPDATE attempts SET status=?3,updated_at=?1 WHERE id=?2
+                     AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=?2
+                       AND state='attention_required')",
+                    params![now, attempt, status],
                 )?;
                 tx.execute(
-                    "UPDATE tasks SET attention='restart_parked',updated_at=?1 WHERE id=?2",
-                    params![now, task],
+                    "UPDATE tasks SET attention=?3,updated_at=?1 WHERE id=?2
+                     AND NOT EXISTS(SELECT 1 FROM recovery_records r JOIN attempts a ON a.id=r.attempt_id
+                       WHERE a.task_id=?2 AND r.state='attention_required')",
+                    params![now, task, attention],
                 )?;
                 tx.execute(
                     "UPDATE restart_candidates SET state=?1,reason=?2,result_json=?3,updated_at=?4
@@ -979,65 +1169,75 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
         )?);
         transaction.commit()?;
     }
-    let mut statement=connection.prepare("SELECT id,process_identity_json,launch_state FROM sessions WHERE status IN ('launch_reserved','running') AND role_generation_id IS NOT NULL")?;
+    let mut statement=connection.prepare("SELECT s.id,s.process_identity_json,s.launch_state,s.transcript_epoch,g.id,s.resume_count,g.attempt_id
+         FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+         WHERE s.status IN ('launch_reserved','running')")?;
     let sessions = statement
         .query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, String>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     let prior_launch_states: std::collections::HashMap<_, _> = sessions
         .iter()
-        .map(|(id, _, launch_state)| (id.clone(), launch_state.clone()))
+        .map(|(id, _, launch_state, ..)| (id.clone(), launch_state.clone()))
         .collect();
-    for (id, identity, launch_state) in sessions {
+    for (id, identity, launch_state, epoch, generation, ordinal, attempt) in sessions {
+        let current = |db: &Connection| -> Result<bool> {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+                 WHERE s.id=?1 AND s.process_identity_json IS ?2 AND s.launch_state=?3
+                   AND s.transcript_epoch=?4 AND g.id=?5 AND s.resume_count=?6 AND g.attempt_id=?7
+                   AND (s.launch_state!='reserved' OR s.resume_count=0 OR g.status NOT IN ('replaced','revoked'))
+                   AND s.status IN ('launch_reserved','running'))",
+                params![id,identity,launch_state,epoch,generation,ordinal,attempt], |row| row.get(0),
+            )?)
+        };
         if launch_state == "reserved" {
             let now = Utc::now().to_rfc3339();
-            let attempt: String = connection.query_row(
-                "SELECT attempt_id FROM role_generations WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?1)",
-                params![id],
-                |row| row.get(0),
-            )?;
-            let resume: Option<(String,Option<String>,Option<String>,Option<String>,Option<String>,Option<i64>,Option<i32>)> = connection.query_row(
-                "SELECT id,prior_exit_json,prior_transcript_epoch,prior_launch_boot_identity,prior_recovery_anchor_json,prior_recovery_root_pid,prior_recovery_process_group_id FROM resume_invocations WHERE session_id=?1
-                 AND transcript_epoch=(SELECT transcript_epoch FROM sessions WHERE id=?1) AND state='reserved'",
-                params![id],
-                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
-            ).optional()?;
-            if let Some((
-                _resume_id,
-                prior_exit,
-                Some(prior_epoch),
-                prior_boot,
-                prior_anchor,
-                prior_root,
-                prior_group,
-            )) = resume
-            {
-                let transaction =
-                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                transaction.execute(
-                    "UPDATE resume_invocations SET state='proven_nondelivery',error='service restarted before native resume spawn began',updated_at=?1
-                     WHERE session_id=?2 AND transcript_epoch=(SELECT transcript_epoch FROM sessions WHERE id=?2) AND state='reserved'",
-                    params![now,id],
-                )?;
-                transaction.execute(
-                    "UPDATE sessions SET status='exited',launch_state='finished',launch_error='resume proven not delivered before service restart',exit_json=?1,
-                       transcript_epoch=?2,launch_boot_identity=?3,recovery_anchor_json=?4,recovery_root_pid=?5,recovery_process_group_id=?6,updated_at=?7 WHERE id=?8",
-                    params![prior_exit,prior_epoch,prior_boot,prior_anchor,prior_root,prior_group,now,id],
-                )?;
-                transaction.execute("UPDATE role_generations SET status='exited',updated_at=?1 WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?2)",params![now,id])?;
-                transaction.commit()?;
-                results.push(serde_json::json!({"session_id":id,"attempt_id":attempt,"state":"resume_proven_nondelivery","replacement_allowed":false,"exact_retry_allowed":true}));
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !current(&transaction)? {
                 continue;
             }
-            if identity.is_none() {
-                let transaction =
-                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if ordinal > 0
+                && transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM resume_invocations WHERE session_id=?1
+                       AND transcript_epoch=?2 AND resume_ordinal=?3 AND state='reserved'
+                       AND process_identity_json IS NULL)",
+                    params![id, epoch, ordinal],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                let restored = Store::recover_reserved_resume_in(&transaction, &id)?;
+                transaction.commit()?;
+                results.push(serde_json::json!({
+                    "session_id":id,"attempt_id":attempt,
+                    "state":if restored {"resume_proven_nondelivery"} else {"provider_nondelivery_cleanup_unknown"},
+                    "replacement_allowed":false,"exact_retry_allowed":restored
+                }));
+                continue;
+            }
+            if ordinal == 0
+                && identity.is_none()
+                && transaction.query_row(
+                    "SELECT recovery_anchor_json IS NULL AND recovery_root_pid IS NULL
+                    AND recovery_process_group_id IS NULL AND launch_boot_identity IS NULL
+                    AND NOT EXISTS(SELECT 1 FROM session_processes WHERE session_id=?1)
+                    AND NOT EXISTS(SELECT 1 FROM resume_invocations WHERE session_id=?1)
+                 FROM sessions WHERE id=?1",
+                    [&id],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
                 transaction.execute(
                 "UPDATE sessions SET status='launch_failed',launch_state='failed',
                         launch_error='service restarted before native spawn began',
@@ -1069,6 +1269,7 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
                 continue;
             }
         }
+
         let parsed = identity
             .as_ref()
             .and_then(|value| serde_json::from_str::<crate::domain::ProcessIdentity>(value).ok());
@@ -1078,7 +1279,9 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
         };
         let now = Utc::now().to_rfc3339();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let attempt:String=transaction.query_row("SELECT attempt_id FROM role_generations WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?1)",params![id],|row|row.get(0))?;
+        if !current(&transaction)? {
+            continue;
+        }
         transaction.execute("UPDATE sessions SET status='recovery_required',launch_state=CASE WHEN launch_state='reserved' THEN 'delivery_unknown' ELSE launch_state END,readiness_state='unknown',updated_at=?1 WHERE id=?2",params![now,id])?;
         transaction.execute(
             "UPDATE resume_invocations SET state='delivery_unknown',error='service restarted before process ownership was reconciled',updated_at=?1
@@ -1117,20 +1320,29 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
     };
     for (session, attempt, task, raw_result) in interrupted_admissions {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut candidate_result =
-            RestartCandidateResult::parse(&raw_result).with_context(|| {
-                format!("restart candidate {session} has invalid interrupted admission accounting")
-            })?;
-        candidate_result
-            .validate_candidate_state("admitting", &session)
-            .with_context(|| {
-                format!("restart candidate {session} has invalid interrupted admission accounting")
-            })?;
+        let conflicts = Store::resume_conflicts(&tx, &attempt, Some(&session))?;
+        let parsed = RestartCandidateResult::parse(&raw_result).and_then(|result| {
+            result.validate_candidate_state("admitting", &session)?;
+            Ok(result)
+        });
+        let reserved_hold = match conflicts.as_slice() {
+            [conflict] if conflict.owns_admission() => match &conflict.state {
+                ResumeHold::Open(id) if parsed.is_ok() => Some(id.clone()),
+                _ => continue,
+            },
+            _ => None,
+        };
+        let mut candidate_result = parsed.with_context(|| {
+            format!("restart candidate {session} has invalid interrupted admission accounting")
+        })?;
         let admission = candidate_result.restart.admission.clone().ok_or_else(|| {
             anyhow::anyhow!(
                 "restart candidate {session} is admitting without durable admission ownership"
             )
         })?;
+        if !conflicts.is_empty() && reserved_hold.is_none() {
+            continue;
+        }
         let (
             session_status,
             session_launch_state,
@@ -1218,6 +1430,15 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
                     && resume_count == i64::from(admission.expected_resume_ordinal)
             });
         let proven_failure = absent_invocation_nondelivery || recorded_invocation_nondelivery;
+        let held = reserved_hold.is_some();
+        // The conflicting prior epoch cannot be used to identify the held invocation.
+        if held
+            && (admission.role_generation_id != role_generation
+                || admission.attempt_id != attempt
+                || resume_count != i64::from(admission.expected_resume_ordinal))
+        {
+            continue;
+        }
         if proven_failure {
             candidate_result.restart.replacement_failures = candidate_result
                 .restart
@@ -1229,6 +1450,8 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
         candidate_result.restart.terminalize_batch();
         let recovery_id = if proven_failure {
             None
+        } else if held {
+            reserved_hold
         } else {
             // Only the general prior-boot incident or this exact admission can carry its action.
             let existing: Option<String> = tx.query_row(
@@ -1265,7 +1488,7 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
         } else {
             static_authority
         };
-        let delivery = if proven_failure {
+        let delivery = if proven_failure || held {
             "proven_nondelivery_or_preflight"
         } else {
             "uncertain_or_delivered"
@@ -1288,7 +1511,9 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
         } else {
             "blocked"
         };
-        let reason = if capped {
+        let reason = if held {
+            "service restart proved nondelivery but the prior invocation needs recovery".to_owned()
+        } else if capped {
             "three proven preflight or nondelivery failures exhausted exact retry authority after service restart".to_owned()
         } else if proven_failure && !admission_authority {
             "service restart proved nondelivery but exact admission authority became stale"
@@ -1336,6 +1561,7 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
             |row| row.get(0),
         )?;
         if current_owner
+            && !held
             && (!proven_failure || (attempt_status == "running" && task_attention == "none"))
         {
             let retryable_failure = proven_failure && admission_authority && !capped;
@@ -1348,7 +1574,7 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
                 params![active_restored,retryable_failure,proven_failure,now,task],
             )?;
         }
-        if !proven_failure && !active_restored {
+        if !proven_failure && !held && !active_restored {
             tx.execute(
                 "UPDATE claims SET state='unknown',updated_at=?1 WHERE attempt_id=?2 AND task_id=?3",
                 params![now, attempt, task],
@@ -1549,10 +1775,12 @@ pub(crate) fn admission_proof_snapshot(
         Option<String>,
         Option<i32>,
         Option<String>,
+        String,
+        String,
     )> = connection
         .query_row(
             "SELECT rc.result_json,rg.id,s.transcript_epoch,s.launch_state,s.recovery_anchor_json,
-                s.launch_boot_identity,s.recovery_process_group_id,s.process_identity_json
+                s.launch_boot_identity,s.recovery_process_group_id,s.process_identity_json,rc.state,rc.attempt_id
          FROM restart_candidates rc JOIN sessions s ON s.id=rc.session_id
          JOIN role_generations rg ON rg.id=s.role_generation_id WHERE rc.session_id=?1",
             params![session],
@@ -1566,14 +1794,39 @@ pub(crate) fn admission_proof_snapshot(
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
                 ))
             },
         )
         .optional()?;
-    let Some((raw, generation, epoch, launch_state, anchor, boot, group, identity)) = row else {
+    let Some((
+        raw,
+        generation,
+        epoch,
+        launch_state,
+        anchor,
+        boot,
+        group,
+        identity,
+        state,
+        candidate_attempt,
+    )) = row
+    else {
         return Ok(None);
     };
-    let result = RestartCandidateResult::parse(&raw)?;
+    // An exact unspent refusal can outlive unreadable admission metadata.
+    // The caller still has to verify the session's process evidence.
+    let parsed = RestartCandidateResult::parse(&raw);
+    if state == "admitting"
+        && !parsed
+            .as_ref()
+            .is_ok_and(|result| result.restart.admission.is_some())
+        && Store::held_restart_admission(connection, &candidate_attempt, session)?
+    {
+        return Ok(None);
+    }
+    let result = parsed?;
     let Some(incident) = result.get("startup_admission_reconciliation") else {
         return Ok(None);
     };
@@ -1599,11 +1852,6 @@ pub(crate) fn admission_proof_snapshot(
             serde_json::json!({"recovery_id":recovery_id,"applicable":false,"reason":"recovery record missing"}),
         ));
     };
-    let candidate_attempt: String = connection.query_row(
-        "SELECT attempt_id FROM restart_candidates WHERE session_id=?1",
-        params![session],
-        |row| row.get(0),
-    )?;
     let Some(admission_id) = incident["admission_id"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -1657,11 +1905,19 @@ pub(crate) fn admission_proof_snapshot(
         .map(serde_json::from_str::<ProcessGenerationAnchor>)
         .transpose();
     let current_anchor = match (&parsed_current_anchor, &parsed_prior_anchor) {
-        (Ok(Some(current)), Ok(Some(prior))) => current != prior,
+        (Ok(Some(current)), Ok(Some(prior))) => {
+            current.pid != prior.pid
+                || current.boot_identity != prior.boot_identity
+                || !same_process_start(&current.native_start_marker, &prior.native_start_marker)
+        }
         (Ok(Some(_)), Ok(None)) => true,
         _ => false,
     };
-    let current = invocation_epoch == epoch
+    let current = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+         WHERE s.id=?1 AND s.resume_count=?2 AND g.attempt_id=?3)",
+        params![session,ordinal,candidate_attempt], |r| r.get::<_,bool>(0),
+    )? && invocation_epoch == epoch
         && prior_epoch.as_deref() == incident["prior_transcript_epoch"].as_str()
         && incident["invocation_state"]
             .as_str()
@@ -1788,6 +2044,13 @@ pub(crate) fn verify_installed_root_quiescent_before(
             bail!("Unresolved instance recovery has no exact process owner; resolve it before removing the installation")
         }
         let mut sessions = sessions;
+        for session in ids("SELECT DISTINCT entity_id FROM audit_events
+             WHERE entity_kind='session' AND event_code='session.terminal.unresolved'")?
+        {
+            if crate::store::unresolved_terminal(&connection, &session)? {
+                sessions.push(session);
+            }
+        }
         sessions.extend(ids("SELECT DISTINCT session_id FROM recovery_records WHERE state='attention_required' AND session_id IS NOT NULL")?);
         sessions.sort();
         sessions.dedup();
@@ -1821,50 +2084,25 @@ pub(crate) fn verify_installed_root_quiescent_before(
     check_time()
 }
 
-pub fn verify_session_quiescent(store: &Store, session: &str) -> Result<serde_json::Value> {
-    let (recorded, group_anchor, anchor, launch_boot, admission_proof) = {
-        let connection = store.lock()?;
-        let admission_proof = admission_proof_snapshot(&connection, session)?;
-        let mut statement=connection.prepare("SELECT pid,native_start_marker,process_group_id FROM session_processes WHERE session_id=?1")?;
-        let rows = statement
-            .query_map(params![session], |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as u32,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i32>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(statement);
-        let (group, anchor, boot) = connection.query_row(
-            "SELECT recovery_process_group_id,recovery_anchor_json,launch_boot_identity FROM sessions WHERE id=?1",
-            params![session],
-            |row| Ok((row.get::<_, Option<i32>>(0)?,row.get::<_, Option<String>>(1)?,row.get::<_, Option<String>>(2)?)),
-        )?;
-        (rows, group, anchor, boot, admission_proof)
-    };
-    let inventory = process_inventory()?;
-    let stale_prior = admission_proof
-        .as_ref()
-        .is_some_and(admission_uses_prior_generation);
-    if admission_proof
-        .as_ref()
-        .is_some_and(|proof| proof["applicable"] != true)
-    {
-        bail!("interrupted admission proof no longer matches its exact current invocation")
-    }
-    let evidence = verify_generation_absent(
-        "session",
-        session,
-        if stale_prior { &[] } else { &recorded },
-        if stale_prior { None } else { group_anchor },
-        if stale_prior { None } else { anchor.as_deref() },
-        launch_boot.as_deref(),
-        &inventory,
+pub(crate) fn session_ownership_proof(db: &Connection, session: &str) -> Result<String> {
+    let attempt: Option<String> = db.query_row(
+        "SELECT g.attempt_id FROM sessions s LEFT JOIN role_generations g ON g.id=s.role_generation_id
+         WHERE s.id=?1", [session], |r| r.get(0),
     )?;
-    Ok(
-        serde_json::json!({"session_id":session,"verification":evidence,"admission_proof":admission_proof}),
-    )
+    match attempt {
+        Some(attempt) => crate::workflow::attempt_ownership_proof(db, &attempt),
+        None => crate::store::json_hash(&crate::workflow::session_fingerprint(db, session)?),
+    }
+}
+
+pub fn verify_session_quiescent(store: &Store, session: &str) -> Result<serde_json::Value> {
+    match observe_session_processes(store, session)? {
+        SessionProcessObservation::Quiescent(proof) => Ok(proof),
+        SessionProcessObservation::Live(_) => {
+            bail!("recorded session process identities remain live")
+        }
+        SessionProcessObservation::Uncertain(reason) => bail!("{reason}"),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1893,10 +2131,11 @@ fn observe_processes(
     facts: &SessionProcessFacts,
     snapshot: &ProcessSnapshot,
 ) -> SessionProcessObservation {
-    let stale_prior = facts
-        .admission_proof
-        .as_ref()
-        .is_some_and(admission_uses_prior_generation);
+    let (current, stale_prior) = match facts.generation() {
+        Ok(generation) => generation,
+        Err(reason) => return SessionProcessObservation::Uncertain(reason.into()),
+    };
+
     if facts
         .admission_proof
         .as_ref()
@@ -1906,11 +2145,66 @@ fn observe_processes(
             "interrupted admission no longer matches its exact invocation".to_owned(),
         );
     }
+    if facts.pre_spawn_refusal
+        && facts.recorded_processes.is_empty()
+        && !facts.terminal_open
+        && !facts.attached_reader_open
+    {
+        return SessionProcessObservation::Quiescent(serde_json::json!({
+            "session_id":session, "verification":{"source":"proven_nondelivery"}
+        }));
+    }
     let mut recorded = if stale_prior {
         Vec::new()
     } else {
         facts.recorded_processes.clone()
     };
+    let anchor = if stale_prior { None } else { current };
+
+    let inventory = match &snapshot.inventory {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            return SessionProcessObservation::Uncertain(format!(
+                "operating-system process inventory was unavailable: {error}"
+            ))
+        }
+    };
+    let current_boot = match &snapshot.boot_identity {
+        Ok(boot) => boot,
+        Err(error) => {
+            return SessionProcessObservation::Uncertain(format!(
+                "operating-system boot identity was unavailable: {error}"
+            ))
+        }
+    };
+    let recorded_boot = anchor
+        .as_ref()
+        .map(|value| value.boot_identity.as_str())
+        .or(facts.launch_boot_identity.as_deref());
+    if !facts.attached_reader_open
+        && recorded_boot
+            .is_some_and(|boot| crate::supervisor::boot_identity_proves_reboot(boot, current_boot))
+    {
+        return SessionProcessObservation::Quiescent(serde_json::json!({
+            "session_id":session,
+            "verification":{
+                "source":"operating_system_boot_changed",
+                "recorded_boot":recorded_boot,
+                "current_boot":current_boot,
+                "recorded_identities":recorded.len()
+            }
+        }));
+    }
+    if recorded_boot != Some(current_boot.as_str()) {
+        return SessionProcessObservation::Uncertain(
+            "The original computer boot is unverified. Session quiescence is unknown.".into(),
+        );
+    }
+    if !facts.invocation_matches {
+        return SessionProcessObservation::Uncertain(
+            "The current resume does not match its recorded invocation.".into(),
+        );
+    }
     if let Some(process_json) = facts
         .process_identity_json
         .as_deref()
@@ -1936,54 +2230,7 @@ fn observe_processes(
             }
         }
     }
-    let anchor = match (if stale_prior {
-        None
-    } else {
-        facts.recovery_anchor_json.as_deref()
-    })
-    .map(serde_json::from_str::<ProcessGenerationAnchor>)
-    .transpose()
-    {
-        Ok(anchor) => anchor,
-        Err(error) => {
-            return SessionProcessObservation::Uncertain(format!(
-                "session {session} has malformed generation anchor: {error}"
-            ))
-        }
-    };
-    let inventory = match &snapshot.inventory {
-        Ok(inventory) => inventory,
-        Err(error) => {
-            return SessionProcessObservation::Uncertain(format!(
-                "operating-system process inventory was unavailable: {error}"
-            ))
-        }
-    };
-    let current_boot = match &snapshot.boot_identity {
-        Ok(boot) => boot,
-        Err(error) => {
-            return SessionProcessObservation::Uncertain(format!(
-                "operating-system boot identity was unavailable: {error}"
-            ))
-        }
-    };
-    let recorded_boot = anchor
-        .as_ref()
-        .map(|value| value.boot_identity.as_str())
-        .or(facts.launch_boot_identity.as_deref());
-    if recorded_boot
-        .is_some_and(|boot| crate::supervisor::boot_identity_proves_reboot(boot, current_boot))
-    {
-        return SessionProcessObservation::Quiescent(serde_json::json!({
-            "session_id":session,
-            "verification":{
-                "source":"operating_system_boot_changed",
-                "recorded_boot":recorded_boot,
-                "current_boot":current_boot,
-                "recorded_identities":recorded.len()
-            }
-        }));
-    }
+
     let live = inventory
         .iter()
         .filter(|(pid, _, start)| {
@@ -2003,6 +2250,17 @@ fn observe_processes(
             "session_id":session,
             "live_processes":live
         }));
+    }
+    if facts.terminal_open || facts.attached_reader_open {
+        return SessionProcessObservation::Uncertain(
+            "Terminal output may still be open. Check Watch for closure or verify a computer restart.".into(),
+        );
+    }
+    if anchor
+        .as_ref()
+        .is_some_and(|leader| leader.process_group_id <= 1)
+    {
+        return SessionProcessObservation::Uncertain("Unsafe session generation anchor".into());
     }
     match verify_generation_absent_evidence(
         "session",
@@ -2025,13 +2283,64 @@ fn observe_processes(
     }
 }
 
+/// The caller must first match the leader's boot to this inventory.
+pub(crate) fn retain_group_members(
+    store: &Store,
+    session: &str,
+    epoch: &str,
+    process_json: Option<&str>,
+    leader: &ProcessGenerationAnchor,
+    inventory: &[(u32, i32, String)],
+) -> Result<bool> {
+    // Malformed provider evidence already keeps the session uncertain.
+    let Ok(process) = process_json
+        .map(serde_json::from_str::<ProcessIdentity>)
+        .transpose()
+    else {
+        return Ok(false);
+    };
+    if !crate::supervisor::original_group_may_remain(
+        leader,
+        inventory
+            .iter()
+            .map(|(pid, group, start)| (*pid, *group, start.as_str())),
+    ) {
+        return Ok(false);
+    }
+    let members = inventory
+        .iter()
+        .filter(|(pid, group, start)| {
+            *group == leader.process_group_id
+                && *pid != leader.pid
+                && !process.as_ref().is_some_and(|provider| {
+                    provider.pid == *pid && same_process_start(&provider.native_start_marker, start)
+                })
+        })
+        .map(|(pid, group, start)| SessionMember {
+            pid: *pid,
+            parent: None,
+            group: *group,
+            start: start.clone(),
+        })
+        .collect::<Vec<_>>();
+    store.retain_session_members(
+        &SessionGeneration {
+            session,
+            epoch,
+            process: process.as_ref(),
+            leader,
+        },
+        &members,
+    )
+}
+
 /// Classifies one durable session generation from fresh operating-system
 /// evidence. Database status alone cannot establish current process absence.
 pub(crate) fn observe_session_processes(
     store: &Store,
     session: &str,
 ) -> Result<SessionProcessObservation> {
-    let facts = {
+    let (mut facts, proof) = {
         let mut connection = store.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         // End bars restart, but its exact invocation still needs process observation.
@@ -2043,15 +2352,26 @@ pub(crate) fn observe_session_processes(
         facts.recorded_processes = recorded_session_processes(&tx, Some(session))?
             .remove(session)
             .unwrap_or_default();
-        facts.admission_proof = admission_proof_snapshot(&tx, session)?;
+        facts.load_invocation(&tx, session)?;
+        let proof = session_ownership_proof(&tx, session)?;
         tx.commit()?;
-        facts
+        (facts, proof)
     };
-    Ok(observe_processes(
-        session,
-        &facts,
-        &capture_process_snapshot(),
-    ))
+    facts.observe_reader(store, session)?;
+    let snapshot = capture_process_snapshot();
+    let retained = facts.retain_members(store, session, &snapshot)?;
+    let mut observation = observe_processes(session, &facts, &snapshot);
+    if retained && matches!(observation, SessionProcessObservation::Quiescent(_)) {
+        observation = SessionProcessObservation::Uncertain(
+            "New session processes were recorded. Check the session again.".into(),
+        );
+    }
+    if let SessionProcessObservation::Quiescent(value) = &mut observation {
+        value["ownership_proof"] = proof.into();
+        value["admission_proof"] = serde_json::to_value(&facts.admission_proof)?;
+        crate::workflow::revalidate_admission_proofs(&*store.lock()?, value)?;
+    }
+    Ok(observation)
 }
 
 pub(crate) fn restart_preview(
@@ -2074,8 +2394,8 @@ pub(crate) fn restart_preview(
         for item in &mut facts {
             item.processes.recorded_processes =
                 recorded.remove(&item.session_id).unwrap_or_default();
-            item.processes.admission_proof =
-                admission_proof_snapshot(&transaction, &item.session_id)?;
+            item.processes
+                .load_invocation(&transaction, &item.session_id)?;
             item.trip_readiness_error =
                 crate::trip::require_attempt_ready(&transaction, &item.attempt_id, None)
                     .err()
@@ -2084,6 +2404,9 @@ pub(crate) fn restart_preview(
         transaction.commit()?;
         (facts, restore_hold)
     };
+    for item in &mut facts {
+        item.processes.observe_reader(store, &item.session_id)?;
+    }
     let process_snapshot = capture_process_snapshot();
     let captured_at = Utc::now().to_rfc3339();
     let sessions = facts
@@ -3092,16 +3415,31 @@ fn preview_blocker(
 }
 
 pub fn verify_attempt_quiescent(store: &Store, attempt: &str) -> Result<serde_json::Value> {
-    let (sessions, checks, claims, freezes) = {
-        let connection = store.lock()?;
-        let task: String =
-            connection.query_row("SELECT task_id FROM attempts WHERE id=?1", [attempt], |r| {
-                r.get(0)
-            })?;
+    verify_attempt_recovery(store, attempt, None)
+}
+
+pub(crate) fn verify_attempt_recovery(
+    store: &Store,
+    attempt: &str,
+    confirmation_id: Option<&str>,
+) -> Result<serde_json::Value> {
+    let (sessions, checks, claims, freezes, proof) = {
+        let mut db = store.lock()?;
+        let connection = db.transaction()?;
+        let task: String = connection.query_row(
+            "SELECT task_id FROM attempts WHERE id=?1",
+            [attempt],
+            |row| row.get(0),
+        )?;
         if crate::workspace::cleanup::replacement_protected(&connection, &task)? {
             bail!("Check the linked task and its parked source before recovery.")
         }
-        let mut statement=connection.prepare("SELECT DISTINCT session_id FROM recovery_records WHERE attempt_id=?1 AND session_id IS NOT NULL AND state='attention_required'")?;
+        let mut statement = connection.prepare(
+            "SELECT session_id FROM recovery_records WHERE attempt_id=?1
+               AND session_id IS NOT NULL AND state='attention_required'
+             UNION SELECT s.id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+               WHERE g.attempt_id=?1 AND s.status IN ('launch_reserved','running','interrupt_requested','recovery_required')",
+        )?;
         let rows = statement
             .query_map(params![attempt], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3129,7 +3467,27 @@ pub fn verify_attempt_quiescent(store: &Store, attempt: &str) -> Result<serde_js
         let freezes = freeze_statement
             .query_map(params![attempt], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        (rows, checks, claims, freezes)
+        let proof = crate::workflow::attempt_ownership_proof(&connection, attempt)?;
+        // A check confirmation leaves sibling owners in place. Restore can
+        // retire claims across the attempt, so it still needs the full proof.
+        let selected_check = connection
+            .query_row(
+                "SELECT c.id FROM recovery_records r JOIN check_runs c
+                   ON c.id=json_extract(r.detail_json,'$.check_id') AND c.attempt_id=r.attempt_id
+                 WHERE r.id=?1 AND r.attempt_id=?2 AND r.session_id IS NULL
+                   AND r.state='attention_required' AND c.status='recovery_required'
+                   AND COALESCE(json_extract(r.detail_json,'$.kind'),'') NOT IN
+                       ('database_restore_claim','database_restore_freeze')
+                   AND NOT EXISTS(SELECT 1 FROM recovery_records
+                     WHERE id='database-restore-hold' AND state='attention_required')",
+                params![confirmation_id, attempt],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        match selected_check {
+            Some(check) => (Vec::new(), vec![check], Vec::new(), Vec::new(), proof),
+            None => (rows, checks, claims, freezes, proof),
+        }
     };
     if sessions.is_empty() && checks.is_empty() && claims.is_empty() && freezes.is_empty() {
         bail!("attempt has no unresolved recorded process ownership")
@@ -3158,6 +3516,7 @@ pub fn verify_attempt_quiescent(store: &Store, attempt: &str) -> Result<serde_js
         .collect::<Result<Vec<_>>>()?;
     Ok(serde_json::json!({
         "attempt_id":attempt,
+        "attempt_ownership_proof":proof,
         "sessions":session_evidence,
         "checks":check_evidence,
         "claims":claim_evidence,

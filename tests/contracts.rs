@@ -1727,20 +1727,12 @@ fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
             })
             .unwrap()
     };
-    workflow::execute(
-        &restored,
-        &HumanCommand::ResolveRecovery {
-            operation_id: "restore-check-recovery".into(),
-            task_id: "t".into(),
-            attempt_id: "a".into(),
-            recovery_id: Connection::open(&target.database).unwrap().query_row("SELECT id FROM recovery_records WHERE json_extract(detail_json,'$.check_id') IS NOT NULL AND state='attention_required' LIMIT 1", [], |row| row.get::<_, String>(0)).unwrap(),
-            session_id: None,
-            expected_version: version(&target.database),
-            decision: "confirm_quiescent".into(),
-            evidence: "prior-boot check ownership is absent".into(),
-        },
-    )
-    .unwrap();
+    let connection = Connection::open(&target.database).unwrap();
+    connection.execute(
+        "UPDATE check_runs SET launch_boot_identity=NULL,recovery_anchor_json=NULL WHERE id='restore-check'",
+        [],
+    ).unwrap();
+    assert!(recovery::verify_check_quiescent(&restored, "restore-check").is_err());
     workflow::execute(
         &restored,
         &HumanCommand::ResolveRecovery {
@@ -1755,7 +1747,31 @@ fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
         },
     )
     .unwrap();
-    let connection = Connection::open(&target.database).unwrap();
+    assert!(connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM occupied_claims WHERE id='restore-process-claim')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
+    connection.execute(
+        "UPDATE check_runs SET launch_boot_identity=?1,recovery_anchor_json=?2 WHERE id='restore-check'",
+        params![prior_boot, anchor],
+    ).unwrap();
+    workflow::execute(
+        &restored,
+        &HumanCommand::ResolveRecovery {
+            operation_id: "restore-check-recovery".into(),
+            task_id: "t".into(),
+            attempt_id: "a".into(),
+            recovery_id: connection.query_row("SELECT id FROM recovery_records WHERE json_extract(detail_json,'$.check_id') IS NOT NULL AND state='attention_required' LIMIT 1", [], |row| row.get::<_, String>(0)).unwrap(),
+            session_id: None,
+            expected_version: version(&target.database),
+            decision: "confirm_quiescent".into(),
+            evidence: "prior-boot check ownership is absent".into(),
+        },
+    )
+    .unwrap();
     assert_eq!(
         connection
             .query_row(
@@ -16317,8 +16333,8 @@ fn m4b_reserved_fresh_route_consumes_only_current_authority() {
         if role == "code_reviewer" {
             fixture.execute_batch(&format!(
                 "INSERT INTO review_budgets(id,attempt_id,review_kind,initial_allowance,spent) VALUES('budget','a','code',2,1);
-                 INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,prompt_hash,handoff_hash,delivery_state,session_id,settings_revision,created_at,updated_at)
-                 VALUES('request','a','code','candidate','{generation}','prompt','handoff','delivered','{session}',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')"
+                 INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,prompt_hash,handoff_hash,delivery_state,session_id,settings_revision,budget_spent_at,created_at,updated_at)
+                 VALUES('request','a','code','candidate','{generation}','prompt','handoff','delivered','{session}',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')"
             ));
         }
         if role == "explorer" {
@@ -26257,9 +26273,12 @@ fn t05_unknown_claim_cannot_be_replaced_or_cleared_by_human_text() {
         "UPDATE sessions SET status='exited',native_session_id='native-history',exit_json='{\"process_group_quiescent\":true}' WHERE id='identity-session'; UPDATE role_generations SET status='exited' WHERE id='identity-generation'",
     );
     let prior_anchor = serde_json::json!({"pid":101,"process_group_id":101,"native_start_marker":"original-start","boot_identity":"original-boot"}).to_string();
+    let prior_exit = r#"{ "process_group_quiescent" : true, "code" : 0 }"#;
     identity.execute(
-        "UPDATE sessions SET launch_boot_identity='original-boot',recovery_anchor_json=?1,recovery_root_pid=101,recovery_process_group_id=101 WHERE id='identity-session'",
-        params![prior_anchor],
+        "UPDATE sessions SET capture_state='failed',capture_error='prior sink',launch_boot_identity='original-boot',
+            recovery_anchor_json=?1,recovery_root_pid=101,recovery_process_group_id=101,
+            exit_json=?2,transcript_last_sequence=2 WHERE id='identity-session'",
+        params![prior_anchor, prior_exit],
     );
     let original_launch = identity
         .scalar::<String>("SELECT launch_config_json FROM sessions WHERE id='identity-session'");
@@ -26299,8 +26318,67 @@ fn t05_unknown_claim_cannot_be_replaced_or_cleared_by_human_text() {
     );
     assert_identity_resume_counts(&identity, 1, 1, 2);
     identity.assert_scalar::<i64>("SELECT hook_event_boundary_rowid FROM resume_invocations WHERE transcript_epoch='identity-epoch-2'", 0);
+    let set_exit =
+        "UPDATE resume_invocations SET prior_exit_json=?1 WHERE transcript_epoch='identity-epoch-2'";
+    for invalid in [
+        r#"{"process_group_quiescent":true,"nested":{"_prior_capture":null}}"#,
+        r#"{"process_group_quiescent":true,"code":0,"code":1}"#,
+    ] {
+        identity.execute(set_exit, [invalid]);
+        assert!(reopened_identity
+            .mark_session_spawning("identity-session", "identity-epoch-2", "new-boot")
+            .is_err());
+        let error = reopened_identity
+            .restore_resume_after_proven_nondelivery("identity-session", "invalid predecessor")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("previous terminal capture"),
+            "{error:#}"
+        );
+        let reopened = Store::open(&identity.database).unwrap();
+        let session = reopened.session_json("identity-session").unwrap();
+        assert_eq!(session["transcript_epoch"], "identity-epoch-2");
+        assert_eq!(session["launch_state"], "reserved");
+        assert!(session["exit"].is_null());
+        identity.assert_scalar::<bool>(
+            "SELECT i.state='reserved' AND i.process_identity_json IS NULL
+               AND s.transcript_last_sequence=2 AND s.capture_error='prior sink'
+             FROM resume_invocations i JOIN sessions s ON s.id=i.session_id
+             WHERE i.transcript_epoch='identity-epoch-2'",
+            true,
+        );
+    }
+    identity.execute(set_exit, [prior_exit]);
+    reopened_identity
+        .mark_session_spawning("identity-session", "identity-epoch-2", "new-boot")
+        .unwrap();
+    identity.assert_scalar::<bool>("SELECT capture_state='capturing' AND capture_error IS NULL AND recovery_anchor_json IS NULL FROM sessions WHERE id='identity-session'", true);
     identity.assert_scalar::<i64>("SELECT COUNT(*) FROM review_requests", 0);
     identity.assert_scalar::<i64>("SELECT spent FROM review_budgets", 0);
+    identity.execute(
+        "UPDATE resume_invocations SET process_identity_json=?1
+         WHERE transcript_epoch='identity-epoch-2' AND state='spawning'",
+        [serde_json::json!({
+            "provider_spawned":false, "wrapper_anchor":null, "launch_boot_identity":"new-boot",
+            "root_pid":null, "process_group_id":null, "observed_members":[]
+        })
+        .to_string()],
+    );
+    let snapshot: String = identity.scalar(
+        "SELECT prior_exit_json FROM resume_invocations WHERE transcript_epoch='identity-epoch-2'",
+    );
+    let mut torn: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    torn["_prior_capture"]["sequence"] = serde_json::json!(1);
+    identity.execute(set_exit, [torn.to_string()]);
+    assert!(identity
+        .store
+        .restore_resume_after_proven_nondelivery("identity-session", "torn snapshot")
+        .is_err());
+    identity.execute(set_exit, [snapshot]);
+    identity
+        .store
+        .set_transcript_sequence("identity-session", "identity-epoch-2", 1)
+        .unwrap();
     identity
         .store
         .restore_resume_after_proven_nondelivery(
@@ -26308,6 +26386,12 @@ fn t05_unknown_claim_cannot_be_replaced_or_cleared_by_human_text() {
             "fixture PTY creation failed before provider delivery",
         )
         .unwrap();
+    identity.assert_scalar::<String>(
+        "SELECT s.exit_json FROM sessions s JOIN resume_invocations i ON i.session_id=s.id
+         WHERE s.id='identity-session' AND s.transcript_last_sequence=2 AND i.prior_exit_json=s.exit_json",
+        prior_exit.into(),
+    );
+    identity.assert_scalar::<bool>("SELECT capture_state='failed' AND capture_error='prior sink' FROM sessions WHERE id='identity-session'", true);
     assert_eq!(
         identity.connection().query_row(
             "SELECT s.status,rg.status,r.state FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id JOIN resume_invocations r ON r.session_id=s.id WHERE s.id='identity-session'",
@@ -27558,8 +27642,11 @@ fn m5_restart_preview_reuses_process_snapshot_without_mutating_durable_state() {
     );
     fixture.execute(
         "UPDATE sessions SET desired_running=1,launch_state='started',native_session_id='native-preview',
-           process_identity_json=?1 WHERE id='preview-session'",
-        params![serde_json::to_string(&process).unwrap()],
+           process_identity_json=?1,launch_boot_identity=?2 WHERE id='preview-session'",
+        params![
+            serde_json::to_string(&process).unwrap(),
+            agentpane::supervisor::system_boot_identity().unwrap()
+        ],
     );
     fixture.execute(
         "INSERT INTO session_processes(session_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
@@ -27737,8 +27824,11 @@ fn m5_restart_preview_classification_and_admission_share_current_authority_facts
     );
     fixture.execute(
         "UPDATE sessions SET desired_running=1,launch_state='started',native_session_id='native-live',
-           process_identity_json=?1 WHERE id='live-session'",
-        params![serde_json::to_string(&live).unwrap()],
+           process_identity_json=?1,launch_boot_identity=?2 WHERE id='live-session'",
+        params![
+            serde_json::to_string(&live).unwrap(),
+            agentpane::supervisor::system_boot_identity().unwrap()
+        ],
     );
     fixture.execute(
         "INSERT INTO session_processes(session_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
@@ -29313,65 +29403,261 @@ fn m4b_admission_keeps_unrelated_graceful_stop_incident() {
 
 #[test]
 fn m4b_recorded_reserved_admission_counts_one_proven_failure() {
-    let fixture = Fixture::new("m4b-reserved-admission");
-    let (_, task, plan) = new_task(&fixture, "m4b-reserved-project", "m4b-reserved-task");
-    let version: i64 = fixture.scalar(&format!(
-        "SELECT version FROM tasks WHERE id='{}'",
-        plan.task_id
-    ));
-    seed_session(
-        &fixture,
-        &plan.attempt_id,
-        "manager",
-        "m4b-reserved-generation",
-        "m4b-reserved-session",
-        "running",
-    );
-    fixture.execute(
-        "UPDATE role_settings SET effective_generation_id='m4b-reserved-generation'
+    let reserved = |prior: &str| {
+        let fixture = Fixture::new("m4b-reserved-admission");
+        let (_, task, plan) = new_task(&fixture, "m4b-reserved-project", "m4b-reserved-task");
+        let version: i64 = fixture.scalar(&format!(
+            "SELECT version FROM tasks WHERE id='{}'",
+            plan.task_id
+        ));
+        seed_session(
+            &fixture,
+            &plan.attempt_id,
+            "manager",
+            "m4b-reserved-generation",
+            "m4b-reserved-session",
+            "running",
+        );
+        fixture.execute(
+            "UPDATE role_settings SET effective_generation_id='m4b-reserved-generation'
          WHERE task_id=?1 AND role='manager' AND revision=1",
-        params![task],
-    );
-    fixture.execute(
-        "UPDATE sessions SET launch_state='reserved',transcript_epoch='m4b-reserved-new',
-           resume_count=1,exit_json=NULL WHERE id='m4b-reserved-session'",
-        [],
-    );
-    fixture.execute(
-        "INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,
+            params![task],
+        );
+        fixture.execute_batch(
+            "UPDATE role_generations SET status='launch_reserved' WHERE id='m4b-reserved-generation';
+         UPDATE sessions SET status='launch_reserved',launch_state='reserved',transcript_epoch='m4b-reserved-new',
+           capability_key='fixture',capability_identity_json='{}',resume_count=1,exit_json=NULL
+         WHERE id='m4b-reserved-session';",
+        );
+        fixture.execute(
+            "INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,
            prior_transcript_epoch,prior_exit_json,launch_config_json,capability_key,
            capability_identity_json,state,created_at,updated_at)
          VALUES('m4b-reserved-invocation','m4b-reserved-session',1,'m4b-reserved-new',
-           'e','{\"process_group_quiescent\":true}','{}','fixture','{}','reserved',
+           ?1,'{\"process_group_quiescent\":true}','{}','fixture','{}','reserved',
            '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        [],
-    );
-    let claim_id: String = fixture.scalar(&format!(
-        "SELECT id FROM claims WHERE task_id='{task}' AND attempt_id='{}' AND state='running'",
-        plan.attempt_id
-    ));
-    let mut result: serde_json::Value = serde_json::from_str(&queued_restart_result_json(
-        "m4b-reserved-batch",
-        "m4b-reserved-session",
-        0,
-        0,
-        None,
-    ))
-    .unwrap();
-    result["agentpane_restart_v1"]["batch"]["membership"] = serde_json::json!("admitting");
-    result["agentpane_restart_v1"]["admission"] = serde_json::json!({
-        "id":"m4b-reserved-admission","attempt_id":plan.attempt_id,
-        "role_generation_id":"m4b-reserved-generation","expected_task_version":version,
-        "prior_candidate_state":"parked","prior_transcript_epoch":"e",
-        "expected_resume_ordinal":1,"requested_by":"human"
-    });
-    fixture.execute(
-        "INSERT INTO restart_candidates(session_id,attempt_id,task_id,source,state,reason,requested_by,result_json,created_at,updated_at)
+            [prior],
+        );
+        let claim_id: String = fixture.scalar(&format!(
+            "SELECT id FROM claims WHERE task_id='{task}' AND attempt_id='{}' AND state='running'",
+            plan.attempt_id
+        ));
+        let mut result: serde_json::Value = serde_json::from_str(&queued_restart_result_json(
+            "m4b-reserved-batch",
+            "m4b-reserved-session",
+            0,
+            0,
+            None,
+        ))
+        .unwrap();
+        result["agentpane_restart_v1"]["batch"]["membership"] = serde_json::json!("admitting");
+        result["agentpane_restart_v1"]["admission"] = serde_json::json!({
+            "id":"m4b-reserved-admission","attempt_id":plan.attempt_id,
+            "role_generation_id":"m4b-reserved-generation","expected_task_version":version,
+            "prior_candidate_state":"parked","prior_transcript_epoch":"e",
+            "expected_resume_ordinal":1,"requested_by":"human"
+        });
+        fixture.execute(
+            "INSERT INTO restart_candidates(session_id,attempt_id,task_id,source,state,reason,requested_by,result_json,created_at,updated_at)
          VALUES('m4b-reserved-session',?1,?2,'planned_shutdown','admitting','fixture','human',?3,
            '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params![plan.attempt_id, task, result.to_string()],
-    );
+            params![plan.attempt_id, task, result.to_string()],
+        );
+        (fixture, claim_id)
+    };
 
+    let interrupted = || {
+        let (case, _) = reserved("wrong-epoch");
+        case.execute(
+            "UPDATE sessions SET desired_running=1,launch_boot_identity=?1 WHERE id='m4b-reserved-session'",
+            [m4a_prior_boot_identity()],
+        );
+        case.execute(
+            "UPDATE resume_invocations SET prior_launch_boot_identity=(SELECT launch_boot_identity
+             FROM sessions WHERE id=resume_invocations.session_id) WHERE id='m4b-reserved-invocation'",
+            [],
+        );
+        case
+    };
+    let conflict = interrupted();
+    let held = recovery::reconcile_prior_boot(&conflict.store).unwrap();
+    assert!(held.iter().any(|item| item["state"] == "blocked"
+        && item["delivery"] == "proven_nondelivery_or_preflight"
+        && item["replacement_failures"] == 0));
+    let retained = "SELECT r.id FROM sessions s JOIN resume_invocations i ON i.session_id=s.id
+         JOIN restart_candidates c ON c.session_id=s.id JOIN recovery_records r ON r.session_id=s.id
+         WHERE s.id='m4b-reserved-session' AND s.transcript_epoch='m4b-reserved-new'
+           AND i.transcript_epoch=s.transcript_epoch AND i.prior_transcript_epoch='wrong-epoch'
+           AND i.state='proven_nondelivery_cleanup_unknown' AND i.process_identity_json IS NULL
+           AND c.state='blocked' AND json_extract(c.result_json,'$.agentpane_restart_v1.replacement_failures')=0
+           AND json_extract(c.result_json,'$.startup_admission_reconciliation.prior_transcript_epoch')='e'
+           AND json_extract(c.result_json,'$.startup_admission_reconciliation.recovery_id')=r.id
+           AND r.state='attention_required' AND (SELECT count(*) FROM recovery_records)=1
+           AND json_type(r.detail_json,'$.exact_retry_allowed_after_positive_quiescence')='false'";
+    let id = conflict.scalar::<String>(retained);
+    let reopened = Store::open(&conflict.database).unwrap();
+    assert!(recovery::reconcile_prior_boot(&reopened)
+        .unwrap()
+        .is_empty());
+    assert_eq!(conflict.scalar::<String>(retained), id);
+    assert!(reopened
+        .rotate_resume_credential("m4b-reserved-session", "retry")
+        .unwrap_err()
+        .to_string()
+        .contains("Conflicting resume evidence"));
+
+    let retire = |case: &Fixture, confirm: bool| {
+        let (raw, task, attempt, record): (String, String, String, String) = case
+            .connection()
+            .query_row(
+                "SELECT c.result_json,c.task_id,c.attempt_id,r.id FROM restart_candidates c
+                 JOIN recovery_records r ON r.session_id=c.session_id AND r.attempt_id=c.attempt_id
+                 WHERE c.session_id='m4b-reserved-session' AND r.state='attention_required'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        let mut paths = instance_paths(case);
+        paths.database = case.database.clone();
+        let app =
+            Application::new(paths, case.store.clone(), std::env::current_exe().unwrap()).unwrap();
+        assert!(recovery::prepare_restart_candidates(&case.store)
+            .unwrap()
+            .is_empty());
+        let end = task_end_record(case, &task);
+        assert_eq!(end.phase, agentpane::domain::EndPhase::Unavailable);
+        if case.scalar::<bool>(
+            "SELECT state='admitting' FROM restart_candidates WHERE session_id='m4b-reserved-session'",
+        ) {
+            assert!(end.reason.contains("Cancel in recovery"));
+        }
+        app.restart_preview().unwrap();
+        app.execute_human_command(&HumanCommand::ResolveRecovery {
+            operation_id: "resolve-reservation".into(),
+            task_id: task.clone(),
+            attempt_id: attempt.clone(),
+            recovery_id: record.clone(),
+            session_id: Some("m4b-reserved-session".into()),
+            expected_version: end.version,
+            decision: if confirm {
+                "confirm_quiescent"
+            } else {
+                "cancel"
+            }
+            .into(),
+            evidence: "Verify absence on the new boot".into(),
+        })
+        .unwrap();
+        if confirm {
+            let end = task_end_record(case, &task);
+            assert_eq!(end.phase, agentpane::domain::EndPhase::Unavailable);
+            assert!(end.reason.contains("Cancel on the task"));
+            app.execute_human_command(&HumanCommand::Control {
+                operation_id: "cancel-confirmed".into(),
+                task_id: task.clone(),
+                expected_version: end.version,
+                action: "cancel".into(),
+                payload: serde_json::json!({}),
+            })
+            .unwrap();
+            assert_eq!(app.coordinator_tick().unwrap()["action"], "cancel");
+        }
+        let assert_cancelled = |stage: &str| {
+            let (status, lifecycle): (String, String) = case
+                .connection()
+                .query_row(
+                    "SELECT a.status,t.lifecycle FROM attempts a JOIN tasks t ON t.id=a.task_id
+                     WHERE a.id=?1 AND t.id=?2",
+                    params![attempt, task],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (status.as_str(), lifecycle.as_str()),
+                ("cancelled", "cancelled"),
+                "{stage}, confirm={confirm}"
+            );
+        };
+        assert_cancelled("after cancellation");
+        let reopened = Store::open(&case.database).unwrap();
+        assert!(recovery::reconcile_prior_boot(&reopened)
+            .unwrap()
+            .is_empty());
+        assert!(recovery::prepare_restart_candidates(&reopened)
+            .unwrap()
+            .is_empty());
+        assert_cancelled("after restart preparation");
+        let state = workflow::state(&reopened).unwrap();
+        assert_eq!(
+            state.tasks.iter().find(|t| t.id == task).unwrap().lifecycle,
+            "cancelled"
+        );
+        assert!(app
+            .restart_preview()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|entry| entry.decision.subject.session_id.as_deref()
+                == Some("m4b-reserved-session")
+                && entry.classification == RestartPreviewClassification::Complete));
+        case.assert_scalar::<String>(
+            "SELECT result_json FROM restart_candidates WHERE session_id='m4b-reserved-session'",
+            raw,
+        );
+        case.assert_scalar::<String>(
+            "SELECT id FROM recovery_records WHERE resolved_at IS NOT NULL",
+            record,
+        );
+        case.assert_scalar::<String>(
+            "SELECT state FROM recovery_records",
+            if confirm {
+                "resolved_quiescent"
+            } else {
+                "resolved_cancelled"
+            }
+            .into(),
+        );
+        case.assert_scalar::<i64>("SELECT count(*) FROM recovery_records", 1);
+        case.assert_scalar::<i64>("SELECT count(*) FROM resume_invocations", 1);
+    };
+    retire(&conflict, false);
+    for (damage, confirm) in [
+        ("'{'", true),
+        ("'{}'", false),
+        (
+            "json_set(result_json,'$.agentpane_restart_v1.admission.role_generation_id','other')",
+            true,
+        ),
+    ] {
+        let case = interrupted();
+        case.execute(
+            &format!("UPDATE restart_candidates SET result_json={damage}"),
+            [],
+        );
+        let raw = case.scalar::<String>("SELECT result_json FROM restart_candidates");
+        recovery::reconcile_prior_boot(&case.store).unwrap();
+        if raw == "{" {
+            let identity =
+                case.scalar::<String>("SELECT process_identity_json FROM recovery_records");
+            case.execute("UPDATE recovery_records SET process_identity_json='{}'", []);
+            let error = recovery::prepare_restart_candidates(&case.store).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid durable accounting"),
+                "{error:#}"
+            );
+            case.execute(
+                "UPDATE recovery_records SET process_identity_json=?1",
+                [identity],
+            );
+        }
+        case.assert_scalar::<String>(
+            "SELECT result_json FROM restart_candidates WHERE state='admitting'",
+            raw,
+        );
+        retire(&case, confirm);
+    }
+
+    let (fixture, claim_id) = reserved("e");
     let reconciled = recovery::reconcile_prior_boot(&fixture.store).unwrap();
     assert!(reconciled.iter().any(|item| {
         item["session_id"] == "m4b-reserved-session"
@@ -29837,6 +30123,7 @@ fn m4b_resumed_spawning_rejects_prior_anchor_then_accepts_current_anchor() {
            '{}','fixture','{}','spawning','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
         params![old_anchor],
     );
+    assert!(recovery::verify_session_quiescent(&fixture.store, "m4b-prior-session").is_err());
     let mut result: serde_json::Value = serde_json::from_str(&queued_restart_result_json(
         "m4b-prior-batch",
         "m4b-prior-session",
@@ -30198,6 +30485,65 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         .synthetic_role_context_for_tests(&session.session_id)
         .unwrap();
     finish_synthetic_role(&fixture, &reviewer);
+    let original_boot: Option<String> = connection
+        .query_row(
+            "SELECT launch_boot_identity FROM sessions WHERE id=?1 AND resume_count=0",
+            [&reviewer.session_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // Model an older confirmation that left the task runnable, on either
+    // side of switch reservation. Keep the ordinary switch as the control.
+    let conflict = |present: bool| {
+        if present {
+            fixture.execute(
+                "UPDATE sessions SET resume_count=1,launch_boot_identity=?1 WHERE id=?2",
+                params![m4a_prior_boot_identity(), reviewer.session_id],
+            );
+            fixture.execute(
+                "INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,launch_config_json,
+                   capability_key,capability_identity_json,state,created_at,updated_at)
+                 SELECT 'switch-conflict',id,resume_count,transcript_epoch,launch_config_json,
+                   'fixture','{}','proven_nondelivery_cleanup_unknown',created_at,updated_at FROM sessions WHERE id=?1",
+                [&reviewer.session_id],
+            );
+            let verification =
+                recovery::verify_session_quiescent(&fixture.store, &reviewer.session_id).unwrap();
+            fixture.execute(
+                "INSERT INTO recovery_records(id,attempt_id,session_id,state,process_identity_json,
+                   detail_json,created_at,updated_at,resolved_at)
+                 SELECT 'switch-hold',?1,id,'resolved_quiescent',json_object('provider_spawned',json('false'),
+                   'wrapper_anchor',NULL,'launch_boot_identity',launch_boot_identity,'root_pid',NULL,
+                   'process_group_id',NULL,'observed_members',json('[]')),
+                   json_object('kind','provider_nondelivery_cleanup_unknown','provider_delivery','proven_nondelivery',
+                     'launch_state','provider_nondelivery_cleanup_unknown','resume_invocation',json('true'),
+                     'role_generation_id',role_generation_id,'resume_invocation_id','switch-conflict',
+                     'resume_ordinal',resume_count,'transcript_epoch',transcript_epoch,
+                     'verification',json_patch('{}',?3),
+                     'exact_retry_allowed_after_positive_quiescence',json('false'),
+                     'fresh_replacement_allowed_after_positive_quiescence',json('false')),
+                   created_at,updated_at,updated_at FROM sessions WHERE id=?2",
+                params![plan.attempt_id, reviewer.session_id, verification.to_string()],
+            );
+        } else {
+            fixture.execute_batch(
+                "DELETE FROM recovery_records WHERE id='switch-hold';
+                DELETE FROM resume_invocations WHERE id='switch-conflict';",
+            );
+            fixture.execute(
+                "UPDATE sessions SET resume_count=0,launch_boot_identity=?1 WHERE id=?2",
+                params![original_boot, reviewer.session_id],
+            );
+        }
+    };
+    conflict(true);
+    let refused = request_switch(&reviewer.role_generation_id, 5).unwrap_err();
+    assert!(
+        refused.to_string().contains("Conflicting resume evidence"),
+        "{refused:#}"
+    );
+    fixture.assert_scalar::<i64>("SELECT count(*) FROM switch_intents", 0);
+    conflict(false);
     let intent = request_switch(&reviewer.role_generation_id, 5).unwrap();
     assert_eq!(
         request_switch(&reviewer.role_generation_id, 5).unwrap(),
@@ -30218,6 +30564,18 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         },
     )
     .unwrap();
+    conflict(true);
+    let refused = service.finish_switch(&intent).unwrap_err();
+    assert!(
+        refused.to_string().contains("Conflicting resume evidence"),
+        "{refused:#}"
+    );
+    fixture.assert_scalar::<i64>(
+        "SELECT count(*) FROM switch_intents i JOIN role_generations g
+        ON g.id=i.old_generation_id WHERE g.status='stopping' AND i.state='stopping_old'",
+        1,
+    );
+    conflict(false);
     service.finish_switch(&intent).unwrap();
     fixture.assert_scalar::<String>(
         &format!(
@@ -32053,9 +32411,30 @@ fn g14_failed_setup_manager_signal_persists_exact_identity_recovery() {
     .unwrap()
     .entity_id;
     let (manager, _) = start_synthetic_setup_resume(&fixture, &setup, RoleKind::Manager);
+    let leader = ProcessGenerationAnchor {
+        pid: 2_000_000_000,
+        process_group_id: 2_000_000_000,
+        native_start_marker: "g14-absent-wrapper".into(),
+        boot_identity: agentpane::supervisor::system_boot_identity().unwrap(),
+    };
+    let provider = ProcessIdentity {
+        pid: leader.pid + 1,
+        process_group_id: leader.process_group_id,
+        native_start_marker: "g14-absent-provider".into(),
+        observed_started_at: "2026-01-01T00:00:00Z".into(),
+    };
     fixture.execute(
-        "UPDATE sessions SET status='running',launch_state='started',exit_json=NULL WHERE id=?1",
-        params![manager.session_id],
+        "UPDATE sessions SET status='running',launch_state='started',exit_json=NULL,
+           process_identity_json=?1,recovery_root_pid=?2,recovery_process_group_id=?3,
+           recovery_anchor_json=?4,launch_boot_identity=?5 WHERE id=?6",
+        params![
+            serde_json::to_string(&provider).unwrap(),
+            leader.pid,
+            leader.process_group_id,
+            serde_json::to_string(&leader).unwrap(),
+            leader.boot_identity,
+            manager.session_id
+        ],
     );
     fixture.execute(
         "UPDATE role_generations SET status='running' WHERE id=?1",
@@ -47663,9 +48042,16 @@ fn exercise_checkout_scenarios(scenarios: impl IntoIterator<Item = (RoleKind, &'
             fixture.execute(
                 "INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,
                    launch_config_json,capability_key,capability_identity_json,state,prior_exit_json,
-                   prior_transcript_epoch,created_at,updated_at)
-                 SELECT 'main-recall',id,1,'undelivered',launch_config_json,'key','{}','reserved',
-                   exit_json,transcript_epoch,created_at,updated_at FROM sessions WHERE id=?1",
+                   prior_transcript_epoch,prior_launch_boot_identity,prior_recovery_anchor_json,
+                   prior_recovery_root_pid,prior_recovery_process_group_id,created_at,updated_at)
+                 SELECT 'main-recall',id,1,'undelivered',launch_config_json,capability_key,capability_identity_json,
+                   'reserved',exit_json,transcript_epoch,launch_boot_identity,recovery_anchor_json,
+                   recovery_root_pid,recovery_process_group_id,created_at,updated_at FROM sessions WHERE id=?1",
+                params![session],
+            );
+            fixture.execute(
+                "UPDATE role_generations SET status='launch_reserved'
+                 WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?1)",
                 params![session],
             );
             fixture.execute(
@@ -60020,7 +60406,7 @@ fn mb14_stale_exit_cannot_mutate_reserved_or_running_replacement_generation() {
     seed_supported_restart_identity(&fixture, "mb14-session", "mb14-supported", &launch);
     fixture.execute_batch(
         "UPDATE role_generations SET status='exited' WHERE id='mb14-generation';
-         UPDATE sessions SET native_session_id='mb14-native',exit_json='{\"process_group_quiescent\":true}' WHERE id='mb14-session';
+         UPDATE sessions SET capture_state='complete',native_session_id='mb14-native',exit_json='{\"process_group_quiescent\":true}' WHERE id='mb14-session';
          INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at)
          VALUES('mb14-settings','t','implementer',1,'{}','mb14-generation','2026-01-01T00:00:00Z');",
     );
@@ -60070,10 +60456,16 @@ fn mb14_stale_exit_cannot_mutate_reserved_or_running_replacement_generation() {
         .store
         .mark_session_spawning("mb14-session", "mb14-new-epoch", "mb14-boot")
         .unwrap();
+    fixture.assert_scalar::<bool>("SELECT capture_state='capturing' AND process_identity_json IS NULL FROM sessions WHERE id='mb14-session'", true);
+    fixture
+        .store
+        .record_capture_failure("mb14-session", "mb14-new-epoch", "new sink")
+        .unwrap();
     fixture
         .store
         .update_session_running("mb14-session", "mb14-new-epoch", &current_process)
         .unwrap();
+    fixture.assert_scalar::<bool>("SELECT capture_state='failed' AND capture_error='new sink' FROM sessions WHERE id='mb14-session'", true);
     fixture
         .store
         .acquire_input_lease(
@@ -66554,57 +66946,57 @@ fn startup_reserved_resume_restoration_rolls_back_and_retries_exact_prior_epoch(
 
 #[test]
 fn startup_never_spawned_session_settlement_rolls_back_and_retries_once() {
-    let fixture = Fixture::new("startup-never-spawned-settlement");
-    seed_attempt(&fixture, "implementation");
-    seed_session(
-        &fixture,
-        "a",
-        "implementer",
-        "reserved-generation",
-        "reserved-session",
-        "launch_reserved",
-    );
-    fixture.execute_batch(
-        "UPDATE role_generations SET status='launch_reserved' WHERE id='reserved-generation';
-         UPDATE sessions SET launch_state='reserved',process_identity_json=NULL,
-           transcript_epoch='reserved-epoch',resume_count=1,capability_key='reserved-key',
-           capability_identity_json='{}' WHERE id='reserved-session';
-         INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,
-           prior_transcript_epoch,launch_config_json,capability_key,capability_identity_json,
-           state,created_at,updated_at)
-         VALUES('reserved-invocation','reserved-session',1,'reserved-epoch',NULL,'{}',
-           'reserved-key','{}','reserved','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-         INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
-         VALUES('reserved-credential','reserved-generation','reserved-token-hash','[]',
-           '2026-01-01T00:00:00Z');",
-    );
+    let reserved = |name: &str| {
+        let case = Fixture::new(name);
+        seed_attempt(&case, "implementation");
+        seed_session(
+            &case,
+            "a",
+            "implementer",
+            "reserved-generation",
+            "reserved-session",
+            "launch_reserved",
+        );
+        case.execute_batch(
+            "UPDATE role_generations SET status='launch_reserved' WHERE id='reserved-generation';
+             UPDATE sessions SET launch_state='reserved',process_identity_json=NULL,
+               transcript_epoch='reserved-epoch',resume_count=0,capability_key='reserved-key',
+               capability_identity_json='{}' WHERE id='reserved-session';
+             INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
+             VALUES('reserved-credential','reserved-generation','reserved-token-hash','[]',
+               '2026-01-01T00:00:00Z');",
+        );
+        case
+    };
+    let fixture = reserved("startup-never-spawned-settlement");
     let target_state = "SELECT json_object(
            'session_status',s.status,'launch_state',s.launch_state,'launch_error',s.launch_error,
            'exit',json(s.exit_json),'readiness',s.readiness_state,'session_updated_at',s.updated_at,
            'generation_status',g.status,'generation_updated_at',g.updated_at,
-           'credential_revoked_at',c.revoked_at,'resume_state',r.state,'resume_error',r.error,
+           'credential_revoked_at',c.revoked_at,'resume_rows',(SELECT COUNT(*) FROM resume_invocations),
+           'resume_state',r.state,'resume_error',r.error,
            'resume_updated_at',r.updated_at,'attempt',json_array(a.status,a.updated_at),
            'task',json_array(t.attention,t.version,t.updated_at),
            'revision',(SELECT revision FROM state_revision))
          FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
-         JOIN resume_invocations r ON r.session_id=s.id AND r.transcript_epoch=s.transcript_epoch
+         LEFT JOIN resume_invocations r ON r.session_id=s.id AND r.transcript_epoch=s.transcript_epoch
          JOIN role_credentials c ON c.role_generation_id=g.id
          JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
-         WHERE s.id='reserved-session' AND r.id='reserved-invocation' AND c.id='reserved-credential'";
+         WHERE s.id='reserved-session' AND c.id='reserved-credential'";
     let bindings = "SELECT json_object(
            'session',json_array(s.role_generation_id,s.provider,s.native_session_id,s.native_identity_source,
              s.transcript_epoch,s.resume_count,s.process_identity_json,s.launch_config_json,
              s.capability_key,s.capability_identity_json,s.launch_boot_identity,s.recovery_anchor_json,
              s.recovery_root_pid,s.recovery_process_group_id,s.desired_running),
            'generation',json_array(g.attempt_id,g.role,g.provider,g.generation,g.config_revision,g.authority_generation),
-           'resume',json_array(r.session_id,r.resume_ordinal,r.transcript_epoch,r.prior_transcript_epoch,
+           'resume',json_array(r.id,r.session_id,r.resume_ordinal,r.transcript_epoch,r.prior_transcript_epoch,
              r.process_identity_json,r.launch_config_json,r.capability_key,r.capability_identity_json,
              r.prior_exit_json,r.prior_launch_boot_identity,r.prior_recovery_anchor_json,
              r.prior_recovery_root_pid,r.prior_recovery_process_group_id),
            'credential',json_array(c.role_generation_id,c.token_hash,c.permissions_json,c.created_at))
          FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
-         JOIN resume_invocations r ON r.session_id=s.id JOIN role_credentials c ON c.role_generation_id=g.id
-         WHERE s.id='reserved-session' AND r.id='reserved-invocation' AND c.id='reserved-credential'";
+         LEFT JOIN resume_invocations r ON r.session_id=s.id JOIN role_credentials c ON c.role_generation_id=g.id
+         WHERE s.id='reserved-session' AND c.id='reserved-credential'";
     let before = fixture.scalar::<String>(target_state);
     let bindings_before = fixture.scalar::<String>(bindings);
     fixture.execute_batch(
@@ -66653,11 +67045,7 @@ fn startup_never_spawned_session_settlement_rolls_back_and_retries_once() {
     );
     assert_eq!(state["generation_status"], "launch_failed");
     assert_eq!(state["credential_revoked_at"], state["session_updated_at"]);
-    assert_eq!(state["resume_state"], "proven_nondelivery");
-    assert_eq!(
-        state["resume_error"],
-        "service restarted before native spawn began"
-    );
+    assert_eq!(state["resume_rows"], 0);
     let original: serde_json::Value = serde_json::from_str(&before).unwrap();
     assert_eq!(state["attempt"], original["attempt"]);
     assert_eq!(state["task"], original["task"]);
@@ -66693,6 +67081,234 @@ fn startup_never_spawned_session_settlement_rolls_back_and_retries_once() {
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM audit_events", 1);
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM recovery_records", 0);
     fixture.assert_scalar::<i64>(uncertain, 0);
+
+    let prior_boot = m4a_prior_boot_identity();
+    let missing_epoch = |boot: &str| {
+        let case = reserved("startup-missing-prior-epoch");
+        case.execute(
+            "UPDATE sessions SET resume_count=1,launch_boot_identity=?1 WHERE id='reserved-session'",
+            [boot],
+        );
+        case.execute_batch(
+            "INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,
+               prior_transcript_epoch,prior_launch_boot_identity,launch_config_json,capability_key,capability_identity_json,
+               state,created_at,updated_at)
+             SELECT 'reserved-invocation',id,resume_count,transcript_epoch,NULL,launch_boot_identity,launch_config_json,
+               capability_key,capability_identity_json,'reserved',created_at,updated_at
+             FROM sessions WHERE id='reserved-session';",
+        );
+        let repo = workspace::inspect(&case.repository("conflicting-resume")).unwrap();
+        case.execute(
+            "UPDATE projects SET repository_path=?1,repository_identity=?2",
+            params![repo.root.to_string_lossy(), repo.identity],
+        );
+        case.execute(
+            "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
+               policy_json,state,created_at,updated_at)
+             VALUES('workspace','a',?1,?2,'base','base','{}','ready','now','now')",
+            params![repo.identity, repo.root.to_string_lossy()],
+        );
+        case.execute(
+            "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+             VALUES('claim','t','a',?1,'running','now','now')",
+            [&repo.identity],
+        );
+        let mut paths = instance_paths(&case);
+        paths.database = case.database.clone();
+        let app =
+            Application::new(paths, case.store.clone(), std::env::current_exe().unwrap()).unwrap();
+        (case, repo, app)
+    };
+    let end_command = |case: &Fixture| {
+        let end = task_end_record(case, "t");
+        HumanCommand::EndTask {
+            operation_id: "end-conflict".into(),
+            task_id: "t".into(),
+            expected_version: end.version,
+            review_key: end.review_key,
+            choice: agentpane::domain::EndChoice::Keep,
+        }
+    };
+    let (retained, repo, app) = missing_epoch(&prior_boot);
+    let stale_end = end_command(&retained);
+    let retained_bindings = retained.scalar::<String>(bindings);
+    assert_eq!(
+        recovery::reconcile_prior_boot(&retained.store).unwrap(),
+        vec![serde_json::json!({
+            "session_id":"reserved-session","attempt_id":"a",
+            "state":"provider_nondelivery_cleanup_unknown",
+            "replacement_allowed":false,"exact_retry_allowed":false,
+        })]
+    );
+    let held_state = retained.scalar::<String>(target_state);
+    let held: serde_json::Value = serde_json::from_str(&held_state).unwrap();
+    assert_eq!(held["session_status"], "recovery_required");
+    assert_eq!(held["generation_status"], "recovery_required");
+    assert_eq!(held["attempt"][0], "needs_recovery");
+    assert_eq!(held["task"][0], "needs_recovery");
+    assert_eq!(held["launch_state"], "provider_nondelivery_cleanup_unknown");
+    assert!(held["exit"].is_null());
+    assert_eq!(held["resume_rows"], 1);
+    assert_eq!(held["resume_state"], "proven_nondelivery_cleanup_unknown");
+    assert!(held["resume_error"]
+        .as_str()
+        .unwrap()
+        .contains("The reserved resume no longer matches this invocation."));
+    assert_eq!(held["resume_error"], held["launch_error"]);
+    let hold = "SELECT id FROM recovery_records WHERE session_id='reserved-session' AND attempt_id='a'
+         AND state='attention_required' AND (SELECT COUNT(*) FROM recovery_records)=1
+         AND json_extract(detail_json,'$.kind')='provider_nondelivery_cleanup_unknown'
+         AND json_extract(detail_json,'$.transcript_epoch')='reserved-epoch'
+         AND json_extract(detail_json,'$.provider_delivery')='proven_nondelivery'
+         AND json_type(detail_json,'$.exact_retry_allowed_after_positive_quiescence')='false'
+         AND json_type(detail_json,'$.fresh_replacement_allowed_after_positive_quiescence')='false'";
+    let hold_id = retained.scalar::<String>(hold);
+    assert!(recovery::reconcile_prior_boot(&retained.store)
+        .unwrap()
+        .is_empty());
+    assert_eq!(retained.scalar::<String>(hold), hold_id);
+    assert_eq!(retained.scalar::<String>(target_state), held_state);
+    assert_eq!(retained.scalar::<String>(bindings), retained_bindings);
+    retained.assert_scalar::<i64>("SELECT COUNT(*) FROM sessions", 1);
+    retained.assert_scalar::<i64>("SELECT COUNT(*) FROM restart_candidates", 0);
+    retained.assert_scalar::<i64>("SELECT COUNT(*) FROM audit_events", 0);
+    retained.assert_scalar::<i64>(uncertain, 0);
+
+    let unavailable = task_end_record(&retained, "t");
+    assert_eq!(unavailable.phase, agentpane::domain::EndPhase::Unavailable);
+    assert!(unavailable.reason.contains("Confirm process absence"));
+    assert!(app
+        .execute_human_command(&stale_end)
+        .unwrap_err()
+        .to_string()
+        .contains("Confirm process absence"));
+    retained.assert_scalar::<i64>("SELECT count(*) FROM task_ends", 0);
+    seed_session(
+        &retained,
+        "a",
+        "manager",
+        "other-g",
+        "other",
+        "recovery_required",
+    );
+    retained.execute(
+        "UPDATE sessions SET launch_boot_identity=?1 WHERE id='other'",
+        [&prior_boot],
+    );
+    retained.execute_batch(
+        "UPDATE role_generations SET status='recovery_required' WHERE id='other-g';
+         INSERT INTO recovery_records(id,session_id,attempt_id,state,detail_json,created_at,updated_at)
+         VALUES('other-hold','other','a','attention_required','{}','now','now');",
+    );
+    let confirm = |session: &str, record: &str| {
+        app.execute_human_command(&HumanCommand::ResolveRecovery {
+            operation_id: format!("confirm-{session}"),
+            task_id: "t".into(),
+            attempt_id: "a".into(),
+            recovery_id: record.into(),
+            session_id: Some(session.into()),
+            expected_version: retained.scalar("SELECT version FROM tasks WHERE id='t'"),
+            decision: "confirm_quiescent".into(),
+            evidence: "Verify process absence after reboot".into(),
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        confirm("reserved-session", &hold_id).state,
+        "recovery_identity_confirmed_more_pending"
+    );
+    assert_eq!(
+        confirm("other", "other-hold").state,
+        "recovery_quiescence_confirmed"
+    );
+    retained.assert_scalar::<i64>(
+        "SELECT count(*) FROM recovery_records WHERE state='resolved_quiescent'
+           AND session_id='reserved-session'
+           AND json_extract(detail_json,'$.launch_state')='provider_nondelivery_cleanup_unknown'
+           AND json_extract(detail_json,'$.verification.verification.source')='operating_system_boot_changed'
+           AND json_type(detail_json,'$.exact_retry_allowed_after_positive_quiescence')='false'
+           AND json_type(detail_json,'$.fresh_replacement_allowed_after_positive_quiescence')='false'",
+        1,
+    );
+    let reopened = Store::open(&retained.database).unwrap();
+    assert!(recovery::reconcile_prior_boot(&reopened)
+        .unwrap()
+        .is_empty());
+    retained.assert_scalar::<String>(
+        "SELECT a.status||':'||t.attention FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id='a'",
+        "held:paused".into(),
+    );
+    // A record resolved before the guard was installed may already appear runnable.
+    retained.execute_batch(
+        "UPDATE attempts SET status='running' WHERE id='a';
+         UPDATE tasks SET attention='none' WHERE id='t';",
+    );
+    let launch = launch(RoleKind::Implementer, "fixture", repo.root);
+    for refusal in [
+        reopened
+            .reserve_role_resume("reserved-session", "retry", &launch, "unused")
+            .unwrap_err(),
+        reopened
+            .release_restart_hold_for_fresh_dispatch("a", "human_continue")
+            .unwrap_err(),
+    ] {
+        assert!(
+            refusal.to_string().contains("Conflicting resume evidence"),
+            "{refusal:#}"
+        );
+    }
+    assert_eq!(retained.scalar::<String>(bindings), retained_bindings);
+    retained.assert_scalar::<i64>("SELECT count(*) FROM resume_invocations", 1);
+    retained.assert_scalar::<i64>("SELECT count(*) FROM sessions", 2);
+    retained.execute_batch(
+        "UPDATE attempts SET status='held' WHERE id='a';
+         UPDATE tasks SET attention='paused' WHERE id='t';",
+    );
+    let end = task_end_record(&retained, "t");
+    assert_eq!(end.phase, agentpane::domain::EndPhase::Available);
+    app.execute_human_command(&end_command(&retained)).unwrap();
+    let ended = app.coordinator_tick().unwrap();
+    assert_eq!(ended["action"], "task.ended", "{ended}");
+
+    for boot in ["unverified", prior_boot.as_str()] {
+        let (case, _, app) = missing_epoch(boot);
+        app.execute_human_command(&end_command(&case)).unwrap();
+        recovery::reconcile_prior_boot(&case.store).unwrap();
+        let id = case.scalar::<String>(hold);
+        let retry = |operation: &str| {
+            let held = task_end_record(&case, "t");
+            assert_eq!(held.phase, agentpane::domain::EndPhase::Held);
+            app.execute_human_command(&HumanCommand::RetryEndTask {
+                operation_id: operation.into(),
+                task_id: "t".into(),
+                expected_version: held.version,
+                end_id: held.end_id.unwrap(),
+                review_key: held.review_key,
+            })
+            .unwrap();
+            app.coordinator_tick().unwrap()
+        };
+        let identity = case.scalar::<String>("SELECT process_identity_json FROM recovery_records");
+        if boot == prior_boot {
+            case.execute("UPDATE recovery_records SET process_identity_json='{}'", []);
+        }
+        assert_eq!(retry("held")["action"], "task.end_held");
+        assert_eq!(case.scalar::<String>(hold), id);
+        case.assert_scalar::<String>("SELECT state FROM claims", "unknown".into());
+        if boot == prior_boot {
+            case.execute(
+                "UPDATE recovery_records SET process_identity_json=?1",
+                [identity],
+            );
+            let result = retry("verified");
+            assert_eq!(result["action"], "task.ended", "{result}");
+            case.assert_scalar::<String>("SELECT state FROM claims", "cancelled".into());
+            case.assert_scalar::<String>(
+                "SELECT id FROM recovery_records WHERE state='resolved_quiescent'",
+                id,
+            );
+        }
+    }
 }
 
 #[test]

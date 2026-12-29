@@ -303,7 +303,25 @@ fn managed_review_requires_exact_input_at_binding_and_spawn() -> Result<()> {
     bind()?;
     let spawn = || target_admission::spawn(&*store.lock()?, "s", "epoch");
     spawn()?;
+    let supervisor = crate::supervisor::Supervisor::new(store.clone(), root.0.clone());
+    let final_check = || supervisor.check_spawn_target("s", "epoch", Some("boot"));
+    store.lock()?.execute(
+        "UPDATE sessions SET launch_state='spawning',launch_boot_identity='boot' WHERE id='s'",
+        [],
+    )?;
+    final_check()?;
+    store.lock()?.execute(
+        "UPDATE sessions SET launch_boot_identity='other' WHERE id='s'",
+        [],
+    )?;
+    assert!(held(&final_check().unwrap_err()));
+    store.lock()?.execute(
+        "UPDATE sessions SET launch_boot_identity='boot' WHERE id='s'",
+        [],
+    )?;
+    final_check()?;
     store.bind_invocation_input("s", "changed", Some(&request.request_id))?;
     assert!(held(&spawn().unwrap_err()));
+    assert!(held(&final_check().unwrap_err()));
     Ok(())
 }

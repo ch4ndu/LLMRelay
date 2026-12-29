@@ -3,7 +3,7 @@ use crate::domain::{
     TaskEndDto,
 };
 use crate::operations::Application;
-use crate::store::json_hash;
+use crate::store::{json_hash, ResumeConflict, ResumeHold, Store};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -141,6 +141,18 @@ fn scope(db: &Connection, task: &str, affected: &[EndDependent]) -> Result<Strin
     json_hash(&(binding, affected))
 }
 
+fn resume_conflicts(db: &Connection, task: &str, fenced: bool) -> Result<Vec<ResumeConflict>> {
+    let mut attempts = db.prepare(
+        "SELECT id FROM attempts WHERE task_id=?1 AND (NOT ?2 OR id IN
+           (SELECT attempt_id FROM task_end_attempts WHERE task_id=?1))",
+    )?;
+    let mut conflicts = Vec::new();
+    for attempt in attempts.query_map(params![task, fenced], |r| r.get::<_, String>(0))? {
+        conflicts.extend(Store::resume_conflicts(db, &attempt?, None)?);
+    }
+    Ok(conflicts)
+}
+
 pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
     let mut record = db.query_row(
         "WITH RECURSIVE accepted_branch AS (
@@ -265,6 +277,31 @@ pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
     {
         record.phase = EndPhase::Unavailable;
         record.reason = "Review the linked replacement before ending this task.".into();
+    }
+    if record.phase == EndPhase::Available {
+        let conflicts = resume_conflicts(db, task, false)?;
+        let open = |c: &ResumeConflict| matches!(c.state, ResumeHold::Open(_));
+        let reason = if conflicts
+            .iter()
+            .any(|c| matches!(c.state, ResumeHold::Unbound))
+        {
+            Some("Check the unmatched resume recovery record before ending.")
+        } else if conflicts.iter().any(|c| open(c) && c.admitting) {
+            Some("Use Cancel in recovery to retire this interrupted restart.")
+        } else if conflicts.iter().any(open) {
+            Some("Confirm process absence in recovery before ending this task.")
+        } else if conflicts
+            .iter()
+            .any(|c| c.admitting && matches!(c.state, ResumeHold::Confirmed(_)))
+        {
+            Some("Use Cancel on the task to retire this interrupted restart.")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            record.phase = EndPhase::Unavailable;
+            record.reason = reason.into();
+        }
     }
     if matches!(record.phase, EndPhase::Available | EndPhase::Held) {
         record.review_key = scope(db, task, &record.dependents)?;
@@ -611,6 +648,30 @@ impl Generation {
         )
     }
 
+    fn retain_members(
+        &self,
+        store: &Store,
+        boot: &str,
+        inventory: &[(u32, i32, String)],
+    ) -> Result<()> {
+        let (true, Some(epoch), Ok(leader)) = (
+            self.kind == "session",
+            self.epoch.as_deref(),
+            self.anchor(boot),
+        ) else {
+            return Ok(());
+        };
+        crate::recovery::retain_group_members(
+            store,
+            &self.id,
+            epoch,
+            self.process.as_deref(),
+            &leader,
+            inventory,
+        )?;
+        Ok(())
+    }
+
     fn verify(&self, boot: &str, inventory: &[(u32, i32, String)]) -> Result<()> {
         self.check_exit(Some((boot, inventory)), false)
     }
@@ -747,6 +808,31 @@ impl Generation {
     }
 }
 
+// Visit every actor before reporting a failure so none loses this observation.
+fn retain_members<'a>(
+    store: &Store,
+    actors: impl Iterator<Item = &'a Generation>,
+    boot: &str,
+    inventory: &[(u32, i32, String)],
+) -> Result<()> {
+    let mut outcome = Ok(());
+    for actor in actors {
+        outcome = outcome.and(actor.retain_members(store, boot, inventory));
+    }
+    outcome
+}
+
+#[cfg(test)]
+pub(crate) fn retain_task_members_for_tests(
+    store: &Store,
+    task: &str,
+    inventory: &[(u32, i32, String)],
+) -> Result<()> {
+    let actors = task_generations(&*store.lock()?, task, true)?;
+    let boot = crate::supervisor::system_boot_identity()?;
+    retain_members(store, actors.iter(), &boot, inventory)
+}
+
 // This snapshot is compared under the writer lock after process inspection.
 // No signal or operating-system process query runs while that lock is held.
 #[derive(PartialEq)]
@@ -872,6 +958,20 @@ fn ownership_hold(db: &Connection, task: &str) -> Result<Option<String>> {
         return Ok(Some(
             "Wait for workspace setup to exit before ending this task.".into(),
         ));
+    }
+    // A reserved resume can fail after the fence. Its exact record must stay
+    // open to own unknown claims until the normal verified End settlement.
+    let mut owned_refusals = Vec::new();
+    for conflict in resume_conflicts(db, task, true)? {
+        match conflict.state {
+            ResumeHold::Open(id) => owned_refusals.push(id),
+            ResumeHold::Unbound => {
+                return Ok(Some(
+                    "A resume recovery record has no verified owner.".into(),
+                ))
+            }
+            _ => {}
+        }
     }
     Ok(db.query_row(
         "WITH owned AS (SELECT attempt_id FROM task_end_attempts WHERE task_id=?1),
@@ -1086,6 +1186,7 @@ fn ownership_hold(db: &Connection, task: &str) -> Result<Option<String>> {
             THEN 'A permission, message, review or workspace operation is unsettled. Check delivery and recovery before retrying End.'
           WHEN EXISTS(SELECT 1 FROM recovery_records r WHERE r.state='attention_required'
              AND r.id NOT IN (SELECT recovery_id FROM failed_workspace)
+             AND r.id NOT IN (SELECT value FROM json_each(?2))
              AND (r.attempt_id IN owned OR r.session_id IN (SELECT id FROM actors)
                OR json_extract(r.detail_json,'$.check_id') IN (SELECT id FROM check_runs WHERE attempt_id IN owned))
              AND NOT (r.attempt_id IS NOT NULL AND r.attempt_id IN owned AND (
@@ -1099,7 +1200,7 @@ fn ownership_hold(db: &Connection, task: &str) -> Result<Option<String>> {
                OR (r.session_id IS NULL AND r.process_identity_json IS NULL
                    AND coalesce(json_extract(r.detail_json,'$.kind')='coordinator_failure',0)))))
             THEN 'A recovery record has no verified owner. Reconcile it before retrying End.'
-         END", [task], |r| r.get(0))?)
+         END", params![task, serde_json::to_string(&owned_refusals)?], |r| r.get(0))?)
 }
 
 #[derive(PartialEq)]
@@ -1128,12 +1229,14 @@ pub(crate) fn restore_inventory(db: &Connection) -> Result<RestoredEnds> {
 }
 
 impl RestoredEnds {
-    pub(crate) fn verify(&self) -> Result<()> {
+    pub(crate) fn verify(&self, store: &Store) -> Result<()> {
         if self.0.iter().all(|(_, _, _, item)| item.actors.is_empty()) {
             return Ok(());
         }
         let boot = crate::supervisor::system_boot_identity()?;
         let processes = crate::recovery::process_inventory()?;
+        let actors = self.0.iter().flat_map(|(_, _, _, item)| &item.actors);
+        retain_members(store, actors, &boot, &processes)?;
         for (task, _, _, item) in &self.0 {
             for actor in &item.actors {
                 actor.verify(&boot, &processes).with_context(|| format!(
@@ -1181,6 +1284,7 @@ fn observe(app: &Application, actors: &[Generation], first: bool) -> Result<Stop
         return Ok(Stop::Waiting);
     }
     let processes = crate::recovery::process_inventory()?;
+    retain_members(&app.store, actors.iter(), &boot, &processes)?;
     for actor in actors {
         if actor.verify(&boot, &processes).is_err() {
             let reason = if actor.kind == "check" {

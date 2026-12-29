@@ -5,7 +5,9 @@ use crate::domain::{
     Provider, RolePeerProvenance, SessionOwner,
 };
 use crate::providers::{PreparedLaunch, ProviderProcess};
-use crate::store::{CmuxControl, InputLeasePurpose, Store};
+use crate::store::{
+    CmuxControl, InputLeasePurpose, MemberIdentity, SessionGeneration, SessionMember, Store,
+};
 use crate::transcript::{self, TranscriptSink};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Duration, Utc};
@@ -32,11 +34,15 @@ thread_local! {
 #[error("The terminal operation may have taken effect. Check Watch before trying again.")]
 pub(crate) struct TerminalEffectUncertain;
 
+#[derive(Debug, thiserror::Error)]
+#[error("signal verified agent group")]
+struct GroupSignalFailed;
+
 #[derive(Clone)]
 pub struct Supervisor {
     store: Store,
     transcripts_root: std::path::PathBuf,
-    sessions: Arc<RwLock<HashMap<String, Arc<SessionHandle>>>>,
+    sessions: Arc<RwLock<HashMap<String, SessionEntry>>>,
     #[cfg(test)]
     process_inventory_failure: Arc<RwLock<Option<String>>>,
     #[cfg(test)]
@@ -121,6 +127,118 @@ enum AttachedReconciliation {
     LiveRootUnverified(anyhow::Error),
 }
 
+type PtyChild = Box<dyn portable_pty::Child + Send + Sync>;
+
+enum SessionEntry {
+    Attached(Arc<SessionHandle>),
+    // A startup child can still need a wait after the bounded cleanup window.
+    // It has no terminal, input or signal authority.
+    Wrapper(PtyChild),
+    Helper(std::process::Child),
+}
+
+impl SessionEntry {
+    fn attached(&self) -> Option<&Arc<SessionHandle>> {
+        match self {
+            Self::Attached(handle) => Some(handle),
+            Self::Wrapper(_) | Self::Helper(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+enum AgyInspection {
+    #[default]
+    Idle,
+    Checking,
+    Unresolved(Option<std::process::Child>),
+}
+
+#[derive(Default)]
+struct AgyInspectionSlot {
+    closed: bool,
+    state: AgyInspection,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SessionRegistry {
+    sessions: Arc<RwLock<HashMap<String, SessionEntry>>>,
+    // Account inspection has wait ownership only, never a task or signal target.
+    inspection: Arc<Mutex<AgyInspectionSlot>>,
+}
+
+impl SessionRegistry {
+    fn inspection(&self) -> std::sync::MutexGuard<'_, AgyInspectionSlot> {
+        // An error path must still be able to hand off the only wait handle.
+        self.inspection
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn reader_binding(
+        &self,
+        session: &str,
+        epoch: &str,
+        process: &str,
+        require_eof: bool,
+    ) -> Result<Option<(SessionOwner, String)>> {
+        let sessions = self
+            .sessions
+            .read()
+            .map_err(|_| anyhow!("session registry poisoned"))?;
+        let Some(entry) = sessions.get(session) else {
+            return Ok(None);
+        };
+        let handle = entry
+            .attached()
+            .context("Startup cleanup is still pending")?;
+        if handle.transcript_epoch != epoch
+            || serde_json::to_string(&handle.process)? != process
+            || (require_eof && !handle.reader.eof.load(Ordering::Acquire))
+        {
+            bail!("The terminal does not match the observed invocation.")
+        }
+        Ok(Some((
+            handle.owner.clone(),
+            serde_json::to_string(&handle.group_leader)?,
+        )))
+    }
+
+    pub(crate) fn reader_open(
+        &self,
+        session: &str,
+        owner: &SessionOwner,
+        epoch: &str,
+        process: Option<&str>,
+        anchor: Option<&str>,
+        capture_settled: bool,
+    ) -> Result<bool> {
+        let sessions = self
+            .sessions
+            .read()
+            .map_err(|_| anyhow!("session registry poisoned"))?;
+        let Some(entry) = sessions.get(session) else {
+            return Ok(false);
+        };
+        let Some(handle) = entry.attached() else {
+            return Ok(true);
+        };
+        Ok(!capture_settled
+            || handle.owner != *owner
+            || handle.transcript_epoch != epoch
+            || Some(serde_json::to_string(&handle.process)?.as_str()) != process
+            || Some(serde_json::to_string(&handle.group_leader)?.as_str()) != anchor
+            || !handle.reader.eof.load(Ordering::Acquire))
+    }
+}
+
+#[derive(Default)]
+struct TerminalReader {
+    eof: AtomicBool,
+    failed: AtomicBool,
+    root_exit: std::sync::OnceLock<Instant>,
+}
+
 struct SessionHandle {
     session_id: String,
     owner: SessionOwner,
@@ -138,6 +256,7 @@ struct SessionHandle {
     manager_notice: tokio::sync::Notify,
     agy_turn: Mutex<Option<crate::providers::agy_launch::RoleSession>>,
     reader_pending: Arc<AtomicBool>,
+    reader: TerminalReader,
     _master: Mutex<Option<Box<dyn MasterPty + Send>>>,
 }
 
@@ -202,8 +321,8 @@ enum StartupCursor {
 
 enum StartupRead {
     Capturing,
-    Failed,
-    UnconfirmedFailure,
+    Failed(String),
+    UnconfirmedFailure(String),
 }
 
 struct StartupCapture {
@@ -216,8 +335,11 @@ struct StartupCapture {
     read: StartupRead,
     cursor: StartupCursor,
     launch_anchor: std::path::PathBuf,
+    wait_failed: bool,
+    reaped: bool,
     leader: Option<ProcessGenerationAnchor>,
     provider: Option<ProcessGenerationAnchor>,
+    observed: Vec<ProcessInfo>,
 }
 
 impl StartupCapture {
@@ -272,9 +394,44 @@ impl StartupCapture {
                 StartupCursor::Ordinary
             },
             launch_anchor: launch_anchor.to_path_buf(),
+            wait_failed: false,
+            reaped: false,
             leader: None,
             provider: None,
+            observed: Vec::new(),
         })
+    }
+
+    fn observe_members(&mut self, inventory: &[ProcessInfo]) {
+        let Some(leader) = &self.leader else {
+            return;
+        };
+        let mut known = self
+            .observed
+            .iter()
+            .map(|row| (row.pid, row.start.clone()))
+            .chain(
+                [Some(leader), self.provider.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .map(|anchor| (anchor.pid, anchor.native_start_marker.clone())),
+            )
+            .collect();
+        for row in retain_members(&mut known, leader, leader.process_group_id, inventory) {
+            if !self.has_observed(row) {
+                self.observed.push(row.clone());
+            }
+        }
+    }
+
+    fn has_observed(&self, row: &ProcessInfo) -> bool {
+        self.observed
+            .iter()
+            .any(|seen| seen.pid == row.pid && same_process_start(&seen.start, &row.start))
+    }
+
+    fn observed_identities(&self) -> Vec<ObservedProcessIdentity> {
+        self.observed.iter().cloned().map(Into::into).collect()
     }
 
     fn exit_diagnostic(&self) -> Option<String> {
@@ -320,8 +477,16 @@ impl StartupCapture {
         // Reaping can precede the wrapper's wait receipt; retain the startup deadline.
         while std::time::Instant::now() < deadline {
             self.drain_available();
-            if !matches!(child.try_wait(), Ok(None)) {
-                break;
+            match child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    self.reaped = true;
+                    break;
+                }
+                Err(_) => {
+                    self.wait_failed = true;
+                    break;
+                }
             }
             std::thread::yield_now();
         }
@@ -331,49 +496,39 @@ impl StartupCapture {
         if !matches!(self.read, StartupRead::Capturing) {
             return;
         }
-        if let Err(error) = self.persist_failure(reason) {
-            tracing::error!(session_id = %self.session_id, error = %error, "startup capture failure persistence failed");
-            if !matches!(self.cursor, StartupCursor::Ordinary) {
-                self.read = StartupRead::UnconfirmedFailure;
-                return;
+        self.read = match self.persist_failure(reason) {
+            Ok(()) => StartupRead::Failed(reason.to_owned()),
+            Err(error) => {
+                tracing::error!(session_id = %self.session_id, %error, "startup capture failure persistence failed");
+                StartupRead::UnconfirmedFailure(format!(
+                    "{reason} Startup failure could not be saved."
+                ))
             }
-        }
-        self.read = StartupRead::Failed;
+        };
     }
 
     fn persist_failure(&self, reason: &str) -> Result<()> {
         self.store
             .record_capture_failure(&self.session_id, &self.transcript_epoch, reason)?;
-        // The Store's epoch-guarded update can succeed without touching a row.
-        if !matches!(self.cursor, StartupCursor::Ordinary) {
-            self.store.lock()?.query_row(
-                "SELECT 1 FROM sessions WHERE id=?1 AND transcript_epoch=?2
-                 AND capture_state='failed' AND capture_error=?3",
-                [
-                    self.session_id.as_str(),
-                    self.transcript_epoch.as_str(),
-                    reason,
-                ],
-                |_| Ok(()),
-            )?;
-        }
+        self.store.lock()?.query_row(
+            "SELECT 1 FROM sessions WHERE id=?1 AND transcript_epoch=?2
+             AND capture_state='failed' AND capture_error=?3",
+            rusqlite::params![self.session_id, self.transcript_epoch, reason],
+            |_| Ok(()),
+        )?;
         Ok(())
     }
 
     fn require_recorded(&self) -> std::io::Result<()> {
-        if matches!(self.read, StartupRead::UnconfirmedFailure) {
-            return Err(std::io::Error::other(
-                "Startup output failure could not be saved. Check session recovery before retrying.",
-            ));
+        if let StartupRead::UnconfirmedFailure(reason) = &self.read {
+            return Err(std::io::Error::other(reason.clone()));
         }
         Ok(())
     }
 
     fn finish_refusal(&mut self, mut failure: SpawnFailure) -> SpawnFailure {
-        if !matches!(self.cursor, StartupCursor::Deferred(_)) {
-            return failure;
-        }
         let SpawnFailure::ProvenNondelivery {
+            spent: true,
             owned_process_state,
             reason,
             ..
@@ -390,36 +545,40 @@ impl StartupCapture {
             return failure;
         };
         self.drain_available();
-        if let Err(error) = self.require_recorded() {
-            // Keep the provider refusal unspent, but fence restoration until recovery.
-            *owned_process_state = OwnedProcessState::Uncertain {
-                root_pid: *root_pid,
-                process_group_id: *process_group_id,
-                members: std::mem::take(members),
-            };
-            reason.push_str(&format!(" {error}"));
-        } else {
-            drop(self.reader.take());
+        match &self.read {
+            StartupRead::Capturing => drop(self.reader.take()),
+            StartupRead::Failed(error) | StartupRead::UnconfirmedFailure(error) => {
+                *owned_process_state = OwnedProcessState::Uncertain {
+                    root_pid: *root_pid,
+                    process_group_id: *process_group_id,
+                    members: std::mem::take(members),
+                };
+                reason.push_str(&format!(" {error}"));
+            }
         }
         failure
     }
 
-    // Frames already belong to the new epoch. Its cursor must replace the
-    // predecessor's only once, before a handle or reader can advance it.
+    fn write_cursor(&self, sequence: u64) -> Result<()> {
+        if self.store.lock()?.execute(
+            "UPDATE sessions SET transcript_last_sequence=?1,updated_at=?2
+             WHERE id=?3 AND transcript_epoch=?4 AND status='launch_reserved' AND launch_state='spawning'",
+            rusqlite::params![sequence, Utc::now().to_rfc3339(), self.session_id, self.transcript_epoch],
+        )? != 1 {
+            bail!("Could not confirm the startup transcript position.")
+        }
+        Ok(())
+    }
+
+    // A retained review keeps its predecessor's cursor until provider exposure.
     fn publish_cursor(&mut self) -> Result<()> {
         if let StartupCursor::Deferred(sequence) = self.cursor {
             self.cursor = StartupCursor::Published;
             if let Some(sequence) = sequence {
-                self.store.set_transcript_sequence(
-                    &self.session_id,
-                    &self.transcript_epoch,
-                    sequence,
-                )?;
-                self.store.lock()?.query_row(
-                    "SELECT 1 FROM sessions WHERE id=?1 AND transcript_epoch=?2 AND transcript_last_sequence=?3",
-                    rusqlite::params![self.session_id, self.transcript_epoch, sequence],
-                    |_| Ok(()),
-                ).context("Could not confirm the startup transcript position")?;
+                if let Err(error) = self.write_cursor(sequence) {
+                    self.record_failure(&format!("startup transcript cursor failure: {error:#}"));
+                    return Err(error);
+                }
             }
         }
         self.require_recorded()?;
@@ -464,12 +623,10 @@ impl StartupCapture {
                     Ok(Some(frame)) => {
                         if let StartupCursor::Deferred(sequence) = &mut self.cursor {
                             *sequence = Some(frame.sequence);
-                        } else if let Err(error) = self.store.set_transcript_sequence(
-                            &self.session_id,
-                            &self.transcript_epoch,
-                            frame.sequence,
-                        ) {
-                            tracing::warn!(session_id = %self.session_id, error = %error, "startup transcript cursor persistence failed");
+                        } else if let Err(error) = self.write_cursor(frame.sequence) {
+                            self.record_failure(&format!(
+                                "startup transcript cursor failure: {error:#}"
+                            ));
                         }
                     }
                     Ok(None) => {}
@@ -735,14 +892,14 @@ pub(crate) fn paired_generation_start(pid: u32) -> Result<String> {
         )
     };
     if written != size as i32 {
-        bail!("Cannot establish the exact cmux kernel generation")
+        bail!("Cannot verify the exact process generation with the kernel")
     }
     let info = unsafe { info.assume_init() };
     if info.pbi_pid != pid
         || info.pbi_uid != unsafe { libc::geteuid() }
         || info.pbi_start_tvsec == 0
     {
-        bail!("cmux kernel process identity is unavailable or belongs to another user")
+        bail!("Kernel process identity is unavailable or belongs to another user")
     }
     Ok(format!(
         "{}:{}",
@@ -825,6 +982,17 @@ pub(crate) fn current_process_cmux_ancestry_for_tests() -> Result<CmuxHostAncest
     })
 }
 
+impl From<&ProcessInfo> for SessionMember {
+    fn from(process: &ProcessInfo) -> Self {
+        Self {
+            pid: process.pid,
+            parent: Some(process.ppid),
+            group: process.pgid,
+            start: process.start.clone(),
+        }
+    }
+}
+
 impl From<ProcessInfo> for ObservedProcessIdentity {
     fn from(process: ProcessInfo) -> Self {
         Self {
@@ -839,6 +1007,7 @@ impl From<ProcessInfo> for ObservedProcessIdentity {
 #[derive(Debug)]
 pub enum SpawnFailure {
     ProvenNondelivery {
+        spent: bool,
         reason: String,
         target_held: bool,
         owned_process_state: OwnedProcessState,
@@ -888,17 +1057,23 @@ impl OwnedProcessState {
 }
 
 impl SpawnFailure {
-    fn admission(error: anyhow::Error) -> Self {
-        let mut failure = Self::proven(&error);
-        if let Self::ProvenNondelivery { target_held, .. } = &mut failure {
-            *target_held = crate::delivery::target::gate::held(&error);
-        }
-        failure
+    pub(crate) fn proven(error: impl std::fmt::Display) -> Self {
+        Self::nondelivery(error, false, false)
     }
 
-    fn proven(error: impl std::fmt::Display) -> Self {
+    fn after_intent(error: impl Into<anyhow::Error>) -> Self {
+        Self::admission(error.into(), true)
+    }
+
+    fn admission(error: anyhow::Error, spent: bool) -> Self {
+        let target_held = crate::delivery::target::gate::held(&error);
+        Self::nondelivery(error, spent, target_held)
+    }
+
+    fn nondelivery(error: impl std::fmt::Display, spent: bool, target_held: bool) -> Self {
         Self::ProvenNondelivery {
-            target_held: false,
+            spent,
+            target_held,
             reason: error.to_string(),
             owned_process_state: OwnedProcessState::Quiescent {
                 root_pid: None,
@@ -911,6 +1086,7 @@ impl SpawnFailure {
 
     fn inventory_unavailable(error: anyhow::Error) -> Self {
         Self::ProvenNondelivery {
+            spent: false,
             target_held: false,
             reason: "no agent was started because the process table could not be read".into(),
             owned_process_state: OwnedProcessState::Quiescent {
@@ -950,17 +1126,274 @@ impl std::error::Error for SpawnFailure {
     }
 }
 
+#[derive(PartialEq)]
+pub(crate) struct StopTarget {
+    pub(crate) session: String,
+    owner: SessionOwner,
+    epoch: String,
+    ordinal: i64,
+    process: ProcessIdentity,
+    leader: ProcessGenerationAnchor,
+    attempt: Option<String>,
+    task: Option<String>,
+    version: Option<i64>,
+    requested_at: Option<String>,
+    recovery: Option<String>,
+    authority: Option<String>,
+    setup_stop: Option<String>,
+    pub(crate) reservation: Option<String>,
+    pub(crate) ending: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn stop_generation_start(pid: u32) -> Result<String> {
+    let mut stat = [0; 1024];
+    let len = std::fs::File::open(format!("/proc/{pid}/stat"))?.read(&mut stat)?;
+    // The command in field 2 can itself contain spaces and closing parentheses.
+    let end = stat[..len]
+        .iter()
+        .rposition(|b| *b == b')')
+        .context("Invalid kernel process identity for Stop")?;
+    let start = std::str::from_utf8(&stat[end + 1..len])?
+        .split_ascii_whitespace()
+        .nth(19)
+        .context("Missing kernel start time for Stop")?
+        .parse::<u64>()?;
+    if start == 0 {
+        bail!("Unknown kernel start time for Stop.")
+    }
+    Ok(start.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+use self::paired_generation_start as stop_generation_start;
+
+#[derive(PartialEq)]
+struct StopGeneration {
+    leader: String,
+    provider: String,
+}
+
+impl StopGeneration {
+    fn observe(target: &StopTarget) -> Result<Self> {
+        let leader = stop_generation_start(target.leader.pid)?;
+        let provider = if target.process.pid == target.leader.pid {
+            leader.clone()
+        } else {
+            stop_generation_start(target.process.pid)?
+        };
+        Ok(Self { leader, provider })
+    }
+
+    fn require_unchanged(&self, current: &Self) -> Result<()> {
+        if self != current || self.leader.is_empty() || self.provider.is_empty() {
+            bail!("The recorded process generation changed before Stop.")
+        }
+        Ok(())
+    }
+}
+
+impl StopTarget {
+    pub(crate) fn setup_manager(store: &Store, setup: &str) -> Result<Option<Self>> {
+        use rusqlite::OptionalExtension;
+
+        let db = store.lock()?;
+        let session: Option<String> = db.query_row(
+            "SELECT s.id FROM trip_setup_operations o
+             JOIN role_generations g ON g.attempt_id=o.discovery_attempt_id AND g.role='manager'
+             JOIN sessions s ON s.role_generation_id=g.id
+             WHERE o.id=?1 AND s.status IN ('launch_reserved','running','interrupt_requested','recovery_required')
+             ORDER BY s.created_at DESC,s.rowid DESC LIMIT 1",
+            [setup], |row| row.get(0),
+        ).optional()?;
+        session.map(|id| Self::read(&db, &id)).transpose()
+    }
+
+    pub(crate) fn read(db: &rusqlite::Connection, session: &str) -> Result<Self> {
+        let owner = crate::store::session_owner_in(db, session)?;
+        let (epoch, ordinal, process, anchor, attempt, task, version, requested_at,
+            recovery, ending, authority, setup_stop, reservation) =
+            db.query_row(
+                "SELECT s.transcript_epoch,s.resume_count,s.process_identity_json,s.recovery_anchor_json,
+                    g.attempt_id,t.id,t.version,s.interrupt_requested_at,
+                    (SELECT r.id FROM recovery_records r WHERE r.session_id=s.id AND r.attempt_id=g.attempt_id
+                       AND r.state='attention_required' AND r.process_identity_json=s.process_identity_json
+                       AND json_extract(r.detail_json,'$.kind')='graceful_stop_deadline'
+                       AND json_extract(r.detail_json,'$.role_generation_id')=g.id
+                       AND json_extract(r.detail_json,'$.transcript_epoch')=s.transcript_epoch
+                       AND json_extract(r.detail_json,'$.interrupt_requested_at')=s.interrupt_requested_at
+                       ORDER BY r.rowid DESC LIMIT 1),
+                    EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=g.attempt_id),
+                    g.authority_generation,
+                    (SELECT json_array(c.id,c.requested_operation_id) FROM controls c
+                       WHERE c.attempt_id=g.attempt_id AND c.kind='setup_manager_change'
+                         AND c.state='held' ORDER BY c.created_at DESC LIMIT 1),
+                    (SELECT json_array(o.operation_id,o.request_hash) FROM audit_events e
+                       JOIN operation_receipts o ON o.operation_id=e.operation_id
+                         AND o.actor_key='human_control'
+                       WHERE e.entity_kind='session' AND e.entity_id=s.id
+                         AND ((e.event_code='session.graceful_stop.recovery_reserved'
+                           AND o.operation_kind='session_stop_recovery'
+                           AND json_extract(o.result_json,'$.state')='stop_recovery_reserved')
+                         OR (e.event_code='session.failure_stop.reserved'
+                           AND o.operation_kind='human_command'
+                           AND json_extract(o.result_json,'$.state')='stop_recovery_required'
+                           AND EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=g.attempt_id
+                             AND c.id=json_extract(o.result_json,'$.detail.control_id')
+                             AND c.kind='pause_after_role' AND c.state='requested'
+                             AND c.requested_operation_id=o.operation_id)))
+                       ORDER BY e.rowid DESC LIMIT 1)
+                 FROM sessions s LEFT JOIN role_generations g ON g.id=s.role_generation_id
+                 LEFT JOIN attempts a ON a.id=g.attempt_id LEFT JOIN tasks t ON t.id=a.task_id
+                 WHERE s.id=?1 AND s.status IN ('running','interrupt_requested','recovery_required')
+                   AND s.launch_boot_identity=json_extract(s.recovery_anchor_json,'$.boot_identity')
+                   AND s.recovery_root_pid=json_extract(s.recovery_anchor_json,'$.pid')
+                   AND s.recovery_process_group_id=json_extract(s.recovery_anchor_json,'$.process_group_id')
+                   AND (s.resume_count=0 OR EXISTS(SELECT 1 FROM resume_invocations ri
+                     WHERE ri.session_id=s.id AND ri.transcript_epoch=s.transcript_epoch
+                       AND ri.resume_ordinal=s.resume_count AND ri.process_identity_json=s.process_identity_json
+                       AND ri.state IN ('running','delivery_unknown')))",
+                [session],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,
+                    r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,
+                    r.get(10)?,r.get(11)?,r.get(12)?)),
+            ).context("The managed agent changed. Refresh Watch before requesting a stop.")?;
+        let process: ProcessIdentity = serde_json::from_str(&process)?;
+        let leader: ProcessGenerationAnchor = serde_json::from_str(&anchor)?;
+        crate::store::require_current_anchor(db, session, &leader)?;
+        if !dedicated_group(leader.pid, leader.process_group_id)
+            || process.pid <= 1
+            || i32::try_from(process.pid).is_err()
+            || process.process_group_id != leader.process_group_id
+            || (process.pid == leader.pid
+                && !same_process_start(&process.native_start_marker, &leader.native_start_marker))
+            || process.native_start_marker.trim().is_empty()
+            || leader.native_start_marker.trim().is_empty()
+        {
+            bail!("The recorded process group is unsafe to stop.")
+        }
+        Ok(Self {
+            session: session.to_owned(),
+            owner,
+            epoch,
+            ordinal,
+            process,
+            leader,
+            attempt,
+            task,
+            version,
+            requested_at,
+            recovery,
+            ending,
+            authority,
+            setup_stop,
+            reservation,
+        })
+    }
+
+    fn matches(&self, handle: &SessionHandle) -> bool {
+        self.session == handle.session_id
+            && self.owner == handle.owner
+            && self.epoch == handle.transcript_epoch
+            && self.process == handle.process
+            && self.leader == handle.group_leader
+    }
+
+    pub(crate) fn recheck(&self, db: &rusqlite::Connection) -> Result<()> {
+        if Self::read(db, &self.session)? != *self {
+            bail!("The reviewed Stop target changed. Refresh recovery.")
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_recovery(&self, db: &rusqlite::Connection) -> Result<()> {
+        if self.recovery.is_none() || self.requested_at.is_none() {
+            bail!("The original Stop deadline changed. Refresh recovery.")
+        }
+        if self.ending {
+            Supervisor::end_stop_target(
+                db,
+                &self.session,
+                self.owner.id(),
+                &self.epoch,
+                &serde_json::to_value(&self.process)?,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 impl Supervisor {
     pub fn new(store: Store, transcripts_root: std::path::PathBuf) -> Self {
         Self {
+            sessions: Arc::clone(&store.readers.sessions),
             store,
             transcripts_root,
-            sessions: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(test)]
             process_inventory_failure: Arc::new(RwLock::new(None)),
             #[cfg(test)]
             synthetic_attachments: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub(crate) fn agy_inspection_pending(&self) -> bool {
+        !matches!(self.store.readers.inspection().state, AgyInspection::Idle)
+    }
+
+    pub(crate) fn close_agy_inspection_admission(&self, require_idle: bool) -> bool {
+        let mut slot = self.store.readers.inspection();
+        if require_idle && !matches!(slot.state, AgyInspection::Idle) {
+            return false;
+        }
+        slot.closed = true;
+        true
+    }
+
+    pub(crate) fn inspect_agy_account<T>(&self, inspect: impl FnOnce() -> Result<T>) -> Result<T> {
+        {
+            let mut slot = self.store.readers.inspection();
+            if slot.closed {
+                bail!("Service is draining. AGY account inspection is unavailable.")
+            }
+            if !matches!(slot.state, AgyInspection::Idle) {
+                bail!("AGY account inspection is still pending.")
+            }
+            slot.state = AgyInspection::Checking;
+        }
+        let mut result = inspect();
+        let next = match result
+            .as_mut()
+            .err()
+            .and_then(|error| error.downcast_mut::<crate::providers::agy::UnresolvedHelper>())
+        {
+            Some(helper) => AgyInspection::Unresolved(helper.0.take()),
+            None => AgyInspection::Idle,
+        };
+        self.store.readers.inspection().state = next;
+        result
+    }
+
+    pub(crate) fn reconcile_agy_inspection(&self) {
+        let mut child = {
+            let mut slot = self.store.readers.inspection();
+            let AgyInspection::Unresolved(pending) = &mut slot.state else {
+                return;
+            };
+            let Some(child) = pending.take() else {
+                return;
+            };
+            slot.state = AgyInspection::Checking;
+            child
+        };
+        let settled = matches!(child.try_wait(), Ok(Some(_)))
+            && self
+                .process_inventory(Stage::ReconcileInventory)
+                .is_ok_and(|rows| !rows.iter().any(|row| row.pgid == child.id() as i32));
+        self.store.readers.inspection().state = if settled {
+            AgyInspection::Idle
+        } else {
+            AgyInspection::Unresolved(Some(child))
+        };
     }
 
     fn process_inventory(&self, purpose: Stage) -> Result<Vec<ProcessInfo>> {
@@ -1122,6 +1555,40 @@ impl Supervisor {
         Ok(protected)
     }
 
+    pub(crate) fn require_launch_slot(&self, session: &str) -> Result<()> {
+        if self
+            .sessions
+            .read()
+            .map_err(|_| anyhow!("session registry poisoned"))?
+            .contains_key(session)
+        {
+            bail!("The previous process or terminal still belongs to this session.")
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_spawn_target(
+        &self,
+        session_id: &str,
+        transcript_epoch: &str,
+        launch_boot: Option<&str>,
+    ) -> Result<()> {
+        let mut db = self.store.admission_connection()?;
+        let read = db.transaction()?;
+        if let Some(boot) = launch_boot {
+            anyhow::ensure!(
+                read.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND transcript_epoch=?2
+                       AND launch_boot_identity=?3 AND status='launch_reserved' AND launch_state='spawning')",
+                    [session_id, transcript_epoch, boot],
+                    |r| r.get::<_, bool>(0),
+                )?,
+                crate::delivery::target::gate::Held
+            );
+        }
+        crate::operations::target_admission::spawn(&read, session_id, transcript_epoch)
+    }
+
     pub(crate) fn spawn_process_with_schedule_deadline(
         &self,
         session_id: &str,
@@ -1150,10 +1617,16 @@ impl Supervisor {
                 requested_owner.id()
             )));
         }
+        self.require_launch_slot(session_id)
+            .map_err(SpawnFailure::proven)?;
         let git_denials = self.task_git_denials(session_id,transcript_epoch,&owner,launch.cwd)
             .context("Cannot verify task Git protection. Review the workspace and run the project checks again.")
             .map_err(SpawnFailure::proven)?;
         let mut managed = None;
+        self.process_inventory(Stage::SessionInventory)
+            .map_err(SpawnFailure::inventory_unavailable)?;
+        let boot_identity = system_boot_identity().map_err(SpawnFailure::proven)?;
+        let mut agy_permit = None;
         let native_launch;
         let launch = if launch.provider == Provider::Agy {
             // Reserving the conversation starts a child before the PTY launch.
@@ -1193,12 +1666,23 @@ impl Supervisor {
                 .store
                 .agy_session_scope(session_id, transcript_epoch, prior.is_some())
                 .map_err(SpawnFailure::proven)?;
-            crate::operations::target_admission::spawn(
-                &*self.store.lock().map_err(SpawnFailure::proven)?,
-                session_id,
-                transcript_epoch,
-            )
-            .map_err(SpawnFailure::admission)?;
+            if prior.is_some() {
+                self.check_spawn_target(session_id, transcript_epoch, None)
+                    .map_err(|error| SpawnFailure::admission(error, false))?;
+            } else {
+                agy_permit = Some(
+                    self.store
+                        .begin_spawn(
+                            session_id,
+                            transcript_epoch,
+                            &owner,
+                            &boot_identity,
+                            monotonic_deadline,
+                            dispatch_enabled,
+                        )
+                        .map_err(|error| SpawnFailure::admission(error, false))?,
+                );
+            }
             let role = crate::providers::agy_launch::prepare(
                 launch,
                 &self.store.compatibility_bundles,
@@ -1210,7 +1694,28 @@ impl Supervisor {
                 prompt,
                 prior,
             )
-            .map_err(SpawnFailure::proven)?;
+            .map_err(|error| {
+                match error.downcast::<crate::providers::agy::UnresolvedHelper>() {
+                    Ok(helper) => {
+                        if let Some(child) = helper.0 {
+                            self.retain_startup_child(session_id, SessionEntry::Helper(child));
+                        }
+                        SpawnFailure::ProvenNondelivery {
+                            spent: agy_permit.is_some(),
+                            target_held: false,
+                            reason: "AGY reservation cleanup could not be confirmed.".into(),
+                            owned_process_state: OwnedProcessState::Uncertain {
+                                root_pid: None,
+                                process_group_id: None,
+                                members: Vec::new(),
+                            },
+                            inventory_unavailable: None,
+                        }
+                    }
+                    Err(error) => SpawnFailure::admission(error, agy_permit.is_some()),
+                }
+            })?;
+
             let role = managed.insert(role);
             native_launch = ProviderProcess {
                 executable_version: launch.executable_version,
@@ -1225,47 +1730,7 @@ impl Supervisor {
         } else {
             launch
         };
-        let transcript =
-            TranscriptSink::create(&self.transcripts_root, session_id, transcript_epoch)
-                .map_err(SpawnFailure::proven)?;
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: 32,
-                cols: 120,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(SpawnFailure::proven)?;
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(SpawnFailure::proven)?;
-        let writer = pair.master.take_writer().map_err(SpawnFailure::proven)?;
-        let boot_identity = system_boot_identity().map_err(SpawnFailure::proven)?;
-        let anchor_root = self.transcripts_root.join(".launch-anchors");
-        std::fs::create_dir_all(&anchor_root).map_err(SpawnFailure::proven)?;
-        let anchor_path = anchor_root.join(format!("{session_id}-{transcript_epoch}.json"));
-        let command = launch
-            .supervised_command(&anchor_path, &git_denials)
-            .map_err(SpawnFailure::proven)?;
-        match remove_launch_anchor(&anchor_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(SpawnFailure::proven(error)),
-        }
-        self.store
-            .mark_session_spawning_with_schedule_deadline(
-                session_id,
-                transcript_epoch,
-                &boot_identity,
-                monotonic_deadline,
-                dispatch_enabled,
-            )
-            .map_err(SpawnFailure::admission)?;
-        let spawn_baseline = self
-            .process_inventory(Stage::SessionInventory)
-            .map_err(SpawnFailure::inventory_unavailable)?;
-        if matches!(owner, SessionOwner::RoleGeneration(_)) {
+        if agy_permit.is_none() && matches!(owner, SessionOwner::RoleGeneration(_)) {
             crate::providers::require_session_profile(
                 &*self.store.lock().map_err(SpawnFailure::proven)?,
                 &self.store.compatibility_bundles,
@@ -1275,6 +1740,48 @@ impl Supervisor {
             )
             .map_err(SpawnFailure::proven)?;
         }
+        if agy_permit.is_none() {
+            self.store
+                .begin_spawn(
+                    session_id,
+                    transcript_epoch,
+                    &owner,
+                    &boot_identity,
+                    monotonic_deadline,
+                    dispatch_enabled,
+                )
+                .map_err(|error| SpawnFailure::admission(error, false))?;
+        }
+        let transcript =
+            TranscriptSink::create(&self.transcripts_root, session_id, transcript_epoch)
+                .map_err(SpawnFailure::after_intent)?;
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 32,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(SpawnFailure::after_intent)?;
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(SpawnFailure::after_intent)?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(SpawnFailure::after_intent)?;
+        let anchor_root = self.transcripts_root.join(".launch-anchors");
+        std::fs::create_dir_all(&anchor_root).map_err(SpawnFailure::after_intent)?;
+        let anchor_path = anchor_root.join(format!("{session_id}-{transcript_epoch}.json"));
+        let command = launch
+            .supervised_command(&anchor_path, &git_denials)
+            .map_err(SpawnFailure::after_intent)?;
+        match remove_launch_anchor(&anchor_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(SpawnFailure::after_intent(error)),
+        }
         let mut startup_capture = StartupCapture::new(
             pair.master.as_ref(),
             transcript.clone(),
@@ -1283,23 +1790,31 @@ impl Supervisor {
             transcript_epoch,
             &anchor_path,
         )
-        .map_err(SpawnFailure::proven)?;
-        let spawn_child = || {
-            if matches!(owner, SessionOwner::RoleGeneration(_)) {
-                let mut db = self
-                    .store
-                    .admission_connection()
-                    .map_err(SpawnFailure::proven)?;
-                let read = db.transaction().map_err(SpawnFailure::proven)?;
-                crate::operations::target_admission::spawn(&read, session_id, transcript_epoch)
-                    .map_err(SpawnFailure::admission)?;
+        .map_err(SpawnFailure::after_intent)?;
+        let admission = (|| -> Result<()> {
+            if let Some(permit) = agy_permit {
+                self.store.recheck_agy_spawn(
+                    session_id,
+                    transcript_epoch,
+                    &owner,
+                    permit,
+                    monotonic_deadline,
+                    dispatch_enabled,
+                )?;
             }
-            pair.slave
-                .spawn_command(command)
-                .with_context(|| format!("launch {} in PTY", launch.executable.display()))
-                .map_err(SpawnFailure::proven)
-        };
-        let mut child = spawn_child().map_err(|error| startup_capture.finish_refusal(error))?;
+            if matches!(owner, SessionOwner::RoleGeneration(_)) {
+                self.check_spawn_target(session_id, transcript_epoch, Some(&boot_identity))?;
+            }
+            Ok(())
+        })();
+        let mut child = admission
+            .and_then(|()| {
+                pair.slave
+                    .spawn_command(command)
+                    .with_context(|| format!("launch {} in PTY", launch.executable.display()))
+            })
+            .map_err(|error| startup_capture.finish_refusal(SpawnFailure::after_intent(error)))?;
+
         // Retain the service's slave until final capture, even if the wrapper exits.
         startup_capture.drain_available();
         let child_pid = child.process_id();
@@ -1310,31 +1825,21 @@ impl Supervisor {
             let Some(wrapper_group) = wrapper_group else {
                 return Err(self.classify_spawn_failure(
                     &mut startup_capture,
-                    child.as_mut(),
-                    child_pid,
-                    None,
+                    child,
                     "launch wrapper has no observable process group",
                 ));
             };
-            if wrapper_group == unsafe { libc::getpgrp() } {
+            if !dedicated_group(wrapper_pid, wrapper_group) {
                 return Err(self.classify_spawn_failure(
                     &mut startup_capture,
-                    child.as_mut(),
-                    child_pid,
-                    None,
-                    "launch wrapper shares the service process group",
+                    child,
+                    "launch wrapper has no dedicated process group",
                 ));
             }
             let wrapper_start = match start_marker_for(wrapper_pid, Stage::SessionPid) {
                 Ok(start) => start,
                 Err(error) => {
-                    return Err(self.classify_spawn_failure(
-                        &mut startup_capture,
-                        child.as_mut(),
-                        child_pid,
-                        Some(wrapper_group),
-                        error,
-                    ))
+                    return Err(self.classify_spawn_failure(&mut startup_capture, child, error))
                 }
             };
             let wrapper_anchor = ProcessGenerationAnchor {
@@ -1350,19 +1855,17 @@ impl Supervisor {
             {
                 return Err(self.classify_spawn_failure(
                     &mut startup_capture,
-                    child.as_mut(),
-                    child_pid,
-                    Some(wrapper_group),
+                    child,
                     error.context("persist launch wrapper generation anchor"),
                 ));
             }
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let (leader_anchor, provider_anchor) =
-            loop {
-                startup_capture.drain_available();
-                match std::fs::read(&anchor_path) {
-                    Ok(bytes) => match serde_json::from_slice::<LaunchHandshake>(&bytes) {
+        let (leader_anchor, provider_anchor) = loop {
+            startup_capture.drain_available();
+            match std::fs::read(&anchor_path) {
+                Ok(bytes) => {
+                    match serde_json::from_slice::<LaunchHandshake>(&bytes) {
                         Ok(LaunchHandshake::ProviderSpawned { leader, provider })
                             if leader.boot_identity == boot_identity
                                 && provider.boot_identity == boot_identity =>
@@ -1377,26 +1880,20 @@ impl Supervisor {
                             };
                             return Err(self.classify_spawn_failure(
                                 &mut startup_capture,
-                                child.as_mut(),
-                                child_pid,
-                                wrapper_group,
+                                child,
                                 reason,
                             ));
                         }
                         Ok(LaunchHandshake::PreProviderSpawnFailed { reason }) => {
                             return Err(self.classify_acknowledged_nondelivery(
                                 &mut startup_capture,
-                                child.as_mut(),
-                                child_pid,
-                                wrapper_group,
+                                child,
                                 reason,
                             ));
                         }
                         Ok(_) => return Err(self.classify_spawn_failure(
                             &mut startup_capture,
-                            child.as_mut(),
-                            child_pid,
-                            wrapper_group,
+                            child,
                             "launch wrapper reported a different operating-system boot identity",
                         )),
                         Err(error) if std::time::Instant::now() < deadline => {
@@ -1405,103 +1902,79 @@ impl Supervisor {
                         Err(error) => {
                             return Err(self.classify_spawn_failure(
                                 &mut startup_capture,
-                                child.as_mut(),
-                                child_pid,
-                                wrapper_group,
+                                child,
                                 format!("launch wrapper anchor is malformed: {error}"),
                             ))
                         }
-                    },
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(self.classify_spawn_failure(
-                            &mut startup_capture,
-                            child.as_mut(),
-                            child_pid,
-                            wrapper_group,
-                            format!("read launch wrapper anchor: {error}"),
-                        ))
                     }
                 }
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let reason = format!(
-                            "launch wrapper exited before provider spawn handshake: {status:?}"
-                        );
-                        if let Ok(bytes) = std::fs::read(&anchor_path) {
-                            if let Ok(LaunchHandshake::PreProviderSpawnFailed { reason }) =
-                                serde_json::from_slice::<LaunchHandshake>(&bytes)
-                            {
-                                return Err(self.classify_acknowledged_nondelivery(
-                                    &mut startup_capture,
-                                    child.as_mut(),
-                                    child_pid,
-                                    wrapper_group,
-                                    reason,
-                                ));
-                            }
-                        }
-                        return Err(if child_pid.is_some() {
-                            self.classify_spawn_failure(
-                                &mut startup_capture,
-                                child.as_mut(),
-                                child_pid,
-                                wrapper_group,
-                                reason,
-                            )
-                        } else {
-                            self.classify_pidless_spawn_failure(
-                                &mut startup_capture,
-                                child.as_mut(),
-                                &spawn_baseline,
-                                reason,
-                            )
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        return Err(self.classify_spawn_failure(
-                            &mut startup_capture,
-                            child.as_mut(),
-                            child_pid,
-                            wrapper_group,
-                            format!("inspect launch wrapper before provider exec: {error}"),
-                        ))
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    if child_pid.is_none() {
-                        return Err(self.classify_pidless_spawn_failure(
-                            &mut startup_capture,
-                            child.as_mut(),
-                            &spawn_baseline,
-                            "launch wrapper exposed neither its durable anchor nor a portable PID",
-                        ));
-                    }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
                     return Err(self.classify_spawn_failure(
                         &mut startup_capture,
-                        child.as_mut(),
-                        child_pid,
-                        wrapper_group,
-                        "launch wrapper did not publish its durable anchor before timeout",
+                        child,
+                        format!("read launch wrapper anchor: {error}"),
+                    ))
+                }
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    startup_capture.reaped = true;
+                    let reason = format!(
+                        "launch wrapper exited before provider spawn handshake: {status:?}"
+                    );
+                    if let Ok(bytes) = std::fs::read(&anchor_path) {
+                        if let Ok(LaunchHandshake::PreProviderSpawnFailed { reason }) =
+                            serde_json::from_slice::<LaunchHandshake>(&bytes)
+                        {
+                            return Err(self.classify_acknowledged_nondelivery(
+                                &mut startup_capture,
+                                child,
+                                reason,
+                            ));
+                        }
+                    }
+                    return Err(self.classify_spawn_failure(&mut startup_capture, child, reason));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    startup_capture.wait_failed = true;
+                    return Err(self.classify_spawn_failure(
+                        &mut startup_capture,
+                        child,
+                        format!("inspect launch wrapper before provider exec: {error}"),
                     ));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            };
+            }
+            if std::time::Instant::now() >= deadline {
+                if child_pid.is_none() {
+                    return Err(self.classify_spawn_failure(
+                        &mut startup_capture,
+                        child,
+                        "launch wrapper exposed neither its durable anchor nor a portable PID",
+                    ));
+                }
+                return Err(self.classify_spawn_failure(
+                    &mut startup_capture,
+                    child,
+                    "launch wrapper did not publish its durable anchor before timeout",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         let leader_pid = leader_anchor.pid;
         let pid = provider_anchor.pid;
         startup_capture.provider = Some(provider_anchor.clone());
-        if leader_anchor.process_group_id <= 0
-            || leader_anchor.process_group_id == unsafe { libc::getpgrp() }
-            || leader_anchor.pid as i32 != leader_anchor.process_group_id
+        if startup_capture.leader.as_ref() != Some(&leader_anchor)
+            || pid <= 1
+            || pid == leader_pid
+            || i32::try_from(pid).is_err()
             || provider_anchor.process_group_id != leader_anchor.process_group_id
-            || child_pid.is_some_and(|wrapper| wrapper != leader_anchor.pid)
+            || child_pid != Some(leader_anchor.pid)
         {
             return Err(self.classify_spawn_failure(
                 &mut startup_capture,
-                child.as_mut(),
-                Some(leader_pid),
-                Some(leader_anchor.process_group_id),
+                child,
                 "launch wrapper reported an invalid leader/provider process-group relationship",
             ));
         }
@@ -1512,9 +1985,7 @@ impl Supervisor {
             }
             return Err(self.classify_spawn_failure(
                 &mut startup_capture,
-                child.as_mut(),
-                Some(leader_pid),
-                Some(leader_anchor.process_group_id),
+                child,
                 if process_group_id <= 0 {
                     format!("provider child {pid} is absent from the anchored process group")
                 } else {
@@ -1525,30 +1996,17 @@ impl Supervisor {
                 },
             ));
         }
-        if let Err(error) =
-            self.store
-                .record_session_anchor(session_id, transcript_epoch, &leader_anchor)
-        {
-            return Err(self.classify_spawn_failure(
-                &mut startup_capture,
-                child.as_mut(),
-                Some(leader_pid),
-                Some(process_group_id),
-                error.context("persist process-group leader generation anchor"),
-            ));
-        }
-        let inventory = match inventory_for(Stage::SessionInventory) {
+        let inventory = match self.process_inventory(Stage::SessionInventory) {
             Ok(inventory) => inventory,
             Err(error) => {
                 return Err(self.classify_spawn_failure(
                     &mut startup_capture,
-                    child.as_mut(),
-                    Some(leader_pid),
-                    Some(process_group_id),
+                    child,
                     format!("{error:#}"),
                 ))
             }
         };
+        startup_capture.observe_members(&inventory);
         let provider_parent = inventory
             .iter()
             .find(|process| process.pid == pid)
@@ -1563,32 +2021,18 @@ impl Supervisor {
                     "provider child {pid} has parent {parent}, expected launch wrapper {leader_pid}"
                 ),
             };
-            return Err(self.classify_spawn_failure(
-                &mut startup_capture,
-                child.as_mut(),
-                Some(leader_pid),
-                Some(process_group_id),
-                reason,
-            ));
+            return Err(self.classify_spawn_failure(&mut startup_capture, child, reason));
         }
         let leader_start = match start_marker_for(leader_anchor.pid, Stage::SessionPid) {
             Ok(marker) => marker,
             Err(error) => {
-                return Err(self.classify_spawn_failure(
-                    &mut startup_capture,
-                    child.as_mut(),
-                    Some(leader_pid),
-                    Some(process_group_id),
-                    error,
-                ));
+                return Err(self.classify_spawn_failure(&mut startup_capture, child, error));
             }
         };
         if !same_process_start(&leader_start, &leader_anchor.native_start_marker) {
             return Err(self.classify_spawn_failure(
                 &mut startup_capture,
-                child.as_mut(),
-                Some(leader_pid),
-                Some(process_group_id),
+                child,
                 "process-group leader no longer matches the launch handshake generation",
             ));
         }
@@ -1598,21 +2042,13 @@ impl Supervisor {
                 if unsafe { libc::getpgid(pid as libc::pid_t) } <= 0 {
                     startup_capture.drain_until_wrapper_exit(child.as_mut(), deadline);
                 }
-                return Err(self.classify_spawn_failure(
-                    &mut startup_capture,
-                    child.as_mut(),
-                    Some(leader_pid),
-                    Some(process_group_id),
-                    error,
-                ));
+                return Err(self.classify_spawn_failure(&mut startup_capture, child, error));
             }
         };
         if !same_process_start(&native_start_marker, &provider_anchor.native_start_marker) {
             return Err(self.classify_spawn_failure(
                 &mut startup_capture,
-                child.as_mut(),
-                Some(leader_pid),
-                Some(process_group_id),
+                child,
                 "provider PID no longer matches the launch wrapper generation anchor",
             ));
         }
@@ -1625,13 +2061,7 @@ impl Supervisor {
         let process_json = match serde_json::to_string(&process) {
             Ok(value) => value,
             Err(error) => {
-                return Err(self.classify_spawn_failure(
-                    &mut startup_capture,
-                    child.as_mut(),
-                    Some(leader_pid),
-                    Some(process_group_id),
-                    error,
-                ));
+                return Err(self.classify_spawn_failure(&mut startup_capture, child, error));
             }
         };
         // cmux may expose Codex through a script shim.  By this point the
@@ -1650,24 +2080,43 @@ impl Supervisor {
         ) {
             return Err(self.classify_spawn_failure(
                 &mut startup_capture,
-                child.as_mut(),
-                Some(leader_pid),
-                Some(process_group_id),
+                child,
                 error.context("persist provider process identity"),
             ));
         }
+        let known_members = match self.retain_owned_members(
+            session_id,
+            transcript_epoch,
+            &process,
+            &leader_anchor,
+            &[],
+            &inventory,
+        ) {
+            Ok(members) => members,
+            Err(error) => {
+                return Err(self.classify_spawn_failure(
+                    &mut startup_capture,
+                    child,
+                    error.context("persist startup process members"),
+                ));
+            }
+        };
         if let Err(error) = startup_capture.publish_cursor() {
+            return Err(self.classify_spawn_failure(&mut startup_capture, child, error));
+        }
+        let sessions = self
+            .sessions
+            .write()
+            .ok()
+            .filter(|sessions| !sessions.contains_key(session_id));
+        let Some(mut sessions) = sessions else {
             return Err(self.classify_spawn_failure(
                 &mut startup_capture,
-                child.as_mut(),
-                Some(leader_pid),
-                Some(process_group_id),
-                error,
+                child,
+                "The terminal already has an owner or is unavailable.",
             ));
-        }
-        let mut known_members = HashMap::new();
-        known_members.insert(leader_pid, leader_anchor.native_start_marker.clone());
-        known_members.insert(pid, native_start_marker);
+        };
+
         let handle = Arc::new(SessionHandle {
             session_id: session_id.to_owned(),
             owner,
@@ -1685,46 +2134,10 @@ impl Supervisor {
             manager_notice: tokio::sync::Notify::new(),
             agy_turn: Mutex::new(managed.map(|m| m.session)),
             reader_pending: Arc::new(AtomicBool::new(true)),
+            reader: TerminalReader::default(),
             _master: Mutex::new(Some(pair.master)),
         });
-        match self.sessions.write() {
-            Ok(mut sessions) => {
-                sessions.insert(session_id.to_owned(), handle.clone());
-            }
-            Err(_) => {
-                let failure = handle.child.lock().map_or_else(
-                    |_| SpawnFailure::DeliveryUnknown {
-                        reason: "supervisor session and child maps are poisoned".to_owned(),
-                        root_pid: Some(leader_pid),
-                        process_group_id: Some(process_group_id),
-                        members: vec![
-                            ObservedProcessIdentity {
-                                pid: leader_pid,
-                                parent_pid: std::process::id(),
-                                process_group_id,
-                                native_start_marker: leader_anchor.native_start_marker.clone(),
-                            },
-                            ObservedProcessIdentity {
-                                pid,
-                                parent_pid: leader_pid,
-                                process_group_id,
-                                native_start_marker: process.native_start_marker.clone(),
-                            },
-                        ],
-                    },
-                    |mut child| {
-                        self.classify_spawn_failure(
-                            &mut startup_capture,
-                            &mut **child,
-                            Some(leader_pid),
-                            Some(process_group_id),
-                            "supervisor session map poisoned",
-                        )
-                    },
-                );
-                return Err(failure);
-            }
-        }
+
         let store = self.store.clone();
         let tracked_session = session_id.to_owned();
         let tracked_epoch = transcript_epoch.to_owned();
@@ -1733,10 +2146,11 @@ impl Supervisor {
         let capture_handle = Arc::clone(&handle);
         let private_output = startup_capture.private_output;
         startup_capture.drain_available();
+        let startup_failed = !matches!(startup_capture.read, StartupRead::Capturing);
         let read_output = move || {
             let _pending = ReaderPending(Arc::clone(&capture_handle.reader_pending));
             let mut buffer = vec![0_u8; 16 * 1024];
-            let mut sink_failed = false;
+            let mut sink_failed = startup_failed;
             let mut capture_complete = false;
             loop {
                 match reader.read(&mut buffer) {
@@ -1771,12 +2185,14 @@ impl Supervisor {
                     Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => {
-                        if let Err(store_error) = store.record_capture_failure(
-                            &tracked_session,
-                            &tracked_epoch,
-                            &format!("PTY read failure: {error}"),
-                        ) {
-                            tracing::error!(session_id = %tracked_session, error = %store_error, "capture failure persistence also failed");
+                        if !sink_failed {
+                            if let Err(store_error) = store.record_capture_failure(
+                                &tracked_session,
+                                &tracked_epoch,
+                                &format!("PTY read failure: {error}"),
+                            ) {
+                                tracing::error!(session_id = %tracked_session, error = %store_error, "capture failure persistence also failed");
+                            }
                         }
                         break;
                     }
@@ -1788,6 +2204,25 @@ impl Supervisor {
                 tracing::error!(session_id = %tracked_session, "PTY capture boundary unavailable");
                 return;
             };
+            capture_handle
+                .reader
+                .failed
+                .store(sink_failed || !capture_complete, Ordering::Release);
+            capture_handle
+                .reader
+                .eof
+                .store(capture_complete, Ordering::Release);
+            if let Err(error) = store.record_terminal_observation(
+                &tracked_session,
+                &capture_handle.owner,
+                &tracked_epoch,
+                &tracked_process,
+                &capture_handle.group_leader,
+                capture_complete,
+                sink_failed || !capture_complete,
+            ) {
+                tracing::error!(session_id = %tracked_session, %error, "Terminal observation persistence failed");
+            }
             if capture_complete && !sink_failed {
                 let output_tail = crate::transcript::recent_output_summary(
                     &transcript_root,
@@ -1818,38 +2253,28 @@ impl Supervisor {
                 .name(format!("pty-{session_id}"))
                 .spawn(read_output)
         }) {
-            if let Ok(mut sessions) = self.sessions.write() {
-                sessions.remove(session_id);
-            }
-            if let Ok(mut child) = handle.child.lock() {
+            drop(sessions);
+            // The reader closure was dropped and this handle was never published.
+            if let Ok(handle) = Arc::try_unwrap(handle) {
                 return Err(self.classify_spawn_failure(
                     &mut startup_capture,
-                    &mut **child,
-                    Some(leader_pid),
-                    Some(process_group_id),
+                    handle
+                        .child
+                        .into_inner()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
                     error,
                 ));
             }
             return Err(SpawnFailure::DeliveryUnknown {
-                reason: format!("PTY reader thread failed and child lock is poisoned: {error}"),
+                reason: "Terminal reader ownership is unknown.".into(),
                 root_pid: Some(leader_pid),
                 process_group_id: Some(process_group_id),
-                members: vec![
-                    ObservedProcessIdentity {
-                        pid: leader_pid,
-                        parent_pid: std::process::id(),
-                        process_group_id,
-                        native_start_marker: leader_anchor.native_start_marker.clone(),
-                    },
-                    ObservedProcessIdentity {
-                        pid,
-                        parent_pid: leader_pid,
-                        process_group_id,
-                        native_start_marker: process.native_start_marker.clone(),
-                    },
-                ],
+                members: startup_capture.observed_identities(),
             });
         }
+        sessions.insert(session_id.to_owned(), SessionEntry::Attached(handle));
+        drop(sessions);
+
         // The accepted reader is now the sole consumer of this PTY stream.
         drop(startup_capture.reader.take());
         let _ = remove_launch_anchor(&anchor_path);
@@ -1859,15 +2284,13 @@ impl Supervisor {
     fn classify_spawn_failure(
         &self,
         capture: &mut StartupCapture,
-        child: &mut dyn portable_pty::Child,
-        root_pid: Option<u32>,
-        process_group_id: Option<i32>,
+        child: PtyChild,
         error: impl std::fmt::Display,
     ) -> SpawnFailure {
         capture.drain_available();
         let diagnostic = capture.exit_diagnostic();
         let mut reason = error.to_string();
-        let owned_process_state = self.cleanup_owned_processes(child, root_pid, process_group_id);
+        let owned_process_state = self.cleanup_owned_processes(capture, child);
         capture.drain_available();
         if let Some(diagnostic) = diagnostic.or_else(|| capture.exit_diagnostic()) {
             reason.push_str(&format!("; {diagnostic}"));
@@ -1881,86 +2304,17 @@ impl Supervisor {
         }
     }
 
-    fn cleanup_owned_processes(
-        &self,
-        child: &mut dyn portable_pty::Child,
-        root_pid: Option<u32>,
-        process_group_id: Option<i32>,
-    ) -> OwnedProcessState {
-        let safe_group =
-            process_group_id.filter(|group| *group > 0 && *group != unsafe { libc::getpgrp() });
-        let before = inventory_for(Stage::SessionInventory);
-        if let Ok(inventory) = &before {
-            for process in discover_processes(root_pid, safe_group, inventory, &[]) {
-                if start_marker_for(process.pid, Stage::SessionPid)
-                    .is_ok_and(|start| same_process_start(&start, &process.start))
-                    && process.pgid != unsafe { libc::getpgrp() }
-                {
-                    let _ = unsafe { libc::kill(process.pid as libc::pid_t, libc::SIGKILL) };
-                }
-            }
-        }
-        if let Some(group) = safe_group {
-            let _ = unsafe { libc::killpg(group, libc::SIGKILL) };
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        if root_pid.is_none() && safe_group.is_none() {
-            return OwnedProcessState::Uncertain {
-                root_pid,
-                process_group_id: safe_group,
-                members: Vec::new(),
-            };
-        }
-        let known = before
-            .as_ref()
-            .map(|inventory| discover_processes(root_pid, safe_group, inventory, &[]))
-            .unwrap_or_default();
-        let after = inventory_for(Stage::SessionInventory);
-        let surviving = after
-            .as_ref()
-            .map(|inventory| discover_processes(root_pid, safe_group, inventory, &known))
-            .unwrap_or_default();
-        let mut members = known;
-        for process in &surviving {
-            if !members
-                .iter()
-                .any(|member| member.pid == process.pid && member.start == process.start)
-            {
-                members.push(process.clone());
-            }
-        }
-        let evidence = members
-            .into_iter()
-            .map(ObservedProcessIdentity::from)
-            .collect();
-        if before.is_ok() && after.is_ok() && surviving.is_empty() {
-            OwnedProcessState::Quiescent {
-                root_pid,
-                process_group_id: safe_group,
-                members: evidence,
-            }
-        } else {
-            OwnedProcessState::Uncertain {
-                root_pid,
-                process_group_id: safe_group,
-                members: evidence,
-            }
-        }
-    }
-
     fn classify_acknowledged_nondelivery(
         &self,
         capture: &mut StartupCapture,
-        child: &mut dyn portable_pty::Child,
-        root_pid: Option<u32>,
-        process_group_id: Option<i32>,
+        child: PtyChild,
         reason: impl std::fmt::Display,
     ) -> SpawnFailure {
         let reason = reason.to_string();
         capture.drain_available();
-        let owned_process_state = self.cleanup_owned_processes(child, root_pid, process_group_id);
+        let owned_process_state = self.cleanup_owned_processes(capture, child);
         capture.finish_refusal(SpawnFailure::ProvenNondelivery {
+            spent: true,
             reason,
             target_held: false,
             owned_process_state,
@@ -1968,58 +2322,94 @@ impl Supervisor {
         })
     }
 
-    fn classify_pidless_spawn_failure(
+    fn retain_startup_child(&self, session: &str, child: SessionEntry) {
+        if let Ok(mut sessions) = self.sessions.write() {
+            sessions.entry(session.to_owned()).or_insert(child);
+        }
+    }
+
+    fn cleanup_owned_processes(
         &self,
         capture: &mut StartupCapture,
-        child: &mut dyn portable_pty::Child,
-        baseline: &[ProcessInfo],
-        error: impl std::fmt::Display,
-    ) -> SpawnFailure {
-        let reason = error.to_string();
-        capture.drain_available();
-        let mut observed = match inventory_for(Stage::SessionInventory) {
-            Ok(inventory) => newly_spawned_service_descendants(baseline, &inventory),
-            Err(_) => Vec::new(),
-        };
-        for process in &observed {
-            if start_marker_for(process.pid, Stage::SessionPid)
-                .is_ok_and(|start| same_process_start(&start, &process.start))
-            {
-                let _ = unsafe { libc::kill(process.pid as libc::pid_t, libc::SIGKILL) };
-            }
+        mut child: PtyChild,
+    ) -> OwnedProcessState {
+        let leader = capture.leader.clone();
+        let leader = leader.as_ref();
+        let root_pid = leader.map(|anchor| anchor.pid);
+        let process_group_id = leader.map(|anchor| anchor.process_group_id);
+        let before = self.process_inventory(Stage::SessionInventory);
+        if let Ok(inventory) = &before {
+            capture.observe_members(inventory);
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        if let Ok(inventory) = inventory_for(Stage::SessionInventory) {
-            for process in discover_processes(None, None, &inventory, &observed) {
-                if !observed
-                    .iter()
-                    .any(|member| member.pid == process.pid && member.start == process.start)
-                {
-                    observed.push(process);
+        let mut verified = false;
+        let mut reaped = capture.reaped;
+        if let (Some(anchor), Ok(inventory), Ok(boot)) = (
+            leader.filter(|_| !capture.wait_failed),
+            &before,
+            system_boot_identity(),
+        ) {
+            if reaped {
+                verified = boot == anchor.boot_identity;
+            } else {
+                match child.try_wait() {
+                    Ok(None)
+                        if child_group_current(anchor, child.process_id(), &boot, inventory)
+                            && unsafe { libc::getpgid(anchor.pid as i32) }
+                                == anchor.process_group_id =>
+                    {
+                        // Exclusive child ownership pins the leader until the next wait.
+                        verified =
+                            unsafe { libc::killpg(anchor.process_group_id, libc::SIGKILL) } == 0;
+                    }
+                    Ok(Some(_)) => {
+                        reaped = true;
+                        verified = boot == anchor.boot_identity;
+                    }
+                    _ => {}
                 }
             }
         }
-        let root_pid = observed
-            .iter()
-            .find(|process| process.ppid == std::process::id())
-            .map(|process| process.pid);
-        let groups = observed
-            .iter()
-            .map(|process| process.pgid)
-            .collect::<HashSet<_>>();
-        SpawnFailure::DeliveryUnknown {
-            reason,
-            root_pid,
-            process_group_id: (groups.len() == 1).then(|| *groups.iter().next().unwrap()),
-            members: observed
-                .into_iter()
-                .map(ObservedProcessIdentity::from)
-                .collect(),
+        let deadline = Instant::now() + SERVICE_STOP_SETTLING_GRACE;
+        while !reaped {
+            match child.try_wait() {
+                Ok(Some(_)) => reaped = true,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(StdDuration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+        if !reaped {
+            self.retain_startup_child(&capture.session_id, SessionEntry::Wrapper(child));
+        }
+        let absent = self
+            .process_inventory(Stage::SessionInventory)
+            .is_ok_and(|inventory| {
+                capture.observe_members(&inventory);
+                !inventory.iter().any(|row| {
+                    Some(row.pgid) == process_group_id
+                        || Some(row.pid) == root_pid
+                        || capture.has_observed(row)
+                })
+            });
+        let members = capture.observed_identities();
+        if verified && reaped && absent {
+            OwnedProcessState::Quiescent {
+                root_pid,
+                process_group_id,
+                members,
+            }
+        } else {
+            OwnedProcessState::Uncertain {
+                root_pid,
+                process_group_id,
+                members,
+            }
         }
     }
 
     pub fn reconcile(&self) -> Result<()> {
+        self.reconcile_agy_inspection();
         match self.reconcile_attached()? {
             AttachedReconciliation::Complete { .. } => Ok(()),
             AttachedReconciliation::LiveRootUnverified(error) => Err(error),
@@ -2078,15 +2468,52 @@ impl Supervisor {
             Ok(inventory) => inventory,
             Err(error) => return Ok(Err(error)),
         };
-        let mut active = Vec::new();
+        let mut active = self
+            .sessions
+            .read()
+            .map_err(|_| anyhow!("session registry poisoned"))?
+            .iter()
+            .filter(|(_, entry)| entry.attached().is_none())
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
         for handle in self.handles()? {
             if handle.process.native_start_marker.is_empty() {
                 active.push(handle.session_id.clone());
                 continue;
             }
             self.observe_members(&handle, &inventory)?;
-            if !self.remaining_members(&handle, &inventory)?.is_empty() {
+            if !handle.reader.eof.load(Ordering::Acquire)
+                || !self.remaining_members(&handle, &inventory)?.is_empty()
+                || !self
+                    .session_capture_settled(&handle, &serde_json::to_string(&handle.process)?)?
+            {
                 active.push(handle.session_id.clone());
+            }
+        }
+        // A service restart loses handles, but cannot erase a known open terminal
+        // or prove that a spent launch without a leader never started.
+        let detached = {
+            let db = self.store.lock()?;
+            let mut statement = db.prepare(
+                "SELECT id FROM sessions WHERE status IN ('launch_reserved','running','interrupt_requested','recovery_required')
+                   AND launch_state IN ('spawning','started','delivery_unknown','provider_nondelivery_cleanup_unknown')
+                 UNION SELECT o.entity_id FROM audit_events o JOIN sessions s ON s.id=o.entity_id
+                   WHERE o.entity_kind='session' AND o.event_code='session.terminal.unresolved'
+                     AND json_extract(o.detail_json,'$.transcript_epoch')=s.transcript_epoch
+                     AND NOT EXISTS(SELECT 1 FROM audit_events c WHERE c.entity_id=o.entity_id
+                       AND c.event_code='session.terminal.closed' AND c.rowid>o.rowid
+                       AND c.detail_json=o.detail_json)",
+            )?;
+            let ids = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids
+        };
+        for id in detached {
+            if !active.contains(&id)
+                && crate::recovery::verify_session_quiescent(&self.store, &id).is_err()
+            {
+                active.push(id);
             }
         }
         Ok(Ok(active))
@@ -2119,9 +2546,11 @@ impl Supervisor {
     /// Sessions this boot holds handles for, read without process inventory.
     pub(crate) fn attached_session_ids(&self) -> Result<Vec<String>> {
         let mut sessions = self
-            .handles()?
-            .iter()
-            .map(|handle| handle.session_id.clone())
+            .sessions
+            .read()
+            .map_err(|_| anyhow!("session registry poisoned"))?
+            .keys()
+            .cloned()
             .collect::<Vec<_>>();
         sessions.sort();
         Ok(sessions)
@@ -2132,6 +2561,14 @@ impl Supervisor {
         let mut unavailable = None;
         let mut inventory_observed = false;
         let mut observed = Vec::new();
+        self.sessions
+            .write()
+            .map_err(|_| anyhow!("session registry poisoned"))?
+            .retain(|_, entry| match entry {
+                SessionEntry::Attached(_) => true,
+                SessionEntry::Wrapper(child) => !matches!(child.try_wait(), Ok(Some(_))),
+                SessionEntry::Helper(child) => !matches!(child.try_wait(), Ok(Some(_))),
+            });
         for handle in self.handles()? {
             let exit = handle
                 .child
@@ -2150,6 +2587,15 @@ impl Supervisor {
                 continue;
             }
             let child_exit = child_exit?;
+            if !handle.reader_pending.load(Ordering::Acquire)
+                && !handle.reader.eof.load(Ordering::Acquire)
+            {
+                let _boundary = handle
+                    .io_boundary
+                    .lock()
+                    .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
+                self.terminal_closed_locked(&handle, None)?;
+            }
             let inventory = match pass_inventory
                 .get_or_insert_with(|| self.process_inventory(Stage::ReconcileInventory))
             {
@@ -2158,6 +2604,7 @@ impl Supervisor {
                     let error: anyhow::Error =
                         ProcessInventoryUnavailable(anyhow!("{error:#}")).into();
                     let Some(status) = child_exit.as_ref() else {
+                        self.reconcile_interrupt_deadlines()?;
                         return Ok(AttachedReconciliation::LiveRootUnverified(error));
                     };
                     if !service_stop_is_settling(
@@ -2181,42 +2628,20 @@ impl Supervisor {
             inventory_observed = true;
             self.observe_members(&handle, inventory)?;
             if let Some(status) = child_exit {
-                let remaining = self.remaining_members(&handle, inventory)?;
+                let (remaining, members) = self.member_evidence(&handle, inventory)?;
                 if remaining.is_empty() {
+                    let absent_at = Instant::now();
                     let _boundary = handle
                         .io_boundary
                         .lock()
                         .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
-                    let process_json = serde_json::to_string(&handle.process)?;
-                    let output_tail = (!status.success())
-                        .then(|| {
-                            transcript::recent_output_summary(
-                                &self.transcripts_root,
-                                &handle.session_id,
-                                &handle.transcript_epoch,
-                                2048,
-                            )
-                            .ok()
-                            .flatten()
-                        })
-                        .flatten();
-                    let exit = serde_json::json!({
-                        "status": format!("{status:?}"), "observed_at": Utc::now().to_rfc3339(),
-                        "success": status.success(), "code": status.exit_code(),
-                        "output_tail": output_tail,
-                        "structured_result_required": true, "process_group_quiescent": true
-                    });
-                    self.store.update_session_observed_exit(
-                        &handle.session_id,
-                        &handle.transcript_epoch,
-                        &process_json,
-                        &exit.to_string(),
+                    self.settle_attached_exit_locked(
+                        &handle,
+                        &status,
+                        absent_at,
+                        &members,
+                        "supervisor",
                     )?;
-                    if !handle.reader_pending.load(Ordering::Acquire)
-                        && self.session_capture_settled(&handle, &process_json)?
-                    {
-                        self.remove_settled_handle(&handle)?;
-                    }
                 } else if service_stop_is_settling(
                     *handle
                         .first_stop_requested_at
@@ -2243,26 +2668,110 @@ impl Supervisor {
         })
     }
 
+    fn terminal_closed_locked(
+        &self,
+        handle: &SessionHandle,
+        absent_at: Option<Instant>,
+    ) -> Result<bool> {
+        let eof = handle.reader.eof.load(Ordering::Acquire);
+        if let Some(instant) = absent_at {
+            let _ = handle.reader.root_exit.set(instant);
+        }
+        if !eof && handle.reader_pending.load(Ordering::Acquire) {
+            let (Some(now), Some(first)) = (absent_at, handle.reader.root_exit.get()) else {
+                return Ok(false);
+            };
+            if now.saturating_duration_since(*first) < SERVICE_STOP_SETTLING_GRACE {
+                return Ok(false);
+            }
+        }
+        let process = serde_json::to_string(&handle.process)?;
+        let failed = handle.reader.failed.load(Ordering::Acquire);
+        if !self.store.record_terminal_observation(
+            &handle.session_id,
+            &handle.owner,
+            &handle.transcript_epoch,
+            &process,
+            &handle.group_leader,
+            eof,
+            failed,
+        )? || !eof
+        {
+            return Ok(false);
+        }
+        // EOF can precede publication of process_identity_json. Retry only this
+        // invocation's persistence, with the final tail, never the stream read.
+        if !failed {
+            let tail = transcript::recent_output_summary(
+                &self.transcripts_root,
+                &handle.session_id,
+                &handle.transcript_epoch,
+                2048,
+            )
+            .ok()
+            .flatten();
+            self.store.mark_capture_complete(
+                &handle.session_id,
+                &handle.transcript_epoch,
+                &process,
+                tail.as_deref(),
+            )?;
+        }
+        Ok(true)
+    }
+
     fn mark_attached_exit_ambiguous(&self, handle: &SessionHandle, reason: &str) -> Result<()> {
-        let session = self.store.session_json(&handle.session_id)?;
-        if !matches!(
-            session["status"].as_str(),
-            Some("exited" | "recovery_required")
-        ) {
-            self.store
-                .mark_session_delivery_ambiguous(&handle.session_id, reason)?;
+        if self.store.lock()?.query_row(
+            "SELECT status IN ('running','interrupt_requested') FROM sessions WHERE id=?1",
+            [&handle.session_id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            self.store.hold_invocation(
+                &handle.session_id,
+                &handle.owner,
+                &handle.transcript_epoch,
+                &serde_json::to_string(&handle.process)?,
+                &handle.group_leader,
+                reason,
+            )?;
         }
         Ok(())
     }
 
-    fn remove_settled_handle(&self, handle: &Arc<SessionHandle>) -> Result<()> {
+    pub(crate) fn hold_started_invocation(
+        &self,
+        session: &str,
+        epoch: &str,
+        process: &ProcessIdentity,
+        reason: &str,
+    ) -> Result<()> {
+        let handle = self.handle(session)?;
+        if handle.transcript_epoch != epoch || handle.process != *process {
+            bail!("The agent changed after launch. Refresh Watch.")
+        }
+        self.store.hold_invocation(
+            session,
+            &handle.owner,
+            epoch,
+            &serde_json::to_string(process)?,
+            &handle.group_leader,
+            reason,
+        )?;
+        if let Err(error) = self.interrupt_handle_once(&handle) {
+            tracing::warn!(session_id = %session, %error, "Stop after launch was not confirmed");
+        }
+        Ok(())
+    }
+
+    fn remove_settled_handle(&self, handle: &SessionHandle) -> Result<()> {
         let mut sessions = self
             .sessions
             .write()
             .map_err(|_| anyhow!("Supervisor session map unavailable"))?;
         if !sessions
             .get(&handle.session_id)
-            .is_some_and(|current| Arc::ptr_eq(current, handle))
+            .and_then(SessionEntry::attached)
+            .is_some_and(|current| std::ptr::eq(current.as_ref(), handle))
         {
             return Ok(());
         }
@@ -2284,8 +2793,64 @@ impl Supervisor {
 
     fn reconcile_interrupt_deadlines(&self) -> Result<()> {
         for receipt in self.store.interrupt_deadline_candidates()? {
-            let attached = self.attached_handle(&receipt.session_id)?;
-            if let Some(handle) = attached {
+            if let Some(handle) = self.attached_handle(&receipt.session_id)? {
+                let exact = handle.owner.is_role_generation(&receipt.generation_id)
+                    && handle.transcript_epoch == receipt.transcript_epoch
+                    && serde_json::to_string(&handle.process)? == receipt.process_identity_json;
+                if !exact {
+                    self.store.mark_interrupt_deadline_recovery(
+                        &receipt,
+                        &serde_json::json!({"source":"attachment_changed"}),
+                        false,
+                    )?;
+                    continue;
+                }
+                // The leader may have exited since this pass polled the children.
+                // Start the reader clock here only on a fresh empty membership.
+                let exit = handle
+                    .child
+                    .lock()
+                    .map_err(|_| anyhow!("provider child lock poisoned"))?
+                    .try_wait()?;
+                if let Some(status) = exit {
+                    let Ok(inventory) = self.process_inventory(Stage::ReconcileInventory) else {
+                        self.store.mark_interrupt_deadline_recovery(
+                            &receipt,
+                            &serde_json::json!({"source":"inventory_unavailable"}),
+                            false,
+                        )?;
+                        continue;
+                    };
+                    self.observe_members(&handle, &inventory)?;
+                    let (remaining, members) = self.member_evidence(&handle, &inventory)?;
+                    if remaining.is_empty() {
+                        let absent_at = Instant::now();
+                        let _boundary = handle
+                            .io_boundary
+                            .lock()
+                            .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
+                        let settled = self.settle_attached_exit_locked(
+                            &handle,
+                            &status,
+                            absent_at,
+                            &members,
+                            "stop_deadline",
+                        )?;
+                        if !settled
+                            && crate::store::unresolved_terminal(
+                                &*self.store.lock()?,
+                                &handle.session_id,
+                            )?
+                        {
+                            self.store.mark_interrupt_deadline_recovery(
+                                &receipt,
+                                &serde_json::json!({"source":"terminal_unresolved"}),
+                                false,
+                            )?;
+                        }
+                        continue;
+                    }
+                }
                 if self.verify_process(&handle).is_ok() {
                     self.store.mark_interrupt_deadline_recovery(
                         &receipt,
@@ -2297,9 +2862,16 @@ impl Supervisor {
                         }),
                         true,
                     )?;
-                    continue;
+                } else {
+                    self.store.mark_interrupt_deadline_recovery(
+                        &receipt,
+                        &serde_json::json!({"source":"attached_exit_unconfirmed"}),
+                        false,
+                    )?;
                 }
+                continue;
             }
+
             match crate::recovery::observe_session_processes(&self.store, &receipt.session_id)? {
                 crate::recovery::SessionProcessObservation::Quiescent(observation) => {
                     self.store.update_session_exit(
@@ -2307,7 +2879,6 @@ impl Supervisor {
                         &receipt.transcript_epoch,
                         &receipt.process_identity_json,
                         &serde_json::json!({
-                            "success":true,
                             "process_group_quiescent":true,
                             "source":"graceful_stop_deadline_reconciliation",
                             "verification":observation,
@@ -2371,8 +2942,16 @@ impl Supervisor {
             };
             self.observe_members(&handle, &inventory)?;
             if let Some(status) = child_exit {
-                let remaining = self.remaining_members(&handle, &inventory)?;
+                let (remaining, members) = self.member_evidence(&handle, &inventory)?;
                 if remaining.is_empty() {
+                    let absent_at = Instant::now();
+                    let _boundary = handle
+                        .io_boundary
+                        .lock()
+                        .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
+                    if !self.terminal_closed_locked(&handle, Some(absent_at))? {
+                        return Ok(SetupRetainedFirstTurnStopTimeoutOutcome::Stale);
+                    }
                     let observation = serde_json::json!({
                         "source":"attached_child_exit",
                         "status":format!("{status:?}"),
@@ -2381,10 +2960,12 @@ impl Supervisor {
                         "remaining_exact_members":0
                     });
                     return Ok(
-                        if self
-                            .store
-                            .mark_setup_retained_first_turn_stop_quiescent(receipt, &observation)?
-                        {
+                        if self.store.mark_setup_retained_first_turn_stop_quiescent(
+                            receipt,
+                            &observation,
+                            Some(&members),
+                        )? {
+                            self.remove_settled_handle(&handle)?;
                             SetupRetainedFirstTurnStopTimeoutOutcome::Quiescent
                         } else {
                             SetupRetainedFirstTurnStopTimeoutOutcome::Stale
@@ -2412,34 +2993,36 @@ impl Supervisor {
                     },
                 );
             }
-            if self.verify_process(&handle).is_ok() {
-                let observation = serde_json::json!({
+            let live = self.verify_process(&handle).is_ok();
+            let observation = if live {
+                serde_json::json!({
                     "source":"attached_child_exact_process_live",
                     "pid":handle.process.pid,
                     "process_group_id":handle.process.process_group_id,
                     "native_start_marker":handle.process.native_start_marker
-                });
-                return Ok(
-                    if self.store.mark_setup_retained_first_turn_stop_timed_out(
-                        receipt,
-                        &observation,
-                        true,
-                    )? {
-                        SetupRetainedFirstTurnStopTimeoutOutcome::TimedOut
-                    } else {
-                        SetupRetainedFirstTurnStopTimeoutOutcome::Stale
-                    },
-                );
-            }
-            // The process may have exited between try_wait and identity
-            // verification. Fall through to a fresh durable OS observation.
+                })
+            } else {
+                serde_json::json!({"source":"attached_exit_unconfirmed"})
+            };
+            return Ok(
+                if self.store.mark_setup_retained_first_turn_stop_timed_out(
+                    receipt,
+                    &observation,
+                    live,
+                )? {
+                    SetupRetainedFirstTurnStopTimeoutOutcome::TimedOut
+                } else {
+                    SetupRetainedFirstTurnStopTimeoutOutcome::Stale
+                },
+            );
         }
         match crate::recovery::observe_session_processes(&self.store, &receipt.session_id)? {
             crate::recovery::SessionProcessObservation::Quiescent(observation) => Ok(
-                if self
-                    .store
-                    .mark_setup_retained_first_turn_stop_quiescent(receipt, &observation)?
-                {
+                if self.store.mark_setup_retained_first_turn_stop_quiescent(
+                    receipt,
+                    &observation,
+                    None,
+                )? {
                     SetupRetainedFirstTurnStopTimeoutOutcome::Quiescent
                 } else {
                     SetupRetainedFirstTurnStopTimeoutOutcome::Stale
@@ -2658,7 +3241,22 @@ impl Supervisor {
                     .map_err(|_| anyhow!("session I/O boundary poisoned"))
             })
             .transpose()?;
-        let mut access = self.store.attachment_transcript_access(binding)?;
+        let mut access = match self.store.attachment_transcript_access(binding) {
+            Ok(access) => access,
+            Err(error) => {
+                let Some(handle) = handle
+                    .as_ref()
+                    .filter(|h| attachment_matches_handle(binding, h))
+                else {
+                    return Err(error);
+                };
+                self.reconcile_attachment_exit_locked(handle)?;
+                if handle.reader.root_exit.get().is_none() {
+                    return Err(error);
+                }
+                self.store.draining_transcript_access(binding)?
+            }
+        };
         // An established connection may read its exact completed binding
         // after retirement. Live and draining access still need the handle.
         if let Some(handle) = &handle {
@@ -2679,16 +3277,14 @@ impl Supervisor {
                 .as_ref()
                 .context("live terminal attachment is unavailable")?;
             if let Err(live_error) = self.verify_process(handle) {
-                for attempt in 0..5 {
-                    self.reconcile_attachment_exit_locked(handle)?;
-                    access = self.store.attachment_transcript_access(binding)?;
-                    if !matches!(access, crate::store::AttachmentTranscriptAccess::Live) {
-                        break;
-                    }
-                    if attempt < 4 {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
+                self.reconcile_attachment_exit_locked(handle)?;
+                access = self.store.attachment_transcript_access(binding)?;
+                if handle.reader.root_exit.get().is_some()
+                    && matches!(access, crate::store::AttachmentTranscriptAccess::Live)
+                {
+                    access = crate::store::AttachmentTranscriptAccess::CaptureDraining;
                 }
+
                 if matches!(access, crate::store::AttachmentTranscriptAccess::Live) {
                     return Err(live_error);
                 }
@@ -3059,16 +3655,13 @@ impl Supervisor {
         {
             return Ok(false);
         }
-        self.verify_process(&handle)?;
+        let target = self.attached_stop_target(&handle)?;
         if !reserve(&self.store)? {
             return Ok(false);
         }
-        // Reservation is one-shot even if signal delivery becomes uncertain.
-        *first_stop = Some(std::time::Instant::now());
-        if unsafe { libc::kill(-handle.process.process_group_id, libc::SIGINT) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("stop verified completed provider turn");
-        }
+        *first_stop = Some(Instant::now());
+        self.signal_reserved(&handle, target)?;
+
         Ok(true)
     }
 
@@ -3106,28 +3699,65 @@ impl Supervisor {
 
     fn interrupt_handle_once(&self, handle: &SessionHandle) -> Result<InterruptOutcome> {
         let interrupt = Stage::SessionInterrupt.start();
-        let session_id = &handle.session_id;
+        let result = self.reserve_and_signal_interrupt(handle);
+        interrupt.finish(match &result {
+            Ok(InterruptOutcome::Requested) => Outcome::Ok,
+            Ok(InterruptOutcome::AlreadyRequested) => Outcome::Repeated,
+            Err(error) if error.is::<GroupSignalFailed>() => Outcome::SignalFailed,
+            Ok(InterruptOutcome::Stale) | Err(_) => Outcome::Refused,
+        });
+        result
+    }
+
+    fn reserve_and_signal_interrupt(&self, handle: &SessionHandle) -> Result<InterruptOutcome> {
         let mut first_stop = handle
             .first_stop_requested_at
             .lock()
             .map_err(|_| anyhow!("session stop-state lock poisoned"))?;
         if first_stop.is_some() {
-            interrupt.finish(Outcome::Repeated);
             return Ok(InterruptOutcome::AlreadyRequested);
         }
-        self.verify_process(handle)?;
-        self.store.mark_interrupt_requested(session_id)?;
-        if unsafe { libc::kill(-handle.process.process_group_id, libc::SIGINT) } != 0 {
-            let error = std::io::Error::last_os_error();
-            interrupt.finish(Outcome::SignalFailed);
-            return Err(error).context("signal verified provider process group");
+        let mut target = self.attached_stop_target(handle)?;
+        if target.requested_at.is_some() {
+            return Ok(InterruptOutcome::AlreadyRequested);
         }
-        // A failed kernel delivery is not an interrupt receipt. Leave the
-        // marker clear so the setup-manager retry path can re-verify this
-        // exact handle before it makes one explicit new signal attempt.
-        *first_stop = Some(std::time::Instant::now());
-        interrupt.finish(Outcome::Ok);
+        self.reserve_interrupt(&mut target)?;
+        *first_stop = Some(Instant::now());
+        self.signal_reserved(handle, target)?;
         Ok(InterruptOutcome::Requested)
+    }
+
+    fn reserve_interrupt(&self, target: &mut StopTarget) -> Result<()> {
+        let mut db = self.store.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        target.recheck(&tx)?;
+        let now = Utc::now().to_rfc3339();
+        Store::mark_interrupt_requested_in(&tx, &target.session, &now)?;
+        tx.commit()?;
+        target.requested_at.get_or_insert(now);
+        Ok(())
+    }
+
+    fn attached_stop_target(&self, handle: &SessionHandle) -> Result<StopTarget> {
+        let target = StopTarget::read(&*self.store.lock()?, &handle.session_id)?;
+        if !target.matches(handle) {
+            bail!("The attached agent changed. Refresh Watch.")
+        }
+        self.verify_process(handle)?;
+        Ok(target)
+    }
+
+    fn signal_reserved(&self, handle: &SessionHandle, mut target: StopTarget) -> Result<()> {
+        if target.requested_at.is_none() {
+            target.requested_at = self.store.lock()?.query_row(
+                "SELECT interrupt_requested_at FROM sessions WHERE id=?1 AND status='interrupt_requested'",
+                [&target.session], |r| r.get(0),
+            )?;
+        }
+        if target.requested_at.is_none() {
+            bail!("The Stop reservation is missing.")
+        }
+        self.signal_target(&target, Some(handle), libc::SIGINT, None)
     }
 
     pub(crate) fn stop_failed_session(
@@ -3178,7 +3808,7 @@ impl Supervisor {
         {
             bail!("The managed session changed. Refresh before choosing how to continue.")
         }
-        self.verify_process(&handle)?;
+        let mut target = self.attached_stop_target(&handle)?;
         let (mut result, reserved) = self.store.reserve_failed_session_stop(command)?;
         if !reserved {
             return Ok(result);
@@ -3190,12 +3820,11 @@ impl Supervisor {
         } else {
             // A durable reservation is never replayed into another signal, even if delivery is uncertain.
             *first_stop = Some(std::time::Instant::now());
-            let delivered = self.verify_process(&handle).and_then(|()| {
-                if unsafe { libc::kill(-handle.process.process_group_id, libc::SIGINT) } != 0 {
-                    return Err(std::io::Error::last_os_error()).context("signal failed session");
-                }
-                Ok(())
-            });
+            target.version = result.version;
+            target.reservation =
+                Some(serde_json::json!([command.operation_id(), request_hash]).to_string());
+            let delivered = self.signal_reserved(&handle, target);
+
             match delivered {
                 Ok(()) => {
                     result.state = "stop_requested".into();
@@ -3220,33 +3849,37 @@ impl Supervisor {
         Ok(result)
     }
 
-    pub(crate) fn retry_graceful_stop_exact(&self, session_id: &str) -> Result<()> {
-        self.store.mark_interrupt_requested(session_id)?;
-        if let Ok(handle) = self.handle(session_id) {
-            self.verify_process(&handle)?;
-            if unsafe { libc::kill(-handle.process.process_group_id, libc::SIGINT) } == 0 {
-                return Ok(());
-            }
-            let error = std::io::Error::last_os_error();
-            self.store.mark_session_delivery_ambiguous(
-                session_id,
-                &format!("user-authorized graceful-stop retry delivery failed: {error}"),
-            )?;
-            return Err(error).context("retry signal verified provider process group");
-        }
-        self.signal_recorded_exact_process(session_id, libc::SIGINT)
+    pub(crate) fn deliver_recovery_stop(&self, target: &StopTarget, force: bool) -> Result<()> {
+        target.require_recovery(&*self.store.lock()?)?;
+        let handle = self.attached_handle(&target.session)?;
+        let signal = if force { libc::SIGKILL } else { libc::SIGINT };
+        self.signal_target(target, handle.as_deref(), signal, None)
     }
 
     pub(crate) fn signal_schedule_stop(
         &self,
-        binding: &crate::domain::ScheduleStopBinding,
+        scheduled: &crate::domain::ScheduleNativeStopTarget,
         force: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let binding = &scheduled.binding;
         if binding.process.is_none() {
             let mut connection = self.store.lock()?;
             let tx =
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if !crate::recipes::schedule_stop_is_current_in(&tx, binding)? {
+            if !crate::recipes::schedule_stop_is_current_in(&tx, binding)?
+                || !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM recipe_schedule_stop_targets WHERE id=?1
+                 AND occurrence_id=?2 AND session_id=?3 AND transcript_epoch=?4
+                 AND status!='quiescent' AND restore_invalidated_at IS NULL)",
+                    rusqlite::params![
+                        scheduled.id,
+                        binding.occurrence_id,
+                        binding.session_id,
+                        binding.transcript_epoch
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
                 bail!("Scheduled stop target changed before cancellation")
             }
             let cancelled = tx.execute(
@@ -3264,99 +3897,96 @@ impl Supervisor {
                 [&binding.role_generation_id],
             )?;
             tx.commit()?;
-            return Ok(());
+            return Ok(true);
         }
-        // Keep registry replacement and turn I/O outside the identity-check/signal interval.
-        let sessions = self
-            .sessions
-            .read()
-            .map_err(|_| anyhow!("session registry poisoned"))?;
-        let Some(handle) = sessions.get(&binding.session_id) else {
-            let process = binding
-                .process
-                .as_ref()
-                .ok_or_else(|| anyhow!("Scheduled process identity is unknown"))?;
-            {
-                let mut connection = self.store.lock()?;
-                let tx = connection
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                if !crate::recipes::schedule_stop_is_current_in(&tx, binding)? {
-                    bail!("Recorded scheduled stop target changed")
-                }
-                if !force {
-                    let changed = tx.execute(
-                        "UPDATE sessions SET interrupt_requested_at=?1
-                        WHERE id=?2 AND transcript_epoch=?3 AND interrupt_requested_at IS NULL",
-                        rusqlite::params![
-                            Utc::now().to_rfc3339(),
-                            binding.session_id,
-                            binding.transcript_epoch
-                        ],
-                    )?;
-                    if changed == 0 {
-                        return Ok(());
-                    }
-                }
-                tx.commit()?;
-            }
-            let connection = self.store.lock()?;
-            if !crate::recipes::schedule_stop_is_current_in(&connection, binding)? {
-                bail!("Recorded scheduled target changed immediately before signal")
-            }
-            if !same_process_start(
-                &start_marker_for(process.pid, Stage::SessionPid)?,
-                &process.native_start_marker,
-            ) || unsafe { libc::getpgid(process.pid as libc::pid_t) } != process.process_group_id
-            {
-                bail!("Recorded scheduled process start identity or group changed")
-            }
-            let signal = if force { libc::SIGKILL } else { libc::SIGINT };
-            if unsafe { libc::kill(-process.process_group_id, signal) } != 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("signal recorded exact scheduled invocation");
-            }
-            return Ok(());
-        };
+        let handle = self.attached_handle(&binding.session_id)?;
         let _boundary = handle
-            .io_boundary
-            .lock()
-            .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
+            .as_ref()
+            .map(|handle| {
+                handle
+                    .io_boundary
+                    .lock()
+                    .map_err(|_| anyhow!("session I/O boundary poisoned"))
+            })
+            .transpose()?;
         let mut first_stop = handle
-            .first_stop_requested_at
-            .lock()
-            .map_err(|_| anyhow!("session stop state poisoned"))?;
-        let connection = self.store.lock()?;
-        let current = crate::recipes::schedule_stop_is_current_in(&connection, binding)?;
-        if !binding.matches_process(&handle.owner, &handle.transcript_epoch, &handle.process)
-            || !current
+            .as_ref()
+            .map(|handle| {
+                handle
+                    .first_stop_requested_at
+                    .lock()
+                    .map_err(|_| anyhow!("session stop state poisoned"))
+            })
+            .transpose()?;
+        let mut db = self.store.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut target = StopTarget::read(&tx, &binding.session_id)?;
+        if !crate::recipes::schedule_stop_is_current_in(&tx, binding)?
+            || !binding.matches_process(&target.owner, &target.epoch, &target.process)
+            || handle
+                .as_ref()
+                .is_some_and(|handle| !target.matches(handle))
         {
-            bail!("Scheduled stop binding no longer matches the exact attached invocation")
+            bail!("Scheduled stop target changed.")
         }
-        if !force && first_stop.is_some() {
-            return Ok(());
+        let reservation = uuid::Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        // A scheduler pass can recur after a lost reply. Graceful and forced
+        // delivery each spend their own authorization once for this target.
+        let reserved = tx.execute(
+            "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+             SELECT ?1,?1,'service','session.schedule_stop.reserved','session',t.session_id,
+               json_object('target',t.id,'force',?2,'requested_at',f.stop_requested_at),?3
+             FROM recipe_schedule_stop_targets t JOIN recipe_schedule_fires f ON f.id=t.occurrence_id
+             WHERE t.id=?4 AND t.occurrence_id=?5 AND t.session_id=?6 AND t.transcript_epoch=?7
+               AND t.status!='quiescent' AND t.restore_invalidated_at IS NULL
+               AND NOT EXISTS(SELECT 1 FROM audit_events e WHERE e.entity_kind='session'
+                 AND e.entity_id=t.session_id AND e.event_code='session.schedule_stop.reserved'
+                 AND json_extract(e.detail_json,'$.target')=t.id AND json_extract(e.detail_json,'$.force')=?2)",
+            rusqlite::params![reservation, force, now, scheduled.id, binding.occurrence_id,
+                binding.session_id, binding.transcript_epoch],
+        )?;
+        if reserved != 1 {
+            return Ok(false);
         }
-        self.verify_process(handle)?;
         if !force {
-            *first_stop = Some(std::time::Instant::now());
+            if target.requested_at.is_some()
+                || first_stop.as_ref().is_some_and(|stop| stop.is_some())
+            {
+                return Ok(false);
+            }
+            if tx.execute(
+                "UPDATE sessions SET interrupt_requested_at=?1 WHERE id=?2
+                 AND transcript_epoch=?3 AND interrupt_requested_at IS NULL",
+                rusqlite::params![now, binding.session_id, binding.transcript_epoch],
+            )? != 1
+            {
+                bail!("Scheduled Stop was already reserved.")
+            }
+            target.requested_at = Some(now);
+        }
+        tx.commit()?;
+        drop(db);
+        if !force {
+            if let Some(stop) = first_stop.as_mut() {
+                **stop = Some(Instant::now());
+            }
         }
         let signal = if force { libc::SIGKILL } else { libc::SIGINT };
-        if unsafe { libc::kill(-handle.process.process_group_id, signal) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("signal exact scheduled invocation");
-        }
-        Ok(())
+        self.signal_target(
+            &target,
+            handle.as_deref(),
+            signal,
+            Some((scheduled, &reservation)),
+        )?;
+        Ok(true)
     }
 
+    #[cfg(test)]
     pub(crate) fn force_stop_exact_managed_process(&self, session_id: &str) -> Result<()> {
-        if let Ok(handle) = self.handle(session_id) {
-            self.verify_process(&handle)?;
-            if unsafe { libc::kill(-handle.process.process_group_id, libc::SIGKILL) } == 0 {
-                return Ok(());
-            }
-            return Err(std::io::Error::last_os_error())
-                .context("force stop verified provider process group");
-        }
-        self.signal_recorded_exact_process(session_id, libc::SIGKILL)
+        let handle = self.handle(session_id)?;
+        let target = self.attached_stop_target(&handle)?;
+        self.signal_target(&target, Some(&handle), libc::SIGKILL, None)
     }
 
     pub(crate) fn end_stop_target(
@@ -3397,95 +4027,172 @@ impl Supervisor {
         Ok((process, anchor))
     }
 
-    pub(crate) fn recover_end_stop(
+    fn signal_target(
         &self,
-        session: &str,
-        generation: &str,
-        epoch: &str,
-        expected: &serde_json::Value,
-        force: bool,
+        target: &StopTarget,
+        attached: Option<&SessionHandle>,
+        signal: libc::c_int,
+        schedule: Option<(&crate::domain::ScheduleNativeStopTarget, &str)>,
     ) -> Result<()> {
+        let generation = StopGeneration::observe(target)?;
         let boot = system_boot_identity()?;
-        let handles = self
+        let inventory = self.process_inventory(Stage::SessionInventory)?;
+        let leader = &target.leader;
+        let process = &target.process;
+        self.select_stop_group(target, attached, &boot, &inventory)?;
+        if !same_process_start(
+            &start_marker_for(process.pid, Stage::SessionPid)?,
+            &process.native_start_marker,
+        ) || !same_process_start(
+            &start_marker_for(leader.pid, Stage::SessionPid)?,
+            &leader.native_start_marker,
+        ) {
+            bail!("The recorded process generation changed before Stop.")
+        }
+        let sessions = self
             .sessions
             .read()
             .map_err(|_| anyhow!("session registry poisoned"))?;
-        let (process, anchor) =
-            Self::end_stop_target(&*self.store.lock()?, session, generation, epoch, expected)?;
-        if boot != anchor.boot_identity {
-            bail!("The End stop target belongs to a different boot.")
-        }
-        if let Some(handle) = handles.get(session) {
-            if !handle.owner.is_role_generation(generation)
-                || handle.transcript_epoch != epoch
-                || serde_json::to_value(&handle.process)? != *expected
-                || handle.group_leader != anchor
+        let mut child = match (sessions.get(&target.session), attached) {
+            (Some(SessionEntry::Attached(current)), Some(handle))
+                if std::ptr::eq(current.as_ref(), handle) && target.matches(handle) =>
             {
-                bail!("The current agent no longer matches the reviewed invocation.")
+                Some(
+                    handle
+                        .child
+                        .lock()
+                        .map_err(|_| anyhow!("provider child lock poisoned"))?,
+                )
+            }
+            (None, None) => None,
+            _ => bail!("The terminal attachment changed before Stop."),
+        };
+        if let Some(child) = &mut child {
+            if child.process_id() != Some(leader.pid) || child.try_wait()?.is_some() {
+                bail!("The attached leader is no longer active.")
             }
         }
-        Self::signal_exact_process(&process, if force { libc::SIGKILL } else { libc::SIGINT })
-    }
-
-    fn signal_recorded_exact_process(&self, session_id: &str, signal: libc::c_int) -> Result<()> {
-        let record = self.store.session_json(session_id)?;
-        let process: ProcessIdentity = serde_json::from_value(
-            record
-                .get("process_identity")
-                .cloned()
-                .ok_or_else(|| anyhow!("session has no durable managed process identity"))?,
-        )
-        .context("parse durable managed process identity")?;
-        Self::signal_exact_process(&process, signal)
-    }
-
-    fn signal_exact_process(process: &ProcessIdentity, signal: libc::c_int) -> Result<()> {
-        let observed = start_marker_for(process.pid, Stage::SessionPid)?;
-        if !same_process_start(&observed, &process.native_start_marker) {
-            bail!(
-                "PID {} no longer matches the durable managed process start identity",
-                process.pid
-            )
+        let mut connection = self.store.lock()?;
+        let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        target.recheck(&db)?;
+        if target.recovery.is_some() {
+            target.require_recovery(&db)?;
         }
-        let group = unsafe { libc::getpgid(process.pid as libc::pid_t) };
-        if group != process.process_group_id {
-            bail!(
-                "PID {} no longer belongs to the durable managed process group",
-                process.pid
-            )
+        if let Some((scheduled, reservation)) = schedule {
+            if !crate::recipes::schedule_stop_is_current_in(&db, &scheduled.binding)?
+                || !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM audit_events e JOIN recipe_schedule_stop_targets t
+                   ON t.id=json_extract(e.detail_json,'$.target') AND t.session_id=e.entity_id
+                 JOIN recipe_schedule_fires f ON f.id=t.occurrence_id
+                 WHERE e.id=?1 AND t.id=?2 AND t.status!='quiescent'
+                   AND json_extract(e.detail_json,'$.requested_at')=f.stop_requested_at
+                   AND json_extract(e.detail_json,'$.force')=?3)",
+                    rusqlite::params![reservation, scheduled.id, signal == libc::SIGKILL],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                bail!("Scheduled stop target changed before delivery.")
+            }
         }
-        if unsafe { libc::kill(-process.process_group_id, signal) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("signal durable exact managed process group");
+        // Store contention can outlive a detached leader. Only direct kernel
+        // observations belong between writer admission and the signal.
+        let group = leader.process_group_id;
+        if unsafe { libc::getpgid(process.pid as libc::pid_t) } != group
+            || unsafe { libc::getpgid(leader.pid as libc::pid_t) } != group
+        {
+            bail!("The recorded process group changed before Stop.")
+        }
+        generation.require_unchanged(&StopGeneration::observe(target)?)?;
+        if unsafe { libc::killpg(group, signal) } != 0 {
+            return Err(std::io::Error::last_os_error()).context(GroupSignalFailed);
         }
         Ok(())
     }
 
-    pub(crate) fn retry_setup_manager_interrupt_once(
+    fn select_stop_group(
+        &self,
+        target: &StopTarget,
+        attached: Option<&SessionHandle>,
+        boot: &str,
+        inventory: &[ProcessInfo],
+    ) -> Result<()> {
+        let leader = &target.leader;
+        let process = &target.process;
+        if boot != leader.boot_identity {
+            bail!("The recorded process generation changed before Stop.")
+        }
+        // Refusing the signal must not lose a member that this inventory saw first.
+        self.retain_stop_members(target, attached, inventory)?;
+        if !inventory.iter().any(|row| {
+            row.pid == leader.pid
+                && row.pgid == leader.process_group_id
+                && same_process_start(&row.start, &leader.native_start_marker)
+        }) || !inventory.iter().any(|row| {
+            row.pid == process.pid
+                && row.pgid == leader.process_group_id
+                && (process.pid == leader.pid || row.ppid == leader.pid)
+                && same_process_start(&row.start, &process.native_start_marker)
+        }) {
+            bail!("The recorded process generation changed before Stop.")
+        }
+        Ok(())
+    }
+
+    fn retain_stop_members(
+        &self,
+        target: &StopTarget,
+        attached: Option<&SessionHandle>,
+        inventory: &[ProcessInfo],
+    ) -> Result<()> {
+        if let Some(handle) = attached {
+            if !target.matches(handle) {
+                bail!("The terminal attachment changed before Stop.")
+            }
+            return self.observe_members(handle, inventory);
+        }
+        let recorded = self.store.session_members(
+            &target.session,
+            &target.epoch,
+            &serde_json::to_string(&target.process)?,
+        )?;
+        self.retain_owned_members(
+            &target.session,
+            &target.epoch,
+            &target.process,
+            &target.leader,
+            &recorded,
+            inventory,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn interrupt_setup_manager(
         &self,
         session_id: &str,
+        reviewed: Option<StopTarget>,
+        control: &str,
+        operation: &str,
+        retry: bool,
     ) -> Result<InterruptOutcome> {
         let handle = self.handle(session_id)?;
         let mut first_stop = handle
             .first_stop_requested_at
             .lock()
             .map_err(|_| anyhow!("session stop-state lock poisoned"))?;
-        if first_stop.is_some() {
-            return Ok(InterruptOutcome::AlreadyRequested);
+        let mut target = reviewed.context("The setup manager changed before Stop.")?;
+        target.setup_stop = Some(serde_json::json!([control, operation]).to_string());
+        if target != self.attached_stop_target(&handle)? {
+            bail!("The setup manager stop request changed. Refresh setup.")
         }
-        // This verifies the immutable session PID, process group, and native
-        // start marker after the durable failed-delivery hold matched the
-        // same stored identity. It is intentionally not a generic retry API.
-        self.verify_process(&handle)?;
-        // Record that this particular human-authorized retry is being
-        // delivered before signalling.  finish_setup_manager_stop restores a
-        // truthful recovery_required state if the kernel delivery fails.
-        self.store.mark_interrupt_requested(session_id)?;
-        if unsafe { libc::kill(-handle.process.process_group_id, libc::SIGINT) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("retry signal verified setup manager process group");
+        if !retry && (first_stop.is_some() || target.requested_at.is_some()) {
+            bail!("The prior manager Stop is awaiting confirmation. Check Watch.")
         }
-        *first_stop = Some(std::time::Instant::now());
+        if target.requested_at.is_none() {
+            self.reserve_interrupt(&mut target)?;
+        }
+        first_stop.get_or_insert_with(Instant::now);
+        self.signal_reserved(&handle, target)?;
+
         Ok(InterruptOutcome::Requested)
     }
 
@@ -3508,7 +4215,7 @@ impl Supervisor {
         if first_stop.is_some() {
             return Ok(InterruptOutcome::AlreadyRequested);
         }
-        self.verify_process(&handle)?;
+        let target = self.attached_stop_target(&handle)?;
         match self
             .store
             .claim_manager_service_stop(attempt_id, phase, receipt)?
@@ -3519,10 +4226,7 @@ impl Supervisor {
             }
             crate::store::ManagerServiceStopClaim::Claimed => {
                 *first_stop = Some(std::time::Instant::now());
-                if unsafe { libc::kill(-handle.process.process_group_id, libc::SIGINT) } != 0 {
-                    return Err(std::io::Error::last_os_error())
-                        .context("signal verified provider process group");
-                }
+                self.signal_reserved(&handle, target)?;
                 Ok(InterruptOutcome::Requested)
             }
         }
@@ -3535,6 +4239,7 @@ impl Supervisor {
         let handle = self.handle(&receipt.session_id)?;
         if !handle.owner.is_role_generation(&receipt.generation_id)
             || handle.transcript_epoch != receipt.transcript_epoch
+            || serde_json::to_string(&handle.process)? != receipt.process_identity_json
         {
             return Ok(InterruptOutcome::Stale);
         }
@@ -3545,7 +4250,7 @@ impl Supervisor {
         if first_stop.is_some() {
             return Ok(InterruptOutcome::AlreadyRequested);
         }
-        self.verify_process(&handle)?;
+        let target = self.attached_stop_target(&handle)?;
         match self.store.claim_setup_retained_first_turn_stop(receipt)? {
             crate::store::ManagerServiceStopClaim::Stale => Ok(InterruptOutcome::Stale),
             crate::store::ManagerServiceStopClaim::AlreadyRequested => {
@@ -3556,13 +4261,11 @@ impl Supervisor {
                 deliver_setup_retained_first_turn_signal(
                     &self.store,
                     &receipt.session_id,
+                    &receipt.transcript_epoch,
                     handle.process.process_group_id,
-                    |process_group_id| {
-                        if unsafe { libc::kill(-process_group_id, libc::SIGINT) } == 0 {
-                            Ok(())
-                        } else {
-                            Err(std::io::Error::last_os_error())
-                        }
+                    |_| {
+                        self.signal_reserved(&handle, target)
+                            .map_err(std::io::Error::other)
                     },
                 )?;
                 Ok(InterruptOutcome::Requested)
@@ -4150,11 +4853,7 @@ impl Supervisor {
             .lock()
             .map_err(|_| anyhow!("AGY turn state poisoned"))?;
         if let Some(turn) = agy.as_mut().filter(|turn| !turn.submitted) {
-            crate::operations::target_admission::spawn(
-                &*self.store.lock()?,
-                &binding.session_id,
-                &binding.transcript_epoch,
-            )?;
+            self.check_spawn_target(&binding.session_id, &binding.transcript_epoch, None)?;
             // A failed or partial PTY write is ambiguous. Never replay the marker.
             turn.submitted = true;
             let mut input = handle
@@ -4205,6 +4904,7 @@ impl Supervisor {
             .read()
             .map_err(|_| anyhow!("supervisor session map poisoned"))?
             .values()
+            .filter_map(SessionEntry::attached)
             .cloned()
             .collect())
     }
@@ -4220,6 +4920,7 @@ impl Supervisor {
             .read()
             .map_err(|_| anyhow!("supervisor session map poisoned"))?
             .get(session_id)
+            .and_then(SessionEntry::attached)
             .cloned())
     }
 
@@ -4305,11 +5006,33 @@ impl Supervisor {
         let Some(status) = status else {
             return Ok(());
         };
-        let inventory = inventory_for(Stage::SessionInventory)
+        let inventory = self
+            .process_inventory(Stage::SessionInventory)
             .context("cannot verify attachment process-group quiescence after provider exit")?;
         self.observe_members(handle, &inventory)?;
-        if !self.remaining_members(handle, &inventory)?.is_empty() {
-            return Ok(());
+        let (remaining, members) = self.member_evidence(handle, &inventory)?;
+        if remaining.is_empty() {
+            self.settle_attached_exit_locked(
+                handle,
+                &status,
+                Instant::now(),
+                &members,
+                "attachment_transcript_reconciliation",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn settle_attached_exit_locked(
+        &self,
+        handle: &SessionHandle,
+        status: &portable_pty::ExitStatus,
+        absent_at: Instant,
+        members: &[MemberIdentity],
+        source: &str,
+    ) -> Result<bool> {
+        if !self.terminal_closed_locked(handle, Some(absent_at))? {
+            return Ok(false);
         }
         let process_json = serde_json::to_string(&handle.process)?;
         let output_tail = (!status.success())
@@ -4324,7 +5047,7 @@ impl Supervisor {
                 .flatten()
             })
             .flatten();
-        self.store.update_session_observed_exit(
+        let published = self.store.settle_attached_exit(
             &handle.session_id,
             &handle.transcript_epoch,
             &process_json,
@@ -4336,11 +5059,18 @@ impl Supervisor {
                 "output_tail": output_tail,
                 "structured_result_required": true,
                 "process_group_quiescent": true,
-                "source": "attachment_transcript_reconciliation"
+                "source": source
             })
             .to_string(),
+            members,
         )?;
-        Ok(())
+        // EOF and capture were persisted under the I/O boundary. The reader's
+        // pending flag may still be set until its final stack guard drops.
+        let settled = published || self.session_capture_settled(handle, &process_json)?;
+        if settled {
+            self.remove_settled_handle(handle)?;
+        }
+        Ok(settled)
     }
 
     fn attachment_generation_matches(
@@ -4380,52 +5110,70 @@ impl Supervisor {
     }
 
     fn observe_members(&self, handle: &SessionHandle, inventory: &[ProcessInfo]) -> Result<()> {
+        let recorded = self.recorded_members(handle)?;
         let mut known = handle
             .known_members
             .lock()
             .map_err(|_| anyhow!("known process member lock poisoned"))?;
-        let by_pid = inventory
-            .iter()
-            .map(|process| (process.pid, process))
-            .collect::<HashMap<_, _>>();
-        let is_known = |known: &HashMap<u32, String>, process: &ProcessInfo| {
-            known
-                .get(&process.pid)
-                .is_some_and(|start| same_process_start(start, &process.start))
-        };
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for process in inventory {
-                let in_group = process.pgid == handle.process.process_group_id;
-                let parent_known = by_pid
-                    .get(&process.ppid)
-                    .is_some_and(|parent| is_known(&known, parent));
-                if (in_group || parent_known) && !is_known(&known, process) {
-                    known.insert(process.pid, process.start.clone());
-                    changed = true;
-                }
-            }
-        }
-        let observed = inventory
-            .iter()
-            .filter(|process| is_known(&known, process))
-            .cloned()
-            .collect::<Vec<_>>();
+        seed_recorded_ancestry(&mut known, &recorded, inventory);
+        let observed = retain_members(
+            &mut known,
+            &handle.group_leader,
+            handle.process.process_group_id,
+            inventory,
+        );
         drop(known);
-        let invocation_process_json = serde_json::to_string(&handle.process)?;
-        for process in observed {
-            self.store.record_session_process(
-                &handle.session_id,
-                &handle.transcript_epoch,
-                &invocation_process_json,
-                process.pid,
-                &process.start,
-                process.pgid,
-                process.ppid,
-            )?;
-        }
-        Ok(())
+        let members = observed
+            .into_iter()
+            .map(SessionMember::from)
+            .collect::<Vec<_>>();
+        self.store.retain_session_members(
+            &SessionGeneration {
+                session: &handle.session_id,
+                epoch: &handle.transcript_epoch,
+                process: Some(&handle.process),
+                leader: &handle.group_leader,
+            },
+            &members,
+        )?;
+        self.store.refresh_session_members(
+            &handle.session_id,
+            &handle.transcript_epoch,
+            &serde_json::to_string(&handle.process)?,
+            &members,
+        )
+    }
+
+    fn retain_owned_members(
+        &self,
+        session_id: &str,
+        transcript_epoch: &str,
+        process: &ProcessIdentity,
+        leader: &ProcessGenerationAnchor,
+        recorded: &[MemberIdentity],
+        inventory: &[ProcessInfo],
+    ) -> Result<HashMap<u32, String>> {
+        let mut known = HashMap::from([
+            (leader.pid, leader.native_start_marker.clone()),
+            (process.pid, process.native_start_marker.clone()),
+        ]);
+        seed_recorded_ancestry(&mut known, recorded, inventory);
+        let mut observed = retain_members(&mut known, leader, process.process_group_id, inventory);
+        // The wrapper anchor and provider row already hold their exact start markers.
+        observed.retain(|member| member.pid != leader.pid && member.pid != process.pid);
+        self.store.retain_session_members(
+            &SessionGeneration {
+                session: session_id,
+                epoch: transcript_epoch,
+                process: Some(process),
+                leader,
+            },
+            &observed
+                .into_iter()
+                .map(SessionMember::from)
+                .collect::<Vec<_>>(),
+        )?;
+        Ok(known)
     }
 
     fn remaining_members(
@@ -4433,21 +5181,58 @@ impl Supervisor {
         handle: &SessionHandle,
         inventory: &[ProcessInfo],
     ) -> Result<Vec<ProcessInfo>> {
+        Ok(self.member_evidence(handle, inventory)?.0)
+    }
+
+    fn recorded_members(&self, handle: &SessionHandle) -> Result<Vec<MemberIdentity>> {
+        self.store.session_members(
+            &handle.session_id,
+            &handle.transcript_epoch,
+            &serde_json::to_string(&handle.process)?,
+        )
+    }
+
+    /// Live members and the recorded identities that settlement must recheck.
+    fn member_evidence(
+        &self,
+        handle: &SessionHandle,
+        inventory: &[ProcessInfo],
+    ) -> Result<(Vec<ProcessInfo>, Vec<MemberIdentity>)> {
+        let recorded = self.recorded_members(handle)?;
         let known = handle
             .known_members
             .lock()
             .map_err(|_| anyhow!("known process member lock poisoned"))?;
-        Ok(inventory
+        let remaining = inventory
             .iter()
             .filter(|process| {
                 process.pgid == handle.process.process_group_id
                     || known
                         .get(&process.pid)
                         .is_some_and(|start| same_process_start(start, &process.start))
+                    || is_recorded(&recorded, process)
             })
             .cloned()
-            .collect())
+            .collect();
+        Ok((remaining, recorded))
     }
+}
+
+// A recorded member can be reparented and leave the group before its child is seen.
+fn seed_recorded_ancestry(
+    known: &mut HashMap<u32, String>,
+    recorded: &[MemberIdentity],
+    inventory: &[ProcessInfo],
+) {
+    for row in inventory.iter().filter(|row| is_recorded(recorded, row)) {
+        known.insert(row.pid, row.start.clone());
+    }
+}
+
+fn is_recorded(recorded: &[MemberIdentity], process: &ProcessInfo) -> bool {
+    recorded
+        .iter()
+        .any(|(pid, start)| *pid == process.pid && same_process_start(start, &process.start))
 }
 
 fn attachment_matches_handle(binding: &AttachmentBinding, handle: &SessionHandle) -> bool {
@@ -4459,6 +5244,7 @@ fn attachment_matches_handle(binding: &AttachmentBinding, handle: &SessionHandle
 fn deliver_setup_retained_first_turn_signal<F>(
     store: &Store,
     session_id: &str,
+    epoch: &str,
     process_group_id: i32,
     signal: F,
 ) -> Result<()>
@@ -4466,8 +5252,9 @@ where
     F: FnOnce(i32) -> std::io::Result<()>,
 {
     if let Err(signal_error) = signal(process_group_id) {
-        store.mark_session_delivery_ambiguous(
+        store.hold_failed_interrupt(
             session_id,
+            epoch,
             &format!(
                 "retained setup first-turn completion signal delivery is unknown: {signal_error}"
             ),
@@ -4734,7 +5521,7 @@ pub(crate) fn process_inventory_until(
     inventory_for_until(Stage::ChatInventory, should_yield)
 }
 
-fn inventory_for_until(
+pub(crate) fn inventory_for_until(
     purpose: Stage,
     should_yield: impl FnMut() -> bool,
 ) -> Result<Option<Vec<ProcessInfo>>> {
@@ -4950,48 +5737,88 @@ pub(crate) fn discover_processes(
         .collect()
 }
 
-fn newly_spawned_service_descendants(
-    baseline: &[ProcessInfo],
-    inventory: &[ProcessInfo],
-) -> Vec<ProcessInfo> {
-    let baseline = baseline
-        .iter()
-        .map(|process| (process.pid, process.start.clone()))
-        .collect::<HashMap<_, _>>();
+fn dedicated_group(pid: u32, group: i32) -> bool {
+    // SAFETY: getpgrp only reads the calling process's group.
+    group > 1 && i32::try_from(pid) == Ok(group) && group != unsafe { libc::getpgrp() }
+}
+
+fn matches_group_leader(leader: &ProcessGenerationAnchor, row: &ProcessInfo) -> bool {
+    row.pid == leader.pid
+        && row.ppid == std::process::id()
+        && row.pgid == leader.process_group_id
+        && dedicated_group(leader.pid, leader.process_group_id)
+        && same_process_start(&row.start, &leader.native_start_marker)
+}
+
+/// Blocking evidence only. Signals require `matches_group_leader`.
+pub(crate) fn original_group_may_remain<'a>(
+    leader: &ProcessGenerationAnchor,
+    mut inventory: impl Iterator<Item = (u32, i32, &'a str)>,
+) -> bool {
+    dedicated_group(leader.pid, leader.process_group_id)
+        && inventory.all(|(pid, group, start)| {
+            pid != leader.pid
+                || (group == leader.process_group_id
+                    && same_process_start(start, &leader.native_start_marker))
+        })
+}
+
+fn retain_members<'a>(
+    known: &mut HashMap<u32, String>,
+    leader: &ProcessGenerationAnchor,
+    process_group_id: i32,
+    inventory: &'a [ProcessInfo],
+) -> Vec<&'a ProcessInfo> {
     let by_pid = inventory
         .iter()
         .map(|process| (process.pid, process))
         .collect::<HashMap<_, _>>();
-    let mut observed = inventory
-        .iter()
-        .filter(|process| {
-            process.ppid == std::process::id() && baseline.get(&process.pid) != Some(&process.start)
-        })
-        .map(|process| (process.pid, process.start.clone()))
-        .collect::<HashMap<_, _>>();
+    let is_known = |known: &HashMap<u32, String>, process: &ProcessInfo| {
+        known
+            .get(&process.pid)
+            .is_some_and(|start| same_process_start(start, &process.start))
+    };
+    // A reparented member can leave the group later. Retain its generation
+    // unless another process now holds the leader's PID.
+    let original_group = leader.process_group_id == process_group_id
+        && !leader.boot_identity.trim().is_empty()
+        && original_group_may_remain(
+            leader,
+            inventory
+                .iter()
+                .map(|row| (row.pid, row.pgid, row.start.as_str())),
+        );
     let mut changed = true;
     while changed {
         changed = false;
         for process in inventory {
-            let parent_observed = by_pid
+            let parent_known = by_pid
                 .get(&process.ppid)
-                .and_then(|parent| {
-                    observed
-                        .get(&parent.pid)
-                        .map(|start| start == &parent.start)
-                })
-                .unwrap_or(false);
-            if parent_observed && observed.get(&process.pid) != Some(&process.start) {
-                observed.insert(process.pid, process.start.clone());
+                .is_some_and(|parent| is_known(known, parent));
+            let in_group = original_group && process.pgid == leader.process_group_id;
+            if (parent_known || in_group) && !is_known(known, process) {
+                known.insert(process.pid, process.start.clone());
                 changed = true;
             }
         }
     }
     inventory
         .iter()
-        .filter(|process| observed.get(&process.pid) == Some(&process.start))
-        .cloned()
+        .filter(|process| is_known(known, process))
         .collect()
+}
+
+pub(crate) fn child_group_current(
+    leader: &ProcessGenerationAnchor,
+    unreaped_pid: Option<u32>,
+    boot: &str,
+    inventory: &[ProcessInfo],
+) -> bool {
+    unreaped_pid == Some(leader.pid)
+        && leader.boot_identity == boot
+        && inventory
+            .iter()
+            .any(|row| matches_group_leader(leader, row))
 }
 
 #[cfg(test)]
@@ -5054,6 +5881,21 @@ mod tests {
         let mut reused = process.clone();
         reused.native_start_marker = "replacement start".into();
         assert!(!binding.matches_process(&owner, "resume-epoch-1", &reused));
+        let generation = |leader: &str, provider: &str| StopGeneration {
+            leader: leader.into(),
+            provider: provider.into(),
+        };
+        let before = generation("100:1", "100:2");
+        assert!(before.require_unchanged(&before).is_ok());
+        let unknown = generation("", "");
+        assert!(unknown.require_unchanged(&unknown).is_err());
+        for after in [
+            generation("100:3", "100:2"),
+            generation("100:1", "100:3"),
+            generation("100:1", ""),
+        ] {
+            assert!(before.require_unchanged(&after).is_err());
+        }
         let mut observed = process.clone();
         observed.observed_started_at = "2030-01-01T09:01:00Z".into();
         assert!(!binding.matches_process(&owner, "resume-epoch-1", &observed));
@@ -5119,7 +5961,7 @@ mod tests {
     }
 
     #[test]
-    fn spawn_refuses_an_owner_other_than_the_reserved_row_before_any_effect() {
+    fn spawn_refuses_an_owner_other_than_the_reserved_row_before_any_effect() -> Result<()> {
         let root =
             std::env::temp_dir().join(format!("agentpane-owner-spawn-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -5153,9 +5995,146 @@ mod tests {
             )
             .unwrap();
         assert_eq!(launch_state, "reserved", "no spawn intent was recorded");
+        let owner = SessionOwner::ProviderValidationInvocation("shared-id".into());
+        let boot = system_boot_identity().unwrap();
+        let permit = store
+            .begin_spawn("s", "epoch", &owner, &boot, None, None)
+            .unwrap();
+        assert!(store
+            .begin_spawn("s", "epoch", &owner, &boot, None, None)
+            .is_err());
+        assert!(crate::recovery::verify_session_quiescent(&store, "s").is_err());
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE provider_validation_invocations SET state='cancel_requested'",
+                [],
+            )
+            .unwrap();
+        let refused = store
+            .recheck_agy_spawn("s", "epoch", &owner, permit, None, None)
+            .unwrap_err();
+        assert!(refused
+            .to_string()
+            .contains("reservation is stale before native spawn"));
         assert!(!transcripts.exists());
         assert!(supervisor.handles().unwrap().is_empty());
         std::fs::remove_dir_all(root).unwrap();
+
+        let (root, app, manager, explorer) =
+            crate::server::web_operation_tests::server_test_application();
+        let writer =
+            crate::server::web_operation_tests::seed_binding(&app, "implementer", 3, "writer");
+        let store = app
+            .store
+            .clone()
+            .with_synthetic_compatibility_for_tests("{}", "{}");
+        for (binding, provider, cancel) in [
+            (writer, "codex", false),
+            (manager, "agy", false),
+            (explorer, "agy", true),
+        ] {
+            let id = &binding.session_id;
+            let epoch = &binding.transcript_epoch;
+            let generation = &binding.role_generation_id;
+            let owner = SessionOwner::RoleGeneration(generation.clone());
+            store.lock()?.execute(
+                "UPDATE role_generations SET provider=?1,status='launch_reserved' WHERE id=?2",
+                [provider, generation],
+            )?;
+            store.lock()?.execute(
+                "UPDATE sessions SET provider=?1,status='launch_reserved',launch_state='reserved',
+                    process_identity_json=NULL WHERE id=?2",
+                [provider, id],
+            )?;
+            let permit = store.begin_spawn(id, epoch, &owner, &boot, None, None)?;
+            if provider == "codex" {
+                assert!(crate::recovery::verify_session_quiescent(&store, id).is_err());
+            }
+            if provider == "agy" {
+                if cancel {
+                    store.lock()?.execute(
+                        "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+                         VALUES('cancel','attempt','cancel','requested',1,'{}','now','now')", [],
+                    )?;
+                }
+                let admission = store.recheck_agy_spawn(id, epoch, &owner, permit, None, None);
+                if cancel {
+                    assert!(admission
+                        .unwrap_err()
+                        .to_string()
+                        .contains("reservation is stale"));
+                } else {
+                    admission?;
+                }
+            }
+            let target_held = provider == "agy" && !cancel;
+            let refusal = if target_held {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                tx.execute_batch(
+                    "INSERT INTO workspaces VALUES('w','attempt','server-boundary-project',
+                       '/workspace','base','base','{}','reserved','now','now');
+                     INSERT INTO task_branch_owners VALUES(
+                       'attempt','task','w',NULL,'task','base','owner','reserved');",
+                )?;
+                crate::operations::target_admission::spawn(&tx, id, epoch).unwrap_err()
+            } else {
+                anyhow!("pre-child refusal")
+            };
+            let failure = SpawnFailure::after_intent(refusal);
+            let failure = if provider == "codex" {
+                let pair = native_pty_system().openpty(PtySize::default())?;
+                let mut capture = StartupCapture::new(
+                    pair.master.as_ref(),
+                    TranscriptSink::create(&root, id, epoch)?,
+                    store.clone(),
+                    id,
+                    epoch,
+                    &root.join("anchor"),
+                )?;
+                capture.finish_refusal(failure)
+            } else {
+                failure
+            };
+            assert!(store
+                .finish_spawn_failure(id, generation, "stale", &failure, false)
+                .is_err());
+            assert_eq!(
+                store.finish_spawn_failure(id, generation, epoch, &failure, false)?,
+                (false, true)
+            );
+            assert!(store
+                .finish_spawn_failure(id, generation, epoch, &failure, false)
+                .is_err());
+            assert_eq!(
+                crate::delivery::target::gate::held(&failure.into()),
+                target_held
+            );
+            assert!(store
+                .begin_spawn(id, epoch, &owner, &boot, None, None)
+                .is_err());
+            assert!(app.supervisor.handles()?.is_empty());
+            assert!(store.lock()?.query_row(
+                "SELECT status='launch_failed' AND launch_state='failed'
+                   AND json_extract(exit_json,'$.delivery')='proven_nondelivery'
+                   AND capture_state='capturing' AND capture_error IS NULL
+                   AND (launch_boot_identity IS NULL)=(provider!='agy')
+                   AND process_identity_json IS NULL AND recovery_anchor_json IS NULL
+                   AND recovery_root_pid IS NULL AND recovery_process_group_id IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM session_processes WHERE session_id=?1)
+                 FROM sessions WHERE id=?1",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )?);
+            if provider == "codex" {
+                crate::recovery::verify_session_quiescent(&store, id)?;
+            }
+        }
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     fn reserve_fixture_provider_check(store: &Store) {
@@ -5179,14 +6158,20 @@ mod tests {
 
     #[test]
     fn dedicated_recheck_preserves_capture_on_pre_child_refusal() -> Result<()> {
-        refused_recheck_capture(None)
+        refused_recheck_capture(None, false)
     }
 
     #[test]
     fn dedicated_recheck_preserves_capture_on_wrapper_refusal() -> Result<()> {
-        refused_recheck_capture(Some(LaunchHandshake::PreProviderSpawnFailed {
-            reason: "wrapper refused".into(),
-        }))
+        for observed in [false, true] {
+            refused_recheck_capture(
+                Some(LaunchHandshake::PreProviderSpawnFailed {
+                    reason: "wrapper refused".into(),
+                }),
+                observed,
+            )?;
+        }
+        Ok(())
     }
 
     fn recheck_capture(
@@ -5212,10 +6197,11 @@ mod tests {
                    native_session_id,transcript_epoch,launch_boot_identity,capability_key,capability_identity_json,
                    capture_state,exit_json,created_at,updated_at)
                  VALUES('s','g','codex','exited','finished','{}','fixture','native','prior','boot','key','{}','complete',
-                   '{"process_group_quiescent":true}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);"#,
+                   '{ "process_group_quiescent" : true }',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);"#,
         )?;
         store.set_transcript_sequence("s", "prior", prior.sequence()?)?;
         drop(prior);
+        let boot = system_boot_identity()?;
         store.lock()?.execute_batch(
             r#"INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,session_id,
                    settings_revision,prompt_hash,handoff_hash,delivery_state,created_at,updated_at)
@@ -5223,14 +6209,27 @@ mod tests {
                INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,launch_config_json,capability_key,
                    capability_identity_json,state,prior_transcript_epoch,prior_exit_json,prior_launch_boot_identity,created_at,updated_at)
                  SELECT 'turn',id,resume_count+1,'attempted',launch_config_json,capability_key,capability_identity_json,
-                   'spawning',transcript_epoch,exit_json,launch_boot_identity,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM sessions WHERE id='s';
-               UPDATE sessions SET status='launch_reserved',launch_state='spawning',transcript_epoch='attempted',
+                   'reserved',transcript_epoch,exit_json,launch_boot_identity,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM sessions WHERE id='s';
+               UPDATE sessions SET status='launch_reserved',launch_state='reserved',transcript_epoch='attempted',
                    exit_json=NULL,resume_count=resume_count+1,invocation_input_json='{"review_request_id":"repeat"}' WHERE id='s';"#,
         )?;
-        store.lock()?.execute(
-            "INSERT INTO trip_review_resumes(invocation_id,request_id,dedicated) VALUES('turn','repeat',?1)",
-            [dedicated],
-        )?;
+        {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            if dedicated {
+                tx.execute(
+                    "INSERT INTO trip_review_resumes(invocation_id,request_id,dedicated) VALUES('turn','repeat',1)",
+                    [],
+                )?;
+            }
+            crate::store::PriorCapture::spend(&tx, "s", "attempted", &boot)?;
+            tx.execute(
+                "UPDATE sessions SET launch_state='spawning',capture_state='capturing',
+                   launch_boot_identity=?1 WHERE id='s'",
+                [&boot],
+            )?;
+            tx.commit()?;
+        }
 
         let capture = StartupCapture::new(
             master,
@@ -5265,55 +6264,92 @@ mod tests {
         Ok(())
     }
 
-    fn refused_recheck_capture(ack: Option<LaunchHandshake>) -> Result<()> {
+    fn refused_recheck_capture(ack: Option<LaunchHandshake>, observed: bool) -> Result<()> {
         use base64::Engine;
 
         let pair = native_pty_system().openpty(PtySize::default())?;
         let (root, store, mut capture) = recheck_capture(pair.master.as_ref(), true)?;
         let wrapper = ack.is_some();
+        let boot = system_boot_identity()?;
         let failure = match ack {
             Some(LaunchHandshake::PreProviderSpawnFailed { reason }) => {
                 let leader = ProcessGenerationAnchor {
                     pid: 2_000_000_006,
                     process_group_id: 2_000_000_006,
                     native_start_marker: "refused-wrapper".into(),
-                    boot_identity: "boot".into(),
+                    boot_identity: boot.clone(),
                 };
                 store.record_session_anchor("s", "attempted", &leader)?;
                 let owned_process_state = OwnedProcessState::Quiescent {
                     root_pid: Some(leader.pid),
                     process_group_id: Some(leader.process_group_id),
-                    members: Vec::new(),
+                    members: observed
+                        .then(|| ObservedProcessIdentity {
+                            pid: leader.pid,
+                            parent_pid: 1,
+                            process_group_id: leader.process_group_id,
+                            native_start_marker: leader.native_start_marker.clone(),
+                        })
+                        .into_iter()
+                        .collect(),
                 };
                 capture.leader = Some(leader);
                 startup_output(pair.master.as_ref(), &mut capture, reason.as_bytes())?;
                 SpawnFailure::ProvenNondelivery {
+                    spent: true,
                     reason,
                     target_held: false,
                     owned_process_state,
                     inventory_unavailable: None,
                 }
             }
-            None => SpawnFailure::admission(crate::delivery::target::gate::Held.into()),
+            None => {
+                let supervisor = Supervisor::new(store.clone(), root.clone());
+                supervisor.check_spawn_target("s", "attempted", Some(&boot))?;
+                let error = supervisor
+                    .check_spawn_target("s", "attempted", Some("stale"))
+                    .unwrap_err();
+                SpawnFailure::after_intent(error)
+            }
             _ => bail!("expected pre-provider refusal"),
         };
         let failure = capture.finish_refusal(failure);
+        let leader = capture.leader.clone();
         drop(capture);
         let SpawnFailure::ProvenNondelivery {
             reason,
             owned_process_state,
             target_held,
             ..
-        } = failure
+        } = &failure
         else {
             bail!("expected proven nondelivery");
         };
         assert!(owned_process_state.is_quiescent());
         let (pid, group, members) = owned_process_state.evidence();
-        assert_eq!(target_held, !wrapper);
+        assert_eq!(*target_held, !wrapper);
         assert_eq!(pid.is_some(), wrapper);
-        store.record_session_spawn_uncertainty("s", pid, group, members)?;
-        store.restore_resume_after_proven_nondelivery("s", &reason)?;
+        assert_eq!(
+            store.finish_spawn_failure("s", "g", "attempted", &failure, true)?,
+            (false, true)
+        );
+        assert!(store
+            .finish_spawn_failure("s", "g", "attempted", &failure, true)
+            .is_err());
+        let receipt: String = store.lock()?.query_row(
+            "SELECT process_identity_json FROM resume_invocations WHERE id='turn'
+               AND prior_exit_json='{ \"process_group_quiescent\" : true }'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            receipt,
+            serde_json::json!({
+                "provider_spawned":false, "wrapper_anchor":leader, "launch_boot_identity":boot,
+                "root_pid":pid, "process_group_id":group, "observed_members":members
+            })
+            .to_string()
+        );
         let restored: (String, Option<String>, u64) = store.lock()?.query_row(
             "SELECT s.capture_state,s.capture_error,s.transcript_last_sequence
              FROM sessions s JOIN resume_invocations i ON i.session_id=s.id AND i.resume_ordinal=s.resume_count
@@ -5355,13 +6391,27 @@ mod tests {
 
     #[test]
     fn dedicated_recheck_abandonment_and_ordinary_refusal_keep_attempted_output() -> Result<()> {
-        for dedicated in [true, false] {
+        for (dedicated, refused) in [(true, false), (false, false), (false, true)] {
             let pair = native_pty_system().openpty(PtySize::default())?;
             let (root, store, mut capture) = recheck_capture(pair.master.as_ref(), dedicated)?;
             startup_output(pair.master.as_ref(), &mut capture, b"diagnostic")?;
             assert_eq!(startup_state(&store)?.2, if dedicated { 2 } else { 1 });
-            if !dedicated {
-                capture.finish_refusal(SpawnFailure::proven("refused"));
+            if refused {
+                let error = capture.finish_refusal(SpawnFailure::after_intent(anyhow!("refused")));
+                drop(capture);
+                assert_eq!(
+                    store.finish_spawn_failure("s", "g", "attempted", &error, true)?,
+                    (false, true)
+                );
+                drop(store);
+                let reopened = Store::open(&root.join("state.sqlite3"))?;
+                let prior = reopened.session_json("s")?;
+                assert_eq!(prior["transcript_epoch"], "prior");
+                assert_eq!(prior["transcript_last_sequence"], 2);
+                assert_eq!(prior["capture_state"], "complete");
+                drop(reopened);
+                std::fs::remove_dir_all(root)?;
+                continue;
             }
             drop(capture);
             let (state, error, sequence) = startup_state(&store)?;
@@ -5372,6 +6422,101 @@ mod tests {
             );
             assert_eq!(sequence, 1);
             drop(store);
+            std::fs::remove_dir_all(root)?;
+        }
+        for exposed in [false, true] {
+            let pair = native_pty_system().openpty(PtySize::default())?;
+            let (root, store, mut capture) = recheck_capture(pair.master.as_ref(), false)?;
+            store.lock()?.execute_batch(
+                "CREATE TEMP TRIGGER skip_cursor BEFORE UPDATE OF transcript_last_sequence
+                 ON sessions BEGIN SELECT RAISE(IGNORE); END;",
+            )?;
+            if exposed {
+                store.lock()?.execute_batch(
+                    "CREATE TEMP TRIGGER skip_failure BEFORE UPDATE OF capture_state
+                     ON sessions WHEN NEW.capture_state='failed' BEGIN SELECT RAISE(IGNORE); END;",
+                )?;
+                let leader = ProcessGenerationAnchor {
+                    pid: 2_000_000_006,
+                    process_group_id: 2_000_000_006,
+                    native_start_marker: "wrapper".into(),
+                    boot_identity: system_boot_identity()?,
+                };
+                let provider = ProcessGenerationAnchor {
+                    pid: leader.pid + 1,
+                    native_start_marker: "provider".into(),
+                    ..leader.clone()
+                };
+                store.record_session_anchor("s", "attempted", &leader)?;
+                store.record_session_process(
+                    "s",
+                    "attempted",
+                    &serde_json::to_string(&provider)?,
+                    provider.pid,
+                    &provider.native_start_marker,
+                    provider.process_group_id,
+                    leader.pid,
+                )?;
+                // The test process stands in for a member that has since left the group.
+                let pid = std::process::id();
+                let mut member = process(pid, 1, &native_start_marker(pid)?);
+                member.pgid = leader.process_group_id;
+                let mut wrapper = process(leader.pid, pid, &leader.native_start_marker);
+                wrapper.pgid = leader.process_group_id;
+                capture.leader = Some(leader);
+                capture.provider = Some(provider);
+                capture.observe_members(&[wrapper, member]);
+            }
+            startup_output(pair.master.as_ref(), &mut capture, b"diagnostic")?;
+            let failure = if exposed {
+                let supervisor = Supervisor::new(store.clone(), root.clone());
+                supervisor.fail_process_inventory_for_tests(Some("unavailable"));
+                capture.reaped = true;
+                let error = capture.publish_cursor().unwrap_err();
+                supervisor.classify_spawn_failure(
+                    &mut capture,
+                    Box::new(RunningChild {
+                        kill_count: Default::default(),
+                    }),
+                    error,
+                )
+            } else {
+                capture.finish_refusal(SpawnFailure::after_intent(anyhow!("refused")))
+            };
+            drop(capture);
+            assert!(failure
+                .reason()
+                .contains("startup transcript cursor failure"));
+            assert_eq!(
+                store.finish_spawn_failure("s", "g", "attempted", &failure, true)?,
+                (exposed, false)
+            );
+            let held = store.session_json("s")?;
+            assert_eq!(held["transcript_epoch"], "attempted");
+            assert_eq!(held["status"], "recovery_required");
+            assert_eq!(held["launch_state"] == "delivery_unknown", exposed);
+            assert_eq!(failure.reason().contains("could not be saved"), exposed);
+            let proof: String = store.lock()?.query_row(
+                "SELECT process_identity_json FROM resume_invocations WHERE id='turn'",
+                [],
+                |r| r.get(0),
+            )?;
+            let proof: serde_json::Value = serde_json::from_str(&proof)?;
+            assert_eq!(
+                proof.get("provider_spawned"),
+                Some(&serde_json::json!((!exposed).then_some(false)))
+            );
+            assert_eq!(proof["wrapper_anchor"].is_object(), exposed);
+            drop(store);
+            if exposed {
+                assert!(proof["observed_members"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row["pid"] == std::process::id())));
+                let reopened = Store::open(&root.join("state.sqlite3"))?;
+                let blocked =
+                    crate::recovery::verify_session_quiescent(&reopened, "s").unwrap_err();
+                assert!(blocked.to_string().contains("remain live"), "{blocked:#}");
+            }
             std::fs::remove_dir_all(root)?;
         }
         Ok(())
@@ -5393,8 +6538,20 @@ mod tests {
             .append(b"reader")?
             .context("reader frame")?;
         store.set_transcript_sequence("s", &frame.epoch, frame.sequence)?;
+        capture.publish_cursor()?;
         drop(capture);
+        let handle = make_handle("s", SessionOwner::RoleGeneration("g".into()));
+        let process = serde_json::to_string(&handle.process)?;
+        store.update_session_running("s", "attempted", &process)?;
+        assert_eq!(startup_state(&store)?, ("capturing".into(), None, 3));
+        assert!(store.mark_capture_complete("s", "attempted", &process, None)?);
         assert_eq!(startup_state(&store)?, ("complete".into(), None, 3));
+        store.lock()?.query_row(
+            "SELECT 1 FROM resume_invocations WHERE id='turn' AND state='running'
+               AND prior_exit_json='{ \"process_group_quiescent\" : true }'",
+            [],
+            |_| Ok(()),
+        )?;
         drop(store);
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -5417,37 +6574,114 @@ mod tests {
                     .write(true)
                     .open(capture.transcript.path()?)?,
             );
-            let failure = capture.finish_refusal(SpawnFailure::proven("refused"));
+            let failure = capture.finish_refusal(SpawnFailure::after_intent(anyhow!("refused")));
             drop(capture);
             let SpawnFailure::ProvenNondelivery {
                 owned_process_state,
                 reason,
                 ..
-            } = failure
+            } = &failure
             else {
                 bail!("capture failure cannot spend the review");
             };
-            assert_eq!(owned_process_state.is_quiescent(), !ignore);
-            store.record_session_spawn_uncertainty("s", None, None, &[])?;
-            if ignore {
-                store.hold_session_after_proven_nondelivery("s", &reason, true)?;
-                store.lock()?.query_row(
-                    "SELECT 1 FROM resume_invocations i JOIN trip_review_resumes m ON m.invocation_id=i.id
-                     JOIN review_requests r ON r.id=m.request_id JOIN attempts a ON a.id=r.attempt_id
-                     WHERE i.id='turn' AND i.state='proven_nondelivery_cleanup_unknown'
-                       AND r.budget_spent_at IS NULL AND a.status='needs_recovery'",
-                    [],
-                    |_| Ok(()),
-                )?;
-            } else {
-                store.restore_resume_after_proven_nondelivery("s", &reason)?;
-                store.lock()?.query_row(
-                    "SELECT 1 FROM sessions WHERE id='s' AND transcript_epoch='prior'
-                     AND capture_state='failed' AND capture_error LIKE 'startup PTY read failure:%'",
-                    [],
-                    |_| Ok(()),
-                )?;
-            }
+            assert!(!owned_process_state.is_quiescent());
+            assert!(reason.contains("startup PTY read failure:"));
+            assert_eq!(reason.contains("could not be saved"), ignore);
+            assert_eq!(
+                store.finish_spawn_failure("s", "g", "attempted", &failure, true)?,
+                (false, false)
+            );
+            store.lock()?.query_row(
+                "SELECT 1 FROM resume_invocations i JOIN trip_review_resumes m ON m.invocation_id=i.id
+                 JOIN review_requests r ON r.id=m.request_id JOIN attempts a ON a.id=r.attempt_id
+                 WHERE i.id='turn' AND i.state='proven_nondelivery_cleanup_unknown'
+                   AND json_type(i.process_identity_json,'$.provider_spawned')='false'
+                   AND r.budget_spent_at IS NULL AND a.status='needs_recovery'",
+                [],
+                |_| Ok(()),
+            )?;
+            let watch = store.session_json("s")?;
+            assert_eq!(watch["launch_error"], reason.as_str());
+            assert!(watch["process_identity"].is_null());
+            let (state, error, sequence) = startup_state(&store)?;
+            assert_eq!(state, if ignore { "capturing" } else { "failed" });
+            assert_eq!(
+                error.is_some_and(|e| e.starts_with("startup PTY read failure:")),
+                !ignore
+            );
+            assert_eq!(sequence, 2);
+            let blocked = crate::recovery::verify_session_quiescent(&store, "s").unwrap_err();
+            assert!(
+                blocked
+                    .to_string()
+                    .contains("no durable process identities"),
+                "{blocked:#}"
+            );
+            assert!(crate::workflow::end::cleanup_evidence(&*store.lock()?, "t").is_err());
+            let guidance = "SELECT id FROM recovery_records WHERE session_id='s' AND attempt_id='a'
+                AND state=?1 AND json_extract(detail_json,'$.reason')=?2
+                AND json_type(detail_json,'$.additional_review_round_spent')='false'
+                AND json_type(detail_json,'$.exact_retry_allowed_after_positive_quiescence')='false'
+                AND json_type(detail_json,'$.fresh_replacement_allowed_after_positive_quiescence')='false'
+                AND process_identity_json=(SELECT process_identity_json FROM resume_invocations WHERE id='turn')";
+            let record: String = store.lock()?.query_row(
+                guidance,
+                ["attention_required", reason.as_str()],
+                |row| row.get(0),
+            )?;
+            // Exercise preservation of both current guidance and older optimistic flags.
+            store.lock()?.execute(
+                r#"UPDATE recovery_records SET state='resolved_quiescent',resolved_at=CURRENT_TIMESTAMP,
+                   detail_json=CASE WHEN ?2 THEN json_patch(detail_json,
+                     '{"exact_retry_allowed_after_positive_quiescence":true,
+                       "fresh_replacement_allowed_after_positive_quiescence":true}')
+                     ELSE detail_json END WHERE id=?1"#,
+                rusqlite::params![record, ignore],
+            )?;
+            store.preserve_proven_nondelivery_recovery_detail("s", &record)?;
+            let resolved: String = store.lock()?.query_row(
+                guidance,
+                ["resolved_quiescent", reason.as_str()],
+                |row| row.get(0),
+            )?;
+            assert_eq!(resolved, record);
+            drop(store);
+            std::fs::remove_dir_all(root)?;
+        }
+
+        for change in [
+            "UPDATE sessions SET capture_state='failed',capture_error='late failure'",
+            "UPDATE resume_invocations SET prior_exit_json=json_remove(prior_exit_json,'$._prior_capture.sequence')",
+        ] {
+            let pair = native_pty_system().openpty(PtySize::default())?;
+            let (root, store, mut capture) = recheck_capture(pair.master.as_ref(), true)?;
+            let failure = capture.finish_refusal(SpawnFailure::after_intent(anyhow!("refused")));
+            drop(capture);
+            store.lock()?.execute(change, [])?;
+            store.lock()?.execute_batch(
+                "CREATE TEMP TRIGGER skip_hold BEFORE INSERT ON recovery_records
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )?;
+            let failed = store
+                .finish_spawn_failure("s", "g", "attempted", &failure, true)
+                .unwrap_err();
+            assert!(failed.to_string().contains("recovery hold"), "{failed:#}");
+            assert_eq!(store.session_json("s")?["launch_state"], "spawning");
+            store.lock()?.execute_batch("DROP TRIGGER skip_hold")?;
+            let held = store
+                .finish_spawn_failure("s", "g", "attempted", &failure, true)
+                .unwrap_err();
+            assert!(held.is::<crate::trip::TripOutcomeUnknown>(), "{held:#}");
+            let watch = store.session_json("s")?;
+            assert_eq!(watch["transcript_epoch"], "attempted");
+            assert_eq!(watch["launch_state"], "provider_nondelivery_cleanup_unknown");
+            assert!(watch["exit"].is_null());
+            store.lock()?.query_row(
+                "SELECT 1 FROM review_requests WHERE id='repeat' AND budget_spent_at IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM operation_receipts WHERE json_extract(result_json,'$.proven_nondelivery'))",
+                [],
+                |_| Ok(()),
+            )?;
             drop(store);
             std::fs::remove_dir_all(root)?;
         }
@@ -5458,6 +6692,21 @@ mod tests {
     fn fast_startup_exit_retains_output_without_accepting_or_replaying_launch() {
         use base64::Engine;
         use std::os::unix::fs::PermissionsExt;
+
+        let mut row = process(4_000_001, std::process::id(), "first");
+        row.pgid = row.pid as i32;
+        let leader = ProcessGenerationAnchor {
+            pid: row.pid,
+            process_group_id: row.pgid,
+            native_start_marker: row.start.clone(),
+            boot_identity: "boot".into(),
+        };
+        let current = |pid, rows: &[ProcessInfo]| child_group_current(&leader, pid, "boot", rows);
+        assert!(current(Some(row.pid), std::slice::from_ref(&row)));
+        assert!(!current(None, std::slice::from_ref(&row)));
+        assert!(!current(Some(row.pid), &[]));
+        row.start = "reused".into();
+        assert!(!current(Some(row.pid), &[row]));
 
         let root = std::env::temp_dir().join(format!(
             "agentpane-startup-capture-{}",
@@ -5710,6 +6959,10 @@ exit 23
             manager_notice: tokio::sync::Notify::new(),
             agy_turn: Mutex::new(None),
             reader_pending: Arc::new(AtomicBool::new(false)),
+            reader: TerminalReader {
+                eof: true.into(),
+                ..Default::default()
+            },
             _master: Mutex::new(None),
         })
     }
@@ -5768,8 +7021,453 @@ exit 23
             self.sessions
                 .write()
                 .unwrap()
-                .insert(binding.session_id.clone(), handle);
+                .insert(binding.session_id.clone(), SessionEntry::Attached(handle));
         }
+    }
+
+    #[test]
+    fn terminal_grace_starts_at_empty_root_exit_and_closes_once() -> Result<()> {
+        for (stopped, expired, failed, early) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (true, true, true, false),
+            (false, false, true, false),
+            (false, true, true, false),
+            (false, false, false, true),
+        ] {
+            let (root, app, binding, _) =
+                crate::server::web_operation_tests::server_test_application();
+            let id = &binding.session_id;
+            let mut handle =
+                make_handle(id, SessionOwner::RoleGeneration(binding.role_generation_id));
+            let h = Arc::get_mut(&mut handle).unwrap();
+            h.transcript_epoch = binding.transcript_epoch;
+            h.group_leader.boot_identity = system_boot_identity()?;
+            let reboot = stopped && expired && failed;
+            if reboot {
+                let (platform, _) = h.group_leader.boot_identity.rsplit_once(':').unwrap();
+                h.group_leader.boot_identity = format!("{platform}:{}", uuid::Uuid::new_v4());
+            }
+            let start = Instant::now();
+            *h.first_stop_requested_at.lock().unwrap() = stopped.then_some(start);
+            h.reader_pending.store(true, Ordering::Release);
+            h.reader.eof.store(early, Ordering::Release);
+            h.reader.failed.store(failed, Ordering::Release);
+            if early {
+                app.store.lock()?.execute(
+                    "UPDATE sessions SET process_identity_json=NULL,launch_state='spawning',status='launch_reserved' WHERE id=?1", [id],
+                )?;
+                assert!(!app.store.mark_capture_complete(
+                    id,
+                    &h.transcript_epoch,
+                    &serde_json::to_string(&h.process)?,
+                    None
+                )?);
+                assert!(!app.supervisor.terminal_closed_locked(h, None)?);
+                let mut leader = process(42, std::process::id(), "reused");
+                leader.pgid = 42;
+                let mut member = process(44, 1, "startup member");
+                member.pgid = 42;
+                let unrelated = process(45, 1, "unrelated");
+                app.store.lock()?.execute(
+                    "UPDATE sessions SET recovery_anchor_json=?1,launch_boot_identity=?2,
+                       recovery_root_pid=42,recovery_process_group_id=42 WHERE id=?3",
+                    rusqlite::params![
+                        serde_json::to_string(&h.group_leader)?,
+                        h.group_leader.boot_identity,
+                        id
+                    ],
+                )?;
+                let collect = |leader: &ProcessInfo| {
+                    app.supervisor.retain_owned_members(
+                        id,
+                        &h.transcript_epoch,
+                        &h.process,
+                        &h.group_leader,
+                        &[],
+                        &[leader.clone(), member.clone(), unrelated.clone()],
+                    )
+                };
+                assert!(!collect(&leader)?.contains_key(&44));
+                leader.start = h.group_leader.native_start_marker.clone();
+                let known = collect(&leader)?;
+                assert!(!known.contains_key(&45));
+                *h.known_members.lock().unwrap() = known;
+            }
+            app.store.lock()?.execute(
+                "UPDATE sessions SET status=CASE WHEN ?4 THEN 'interrupt_requested' ELSE 'running' END,
+                  launch_state='started',process_identity_json=?1,recovery_anchor_json=?2,launch_boot_identity=?3,
+                  recovery_root_pid=42,recovery_process_group_id=42,interrupt_requested_at=CASE WHEN ?4 THEN ?6 END
+                 WHERE id=?5",
+                rusqlite::params![serde_json::to_string(&h.process)?, serde_json::to_string(&h.group_leader)?,
+                    h.group_leader.boot_identity, stopped, id,
+                    (Utc::now() - Duration::seconds(GRACEFUL_STOP_SECONDS + 1)).to_rfc3339()],
+            )?;
+            app.supervisor
+                .sessions
+                .write()
+                .unwrap()
+                .insert(id.clone(), SessionEntry::Attached(Arc::clone(&handle)));
+            assert!(app.supervisor.require_launch_slot(id).is_err());
+            let h = handle.as_ref();
+            if early {
+                let mut leader = process(42, std::process::id(), "reused");
+                leader.pgid = 42;
+                let mut member = process(43, 1, "reparented");
+                member.pgid = 42;
+                let mut moved = member.clone();
+                moved.pgid = 43;
+                let outside = std::slice::from_ref(&moved);
+                let mut startup_moved = process(44, 1, "startup member");
+                startup_moved.pgid = 44;
+                assert_eq!(
+                    app.supervisor
+                        .remaining_members(h, std::slice::from_ref(&startup_moved))?
+                        .len(),
+                    1
+                );
+                startup_moved.start = "new-generation".into();
+                assert!(app
+                    .supervisor
+                    .remaining_members(h, &[startup_moved])?
+                    .is_empty());
+                assert!(Store::open(&app.paths.database)?.lock()?.query_row(
+                    "SELECT count(*)=1 AND max(pid=44 AND native_start_marker='startup member'
+                       AND process_group_id=42 AND parent_pid=1)
+                     FROM session_processes WHERE session_id=?1",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                app.supervisor
+                    .observe_members(h, &[leader.clone(), member.clone()])?;
+                assert!(app.supervisor.remaining_members(h, outside)?.is_empty());
+                leader.start = h.group_leader.native_start_marker.clone();
+                app.supervisor.observe_members(h, &[leader, member])?;
+                app.supervisor.observe_members(h, outside)?;
+                assert_eq!(app.supervisor.remaining_members(h, outside)?.len(), 1);
+                assert!(app.store.lock()?.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_processes WHERE session_id=?1
+                       AND pid=43 AND native_start_marker='reparented' AND process_group_id=42)",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                moved.start = "new-generation".into();
+                assert!(app.supervisor.remaining_members(h, &[moved])?.is_empty());
+                assert!(app.supervisor.remaining_members(h, &[])?.is_empty());
+
+                let target = StopTarget::read(&*app.store.lock()?, id)?;
+                let mut stop_member = process(48, 1, "stop member");
+                stop_member.pgid = 42;
+                assert!(app
+                    .supervisor
+                    .select_stop_group(
+                        &target,
+                        Some(h),
+                        &h.group_leader.boot_identity,
+                        std::slice::from_ref(&stop_member),
+                    )
+                    .is_err());
+                stop_member.pgid = 48;
+                assert_eq!(
+                    app.supervisor.remaining_members(h, &[stop_member])?.len(),
+                    1
+                );
+
+                let (_, before_recovery) = app.supervisor.member_evidence(h, &[])?;
+                assert!(crate::recovery::retain_group_members(
+                    &app.store,
+                    id,
+                    &h.transcript_epoch,
+                    Some(&serde_json::to_string(&h.process)?),
+                    &h.group_leader,
+                    &[(46, 42, "recovery member".into())],
+                )?);
+                assert!(!h.known_members.lock().unwrap().contains_key(&46));
+                assert!(!app.supervisor.settle_attached_exit_locked(
+                    h,
+                    &portable_pty::ExitStatus::with_exit_code(0),
+                    start,
+                    &before_recovery,
+                    "attachment_transcript_reconciliation",
+                )?);
+                assert!(app.store.lock()?.query_row(
+                    "SELECT status='running' AND exit_json IS NULL FROM sessions WHERE id=?1",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                let mut recovered = process(46, 1, "recovery member");
+                recovered.pgid = 46;
+                assert_eq!(
+                    app.supervisor
+                        .remaining_members(h, std::slice::from_ref(&recovered))?
+                        .len(),
+                    1
+                );
+                let mut descendant = process(47, 46, "recovery child");
+                descendant.pgid = 47;
+                app.supervisor
+                    .observe_members(h, &[recovered.clone(), descendant.clone()])?;
+                assert_eq!(app.supervisor.remaining_members(h, &[descendant])?.len(), 1);
+                recovered.start = "new-generation".into();
+                assert!(app
+                    .supervisor
+                    .remaining_members(h, &[recovered])?
+                    .is_empty());
+            }
+            let exit = portable_pty::ExitStatus::with_exit_code(0);
+            let settle = |ms| {
+                let (_, members) = app.supervisor.member_evidence(h, &[])?;
+                app.supervisor.settle_attached_exit_locked(
+                    h,
+                    &exit,
+                    start + StdDuration::from_millis(ms),
+                    &members,
+                    "attachment_transcript_reconciliation",
+                )
+            };
+            let counts = || {
+                app.store.lock()?.query_row(
+                "SELECT (SELECT count(*) FROM audit_events WHERE event_code LIKE 'session.terminal.%'),
+                        (SELECT count(*) FROM recovery_records)", [],
+                |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i32>(1)?)),
+            ).map_err(anyhow::Error::from)
+            };
+            assert_eq!(settle(5000)?, early);
+            assert_eq!(counts()?, (0, 0));
+            if expired {
+                if stopped {
+                    if !reboot {
+                        app.store.lock()?.execute_batch(
+                            "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+                             VALUES('pause','attempt','pause_now','draining',1,'{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+                        )?;
+                    }
+                    let deadline = app.store.interrupt_deadline_candidates()?.pop().unwrap();
+                    assert!(app.store.mark_interrupt_deadline_recovery(
+                        &deadline,
+                        &serde_json::json!({"source":"terminal_unresolved"}),
+                        false,
+                    )?);
+                } else if failed {
+                    app.store.lock()?.execute(
+                        "INSERT INTO recovery_records(id,session_id,attempt_id,state,detail_json,created_at,updated_at)
+                         VALUES('other',?1,'attempt','attention_required','{}','now','now')", [id],
+                    )?;
+                    h.reader_pending.store(false, Ordering::Release);
+                    assert!(!settle(5100)?);
+                    assert_eq!(counts()?, (1, 2));
+                    assert!(app.store.lock()?.query_row(
+                        "SELECT detail_json='{}' FROM recovery_records WHERE id='other'",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )?);
+                }
+                assert!(!settle(7000)?);
+                assert!(!settle(7001)?);
+                assert_eq!(counts()?, (1, 2));
+                let reopened = Store::open(&app.paths.database)?;
+                assert!(crate::store::unresolved_terminal(&*reopened.lock()?, id)?);
+                if !reboot {
+                    assert!(crate::recovery::verify_session_quiescent(&reopened, id).is_err());
+                }
+            }
+            let end = if expired { 7100 } else { 5100 };
+            if !reboot {
+                h.reader.eof.store(true, Ordering::Release);
+                assert!(settle(end)? && settle(end)?);
+                app.supervisor.require_launch_slot(id)?;
+                assert_eq!(counts()?, if expired { (2, 2) } else { (0, 0) });
+                assert!(app.store.lock()?.query_row(
+                    "SELECT status='exited' AND json_extract(exit_json,'$.app_stop_requested')=?2
+                     AND capture_state=CASE WHEN ?3 THEN 'failed' ELSE 'complete' END
+                     AND (SELECT count(*) FROM workflow_execution_boundaries WHERE session_id=?1 AND kind='ended')=1
+                     FROM sessions WHERE id=?1",
+                    rusqlite::params![id, stopped, failed], |r| r.get::<_, bool>(0),
+                )?);
+            }
+            if stopped && expired {
+                let reopened = crate::operations::Application::new(
+                    app.paths.clone(),
+                    Store::open(&app.paths.database)?,
+                    std::env::current_exe()?,
+                )?;
+                let (terminal, version, exit): (String, i64, Option<String>) = reopened.store.lock()?.query_row(
+                    "SELECT r.id,t.version,s.exit_json FROM recovery_records r JOIN sessions s ON s.id=r.session_id
+                     JOIN tasks t ON t.id='task' WHERE s.id=?1 AND json_extract(r.detail_json,'$.kind')='terminal_unresolved'",
+                    [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                if reboot {
+                    reopened.store.lock()?.execute(
+                        "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,
+                           evidence_json,created_at,launch_boot_identity)
+                         VALUES('check','attempt','fixture','/usr/bin/true','[]','.','recovery_required','{}','2026-01-01T00:00:00Z',?1)",
+                        [&h.group_leader.boot_identity],
+                    )?;
+                    reopened.store.lock()?.execute_batch(
+                        "INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+                         VALUES('check-recovery','attempt','attention_required',json_object('check_id','check'),
+                                '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+                    )?;
+                } else {
+                    assert!(reopened.store.lock()?.query_row(
+                        "SELECT state='recovery_required' AND EXISTS(SELECT 1 FROM recovery_records
+                           WHERE state='resolved_graceful_stop_quiescent'
+                             AND json_extract(detail_json,'$.next_disposition')='remaining_exact_ownership')
+                         FROM controls WHERE id='pause'", [], |r| r.get::<_, bool>(0),
+                    )?);
+                }
+                let confirm =
+                    |recovery_id: String, session_id: Option<String>, expected_version| {
+                        let command = crate::domain::HumanCommand::ResolveRecovery {
+                            operation_id: format!("confirm-{recovery_id}"),
+                            recovery_id,
+                            task_id: "task".into(),
+                            attempt_id: "attempt".into(),
+                            session_id,
+                            expected_version,
+                            decision: "confirm_quiescent".into(),
+                            evidence: "Verify remaining ownership".into(),
+                        };
+                        let result = reopened.execute_human_command(&command)?;
+                        assert_eq!(result.version, Some(expected_version + 1));
+                        assert_eq!(
+                            serde_json::to_value(&result)?,
+                            serde_json::to_value(reopened.execute_human_command(&command)?)?
+                        );
+                        Ok::<_, anyhow::Error>(result.state)
+                    };
+                let state = confirm(terminal, Some(id.clone()), version)?;
+                if reboot {
+                    assert_eq!(state, "recovery_identity_confirmed_more_pending");
+                    assert!(reopened.store.lock()?.query_row(
+                        "SELECT status='needs_recovery' AND NOT EXISTS(SELECT 1 FROM restart_candidates)
+                         AND EXISTS(SELECT 1 FROM recovery_records WHERE state='resolved_graceful_stop_quiescent'
+                           AND json_extract(detail_json,'$.next_disposition')='remaining_exact_ownership')
+                         FROM attempts WHERE id='attempt'", [], |r| r.get::<_, bool>(0),
+                    )?);
+                    assert_eq!(
+                        confirm("check-recovery".into(), None, version + 1)?,
+                        "recovery_quiescence_confirmed"
+                    );
+                } else {
+                    assert_eq!(state, "recovery_quiescence_confirmed");
+                    assert!(reopened.store.lock()?.query_row(
+                        "SELECT s.exit_json=?1 AND c.state='requested' AND t.attention='pause_requested'
+                           AND json_extract(c.payload_json,'$.recovered_quiescent')=1
+                         FROM sessions s,controls c,tasks t WHERE s.id=?2 AND c.id='pause' AND t.id='task'",
+                        rusqlite::params![exit, id], |r| r.get::<_, bool>(0),
+                    )?);
+                }
+                assert!(reopened.store.lock()?.query_row(
+                    "SELECT t.version=?1 AND t.attention=CASE WHEN ?2 THEN 'restart_parked' ELSE 'pause_requested' END
+                       AND (SELECT count(*) FROM restart_candidates WHERE state='parked'
+                         AND json_extract(result_json,'$.automatic_resume')=0)=?2
+                       AND EXISTS(SELECT 1 FROM recovery_records WHERE state='resolved_graceful_stop_quiescent'
+                         AND json_extract(detail_json,'$.next_disposition')=
+                             CASE WHEN ?2 THEN 'fresh_dispatch_hold_available' ELSE 'pause_now_pending' END)
+                       AND EXISTS(SELECT 1 FROM sessions WHERE id!=?3 AND status='running')
+                       AND (SELECT count(*) FROM audit_events WHERE event_code='session.graceful_stop.recovery_quiescent')=1
+                       AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE state='attention_required'
+                         OR json_extract(detail_json,'$.next_disposition')='remaining_exact_ownership')
+                     FROM tasks t WHERE t.id='task'",
+                    rusqlite::params![version + 1 + i64::from(reboot), reboot, id], |r| r.get::<_, bool>(0),
+                )?);
+            }
+            if !stopped && !expired {
+                let next = make_handle(id, h.owner.clone());
+                let epoch = &next.transcript_epoch;
+                {
+                    let db = app.store.lock()?;
+                    db.execute(
+                        "UPDATE sessions SET capability_key='fixture',capability_identity_json='{}'
+                         WHERE id=?1 AND status='exited'",
+                        [id],
+                    )?;
+                    db.execute(
+                        "INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,
+                           prior_transcript_epoch,prior_exit_json,prior_launch_boot_identity,
+                           prior_recovery_anchor_json,prior_recovery_root_pid,prior_recovery_process_group_id,
+                           launch_config_json,capability_key,capability_identity_json,state,created_at,updated_at)
+                         SELECT 'resume',id,resume_count+1,?2,transcript_epoch,exit_json,launch_boot_identity,
+                           recovery_anchor_json,recovery_root_pid,recovery_process_group_id,
+                           launch_config_json,capability_key,capability_identity_json,'reserved',created_at,updated_at
+                         FROM sessions WHERE id=?1",
+                        [id, epoch],
+                    )?;
+                    db.execute(
+                        "UPDATE role_generations SET status='launch_reserved' WHERE id=?1",
+                        [h.owner.id()],
+                    )?;
+                    db.execute(
+                        "UPDATE sessions SET status='launch_reserved',launch_state='reserved',
+                           resume_count=resume_count+1,transcript_epoch=?2,exit_json=NULL,
+                           interrupt_requested_at=NULL,launch_error=NULL,readiness_state='unknown'
+                         WHERE id=?1 AND status='exited'",
+                        [id, epoch],
+                    )?;
+                }
+                let admit = || {
+                    app.store.begin_spawn(
+                        id,
+                        epoch,
+                        &h.owner,
+                        &h.group_leader.boot_identity,
+                        None,
+                        None,
+                    )
+                };
+                if early {
+                    admit()?;
+                    assert!(admit().is_err());
+                    app.supervisor
+                        .sessions
+                        .write()
+                        .unwrap()
+                        .insert(id.clone(), SessionEntry::Attached(Arc::clone(&next)));
+                    assert!(!settle(end)?);
+                    app.supervisor.remove_settled_handle(h)?;
+                    assert!(Arc::ptr_eq(&app.supervisor.handle(id)?, &next));
+                    assert!(app.supervisor.require_launch_slot(id).is_err());
+                } else {
+                    app.store.lock()?.execute(
+                        "UPDATE resume_invocations SET prior_launch_boot_identity='conflict' WHERE id='resume'",
+                        [],
+                    )?;
+                    assert!(admit().is_err());
+                    if failed {
+                        let error = app
+                            .store
+                            .refuse_reservation(id, h.owner.id(), epoch, "refused", true)
+                            .unwrap_err();
+                        assert!(error.is::<crate::trip::TripOutcomeUnknown>(), "{error:#}");
+                    } else {
+                        let reopened = Store::open(&app.paths.database)?;
+                        let mut db = reopened.lock()?;
+                        let tx = db.transaction()?;
+                        assert!(!Store::recover_reserved_resume_in(&tx, id)?);
+                        tx.commit()?;
+                    }
+                    let reopened = Store::open(&app.paths.database)?;
+                    assert!(reopened.lock()?.query_row(
+                        "SELECT s.status='recovery_required' AND s.exit_json IS NULL
+                           AND s.transcript_epoch=i.transcript_epoch AND s.launch_boot_identity=?1
+                           AND i.state='proven_nondelivery_cleanup_unknown' AND i.process_identity_json IS NULL
+                           AND i.prior_launch_boot_identity='conflict' AND r.state='attention_required'
+                           AND json_extract(r.detail_json,'$.provider_delivery')='proven_nondelivery'
+                           AND json_extract(r.detail_json,'$.exact_retry_allowed_after_positive_quiescence')=0
+                           AND json_extract(r.detail_json,'$.fresh_replacement_allowed_after_positive_quiescence')=0
+                         FROM resume_invocations i JOIN sessions s ON s.id=i.session_id
+                         JOIN recovery_records r ON r.session_id=s.id WHERE i.id='resume'",
+                        [&h.group_leader.boot_identity],
+                        |r| r.get::<_, bool>(0),
+                    )?);
+                }
+            }
+            std::fs::remove_dir(&app.paths.socket_dir)?;
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -5781,7 +7479,7 @@ exit 23
         let attach = || {
             let handle = make_handle("session", SessionOwner::RoleGeneration("g".into()));
             let mut sessions = supervisor.sessions.write().unwrap();
-            sessions.insert("session".into(), handle);
+            sessions.insert("session".into(), SessionEntry::Attached(handle));
         };
         attach();
         let wait =
@@ -6104,7 +7802,7 @@ exit 23
                    VALUES('s','g','codex','interrupt_requested','{}','fixture','epoch','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
             ).unwrap();
         }
-        let error = deliver_setup_retained_first_turn_signal(&store, "s", 42, |_| {
+        let error = deliver_setup_retained_first_turn_signal(&store, "s", "epoch", 42, |_| {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         })
         .unwrap_err()
@@ -6198,7 +7896,7 @@ exit 23
         let pty = native_pty_system().openpty(PtySize::default()).unwrap();
         supervisor.sessions.write().unwrap().insert(
             "s".into(),
-            Arc::new(SessionHandle {
+            SessionEntry::Attached(Arc::new(SessionHandle {
                 session_id: "s".into(),
                 owner: SessionOwner::RoleGeneration("g".into()),
                 transcript_epoch: "epoch".into(),
@@ -6224,13 +7922,17 @@ exit 23
                 manager_notice: tokio::sync::Notify::new(),
                 agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
+                reader: TerminalReader {
+                    eof: true.into(),
+                    ..Default::default()
+                },
                 _master: Mutex::new(Some(pty.master)),
-            }),
+            })),
         );
         let unrelated_pty = native_pty_system().openpty(PtySize::default()).unwrap();
         supervisor.sessions.write().unwrap().insert(
             "unrelated".into(),
-            Arc::new(SessionHandle {
+            SessionEntry::Attached(Arc::new(SessionHandle {
                 session_id: "unrelated".into(),
                 owner: SessionOwner::RoleGeneration("unrelated-generation".into()),
                 transcript_epoch: "unrelated-epoch".into(),
@@ -6259,8 +7961,12 @@ exit 23
                 manager_notice: tokio::sync::Notify::new(),
                 agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
+                reader: TerminalReader {
+                    eof: true.into(),
+                    ..Default::default()
+                },
                 _master: Mutex::new(Some(unrelated_pty.master)),
-            }),
+            })),
         );
         supervisor.fail_process_inventory_for_tests(Some("fixture inventory unavailable"));
 
@@ -6487,13 +8193,17 @@ exit 23
             manager_notice: tokio::sync::Notify::new(),
             agy_turn: Mutex::new(None),
             reader_pending: Arc::new(AtomicBool::new(false)),
+            reader: TerminalReader {
+                eof: true.into(),
+                ..Default::default()
+            },
             _master: Mutex::new(Some(pty.master)),
         });
         app.supervisor
             .sessions
             .write()
             .unwrap()
-            .insert("s".into(), handle.clone());
+            .insert("s".into(), SessionEntry::Attached(handle.clone()));
         let state = || {
             let connection = store.lock().unwrap();
             connection
@@ -6685,7 +8395,7 @@ exit 23
                 drop(connection);
                 app.supervisor.sessions.write().unwrap().insert(
                     session.into(),
-                    Arc::new(SessionHandle {
+                    SessionEntry::Attached(Arc::new(SessionHandle {
                         session_id: session.into(),
                         owner: SessionOwner::RoleGeneration(generation.into()),
                         transcript_epoch: "epoch".into(),
@@ -6705,8 +8415,12 @@ exit 23
                         manager_notice: tokio::sync::Notify::new(),
                         agy_turn: Mutex::new(None),
                         reader_pending: Arc::new(AtomicBool::new(false)),
+                        reader: TerminalReader {
+                            eof: true.into(),
+                            ..Default::default()
+                        },
                         _master: Mutex::new(Some(pty.master)),
-                    }),
+                    })),
                 );
                 for _ in 0..200 {
                     if root.join(format!("{session}.ready")).exists() {
@@ -7010,6 +8724,23 @@ exit 23
                 assert!(app.execute_human_command(&changed_request).is_err());
                 assert!(!root.join("s.signals").exists());
                 assert!(!root.join("other.signals").exists());
+                app.supervisor
+                    .inspect_agy_account(|| {
+                        let active = app.supervisor.active_session_ids()?;
+                        assert!(active.iter().any(|id| id == "other"));
+                        let drain = app.begin_drain()?;
+                        assert_eq!(drain["process_inventory"]["state"], "observed");
+                        assert_eq!(drain["agy_inspection_pending"], true);
+                        assert_eq!(drain["interrupt_requested"], serde_json::json!(["other"]));
+                        let repeat = app.begin_drain()?;
+                        assert_eq!(repeat["interrupt_requested"], serde_json::json!([]));
+                        assert_eq!(
+                            repeat["already_interrupt_requested"],
+                            serde_json::json!(["other"])
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
                 drop(app);
                 drop(groups);
                 std::fs::remove_dir_all(root).unwrap();
@@ -7408,15 +9139,220 @@ exit 23
 
     #[test]
     fn graceful_stop_deadline_stays_durable_across_an_explicit_safe_retry() {
-        exercise_stop_deadline(false);
+        exercise_stop_deadline(false, false, None);
+        exercise_stop_deadline(false, true, Some("delivery unconfirmed"));
+        exercise_stop_deadline(false, true, None);
     }
 
     #[test]
     fn graceful_stop_deadline_preserves_end_and_retries_only_the_reviewed_invocation() {
-        exercise_stop_deadline(true);
+        exercise_stop_deadline(true, false, None);
     }
 
-    fn exercise_stop_deadline(ending: bool) {
+    fn exercise_cleanup_hold(root: &std::path::Path, seed: &dyn Fn(&Store)) {
+        let leader = ProcessGenerationAnchor {
+            pid: 2_000_000_006,
+            process_group_id: 2_000_000_006,
+            native_start_marker: "wrapper".into(),
+            boot_identity: system_boot_identity().unwrap(),
+        };
+        let group = leader.process_group_id;
+        let pid = std::process::id();
+        let birth = native_start_marker(pid).unwrap();
+        for (case, start) in [
+            ("live", birth.as_str()),
+            ("replaced", "earlier birth"),
+            ("mismatched", "earlier birth"),
+            ("resumed", "earlier birth"),
+        ] {
+            let paths = crate::config::InstancePaths::resolve(Some(root.join(case))).unwrap();
+            paths.create().unwrap();
+            let store = Store::open(&paths.database).unwrap();
+            seed(&store);
+            let resumed = case == "resumed";
+            {
+                let db = store.lock().unwrap();
+                db.execute(
+                    "UPDATE role_generations SET status='launch_reserved' WHERE id='g'",
+                    [],
+                )
+                .unwrap();
+                db.execute(
+                    "UPDATE sessions SET status='launch_reserved',launch_state='spawning',
+                       launch_boot_identity=?1,resume_count=?2 WHERE id='s'",
+                    rusqlite::params![leader.boot_identity, i64::from(resumed)],
+                )
+                .unwrap();
+                if resumed {
+                    db.execute(
+                        "INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,prior_transcript_epoch,
+                           launch_config_json,capability_key,capability_identity_json,state,created_at,updated_at)
+                         VALUES('turn','s',1,'epoch','prior','{}','fixture','{}','spawning',
+                           '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                        [],
+                    )
+                    .unwrap();
+                }
+            }
+            store.record_session_anchor("s", "epoch", &leader).unwrap();
+            let failure = SpawnFailure::ProvenNondelivery {
+                spent: true,
+                target_held: false,
+                reason: "wrapper".into(),
+                inventory_unavailable: None,
+                owned_process_state: OwnedProcessState::Uncertain {
+                    root_pid: Some(leader.pid),
+                    process_group_id: Some(group),
+                    members: Vec::new(),
+                },
+            };
+            assert_eq!(
+                store
+                    .finish_spawn_failure("s", "g", "epoch", &failure, resumed)
+                    .unwrap(),
+                (false, false)
+            );
+            let hold = || {
+                store
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT id,process_identity_json FROM recovery_records
+                         WHERE session_id='s' AND state='attention_required'",
+                        [],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .unwrap()
+            };
+            let replace_identity = |identity: &str| {
+                assert_eq!(
+                    store
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE recovery_records SET process_identity_json=?1 WHERE session_id='s'",
+                            [identity],
+                        )
+                        .unwrap(),
+                    1
+                );
+            };
+            let current = |identity: &str| {
+                crate::workflow::nondelivery_recovery_identity_current(
+                    &store.lock().unwrap(),
+                    "s",
+                    identity,
+                )
+                .unwrap()
+            };
+            let count = |store: &Store| {
+                store
+                    .lock()
+                    .unwrap()
+                    .query_row("SELECT count(*) FROM session_processes", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .unwrap()
+            };
+            let observe = |store: &Store, epoch: &str, rows: &[(u32, i32, String)]| {
+                crate::recovery::retain_group_members(store, "s", epoch, None, &leader, rows)
+            };
+            let (record, before) = hold();
+            assert!(current(&before));
+            let member = (pid, group, start.to_owned());
+            let rows = std::slice::from_ref(&member);
+            if case == "mismatched" {
+                let mut anticipated: serde_json::Value = serde_json::from_str(&before).unwrap();
+                anticipated["observed_members"] = serde_json::json!([{
+                    "pid":pid,"parent_pid":null,"process_group_id":group,"native_start_marker":start
+                }]);
+                replace_identity(&anticipated.to_string());
+                assert!(observe(&store, "epoch", rows).is_err());
+                assert_eq!(count(&store), 0);
+                assert!(!current(&hold().1));
+                let unrelated = r#"{"provider_spawned":false}"#;
+                replace_identity(unrelated);
+                assert!(observe(&store, "epoch", rows).unwrap());
+                assert_eq!(hold().1, unrelated);
+                assert!(!current(unrelated));
+                std::fs::remove_dir(&paths.socket_dir).unwrap();
+                continue;
+            }
+            let reused = (leader.pid, group, "reused".to_owned());
+            assert!(!observe(&store, "epoch", &[reused, member.clone()]).unwrap());
+            assert!(observe(&store, "replaced", rows).is_err());
+            let readonly = Store::open_current_readonly(&paths.database).unwrap();
+            assert!(!observe(&readonly, "epoch", rows).unwrap());
+            drop(readonly);
+            store
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER skip_member BEFORE INSERT ON session_processes
+                     BEGIN SELECT RAISE(IGNORE); END;",
+                )
+                .unwrap();
+            assert!(observe(&store, "epoch", rows).is_err());
+            store
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER skip_member;")
+                .unwrap();
+            assert_eq!(count(&store), 0);
+            assert_eq!(hold().1, before);
+
+            assert!(observe(&store, "epoch", rows).unwrap());
+            let respaced = (pid, group, start.replace(' ', "  "));
+            assert!(!observe(&store, "epoch", &[respaced]).unwrap());
+            assert_eq!(count(&store), 1);
+            let after = hold().1;
+            assert!(current(&after));
+            assert_eq!(after == before, resumed);
+            if resumed {
+                std::fs::remove_dir(&paths.socket_dir).unwrap();
+                continue;
+            }
+            assert!(!current(&before));
+            let version = store
+                .lock()
+                .unwrap()
+                .query_row("SELECT version FROM tasks WHERE id='t'", [], |r| r.get(0))
+                .unwrap();
+            drop(store);
+
+            let store = Store::open(&paths.database).unwrap();
+            let app = crate::operations::Application::new(
+                paths,
+                store.clone(),
+                std::env::current_exe().unwrap(),
+            )
+            .unwrap();
+            let confirmed =
+                app.execute_human_command(&crate::domain::HumanCommand::ResolveRecovery {
+                    operation_id: "confirm-cleanup".into(),
+                    task_id: "t".into(),
+                    attempt_id: "a".into(),
+                    recovery_id: record,
+                    session_id: Some("s".into()),
+                    expected_version: version,
+                    decision: "confirm_quiescent".into(),
+                    evidence: "wrapper gone".into(),
+                });
+            if case == "live" {
+                assert!(confirmed.is_err());
+                let blocked = crate::recovery::verify_session_quiescent(&store, "s").unwrap_err();
+                assert!(blocked.to_string().contains("remain live"), "{blocked:#}");
+            } else {
+                confirmed.unwrap();
+                let late = (2_000_000_008, group, "late".to_owned());
+                assert!(!observe(&store, "epoch", &[late]).unwrap());
+                assert_eq!(count(&store), 1);
+            }
+            std::fs::remove_dir(&app.paths.socket_dir).unwrap();
+        }
+    }
+
+    fn exercise_stop_deadline(ending: bool, read_failed: bool, interrupt_error: Option<&str>) {
         let root = std::env::temp_dir().join(format!(
             "agentpane-graceful-stop-deadline-{}",
             uuid::Uuid::new_v4()
@@ -7468,7 +9404,7 @@ exit 23
             boot_identity: system_boot_identity().unwrap(),
         };
         let requested_at = (Utc::now() - Duration::seconds(GRACEFUL_STOP_SECONDS + 1)).to_rfc3339();
-        {
+        let seed = |store: &Store| {
             let connection = store.lock().unwrap();
             connection
                 .execute_batch(
@@ -7488,6 +9424,13 @@ exit 23
                        VALUES('setting','t','implementer',1,'{}','g','2026-01-01T00:00:00Z');",
                 )
                 .unwrap();
+        };
+        seed(&store);
+        if !ending && !read_failed {
+            exercise_cleanup_hold(&root, &seed);
+        }
+        {
+            let connection = store.lock().unwrap();
             connection
                 .execute(
                     "UPDATE sessions SET process_identity_json=?1,interrupt_requested_at=?2,
@@ -7546,6 +9489,56 @@ exit 23
             .is_empty());
         }
         let supervisor = Supervisor::new(store.clone(), root.join("transcripts"));
+        if read_failed {
+            store.lock().unwrap().execute_batch(
+                r#"UPDATE sessions SET launch_state='started',resume_count=2,desired_running=0,
+                       native_session_id='retained' WHERE id='s';
+                   INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,prior_transcript_epoch,
+                       launch_config_json,capability_key,capability_identity_json,state,process_identity_json,created_at,updated_at)
+                   VALUES('previous','s',1,'previous-epoch','first-epoch','{}','fixture','{}','proven_nondelivery',NULL,
+                          '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+                   INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,prior_transcript_epoch,
+                       launch_config_json,capability_key,capability_identity_json,state,process_identity_json,created_at,updated_at)
+                   SELECT 'current',id,2,transcript_epoch,'first-epoch',launch_config_json,'fixture','{}',
+                          'running',process_identity_json,created_at,updated_at FROM sessions WHERE id='s';
+                   INSERT INTO restart_candidates(session_id,attempt_id,task_id,source,state,reason,result_json,created_at,updated_at)
+                   VALUES('s','a','t','planned_shutdown','resumed','exact native resume is running',
+                     '{"last_admission":{"id":"admission","expected_resume_ordinal":2},
+                       "last_resume_outcome":{"admission_id":"admission","expected_resume_ordinal":2,
+                         "state":"resumed","delivery":"running","invocation_state":"running"},
+                       "agentpane_restart_v1":{"version":1,"replacement_failures":1,"capacity_deferrals":0,
+                         "next_due_at":null,"admission":null,"batch_history":[],
+                         "batch":{"operation_id":"restart","ordinal":1,"members":["s"],"membership":"completed"}}}',
+                     '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');"#,
+            ).unwrap();
+            for _ in 0..2 {
+                assert!(store
+                    .record_terminal_observation(
+                        "s",
+                        &SessionOwner::RoleGeneration("g".into()),
+                        "epoch",
+                        &identity_json,
+                        &anchor,
+                        false,
+                        true,
+                    )
+                    .unwrap());
+            }
+            if let Some(reason) = interrupt_error {
+                store.hold_failed_interrupt("s", "epoch", reason).unwrap();
+            }
+            assert!(child.try_wait().unwrap().is_none());
+            assert!(store
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT status='interrupt_requested' AND interrupt_requested_at=?1
+                    AND capture_state='failed' AND exit_json IS NULL FROM sessions WHERE id='s'",
+                    [&requested_at],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap());
+        }
         supervisor.reconcile().unwrap();
         {
             let connection = store.lock().unwrap();
@@ -7581,24 +9574,163 @@ exit 23
                     && a.binding["transcript_epoch"] == "epoch"));
             }
             let reviewed = serde_json::to_value(&identity).unwrap();
-            assert!(supervisor
-                .recover_end_stop("s", "g", "replaced", &reviewed, true)
-                .is_err());
+            let target = StopTarget::read(&store.lock().unwrap(), "s").unwrap();
+            assert!(Supervisor::end_stop_target(
+                &store.lock().unwrap(),
+                "s",
+                "g",
+                "replaced",
+                &reviewed
+            )
+            .is_err());
             let mut stale = reviewed.clone();
             stale["native_start_marker"] = "other birth".into();
-            assert!(supervisor
-                .recover_end_stop("s", "g", "epoch", &stale, true)
-                .is_err());
+            assert!(
+                Supervisor::end_stop_target(&store.lock().unwrap(), "s", "g", "epoch", &stale)
+                    .is_err()
+            );
             assert!(child.try_wait().unwrap().is_none());
+
+            let member_pid = 2_000_000_009;
+            let recorded = |store: &Store, pid: u32| {
+                use rusqlite::OptionalExtension;
+                store
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT process_group_id,parent_pid FROM session_processes
+                         WHERE session_id='s' AND pid=?1",
+                        [pid],
+                        |r| Ok((r.get::<_, i32>(0)?, r.get::<_, Option<u32>>(1)?)),
+                    )
+                    .optional()
+                    .unwrap()
+            };
+            let mut leader_row = process(pid, 1, &identity.native_start_marker);
+            leader_row.pgid = process_group_id;
+            let mut member = process(member_pid, 1, "stop member");
+            member.pgid = process_group_id;
+            let mut replaced = leader_row.clone();
+            replaced.start = "other birth".into();
+            let boot = anchor.boot_identity.as_str();
+            assert!(supervisor
+                .select_stop_group(&target, None, boot, &[replaced, member.clone()])
+                .is_err());
+            let rows = [leader_row, member.clone()];
+            let mut stale_target = StopTarget::read(&store.lock().unwrap(), "s").unwrap();
+            stale_target.epoch = "replaced".into();
+            assert!(supervisor
+                .select_stop_group(&stale_target, None, boot, &rows)
+                .is_err());
+            assert!(supervisor
+                .select_stop_group(&target, None, "other boot", &rows)
+                .is_err());
+            assert!(recorded(&store, member_pid).is_none());
+            let record_provider = |process_json: &str| {
+                store
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE sessions SET process_identity_json=?1 WHERE id='s'",
+                        [process_json],
+                    )
+                    .unwrap();
+            };
+            let mut provider = identity.clone();
+            provider.pid = 2_000_000_011;
+            provider.native_start_marker = "provider".into();
+            record_provider(&serde_json::to_string(&provider).unwrap());
+            let provider_gone = StopTarget::read(&store.lock().unwrap(), "s").unwrap();
+            let denied = supervisor
+                .select_stop_group(&provider_gone, None, boot, &rows)
+                .unwrap_err();
+            assert!(denied
+                .to_string()
+                .contains("generation changed before Stop"));
+            record_provider(&identity_json);
+            assert!(recorded(&store, member_pid).is_some());
             supervisor
-                .recover_end_stop("s", "g", "epoch", &reviewed, false)
+                .select_stop_group(&target, None, boot, &rows)
                 .unwrap();
+            member.pgid = member_pid as i32;
+            supervisor
+                .retain_stop_members(&target, None, std::slice::from_ref(&member))
+                .unwrap();
+            let mut moved_child = process(2_000_000_012, member_pid, "moved child");
+            moved_child.pgid = moved_child.pid as i32;
+            let mut reused_parent = member.clone();
+            reused_parent.start = "later birth".into();
+            supervisor
+                .select_stop_group(
+                    &target,
+                    None,
+                    boot,
+                    &[rows[0].clone(), reused_parent, moved_child.clone()],
+                )
+                .unwrap();
+            assert!(recorded(&store, moved_child.pid).is_none());
+            supervisor
+                .select_stop_group(
+                    &target,
+                    None,
+                    boot,
+                    &[rows[0].clone(), member.clone(), moved_child.clone()],
+                )
+                .unwrap();
+            let reopened = Store::open(&root.join("state.sqlite3")).unwrap();
+            assert_eq!(
+                recorded(&reopened, member_pid),
+                Some((process_group_id, Some(1)))
+            );
+            assert_eq!(
+                recorded(&reopened, moved_child.pid),
+                Some((moved_child.pgid, Some(member_pid)))
+            );
+            let retained = reopened
+                .lock()
+                .unwrap()
+                .prepare(
+                    "SELECT pid,native_start_marker,process_group_id FROM session_processes
+                     WHERE session_id='s'",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<(u32, String, i32)>>>()
+                .unwrap();
+            drop(reopened);
+            let absent = |inventory: &[(u32, i32, String)]| {
+                crate::recovery::verify_generation_absent_evidence(
+                    "session",
+                    "s",
+                    &retained,
+                    Some(process_group_id),
+                    Some(&anchor),
+                    Some(anchor.boot_identity.as_str()),
+                    &anchor.boot_identity,
+                    inventory,
+                )
+            };
+            assert!(absent(&[(member_pid, member.pgid, member.start)]).is_err());
+            assert!(absent(&[(member_pid, member.pgid, "later birth".into())]).is_ok());
+            assert!(absent(&[(moved_child.pid, moved_child.pgid, moved_child.start)]).is_err());
+            assert!(absent(&[(moved_child.pid, moved_child.pgid, "later birth".into())]).is_ok());
+            assert!(absent(&[]).is_ok());
+
+            let end_pid = member_pid + 1;
+            crate::workflow::end::retain_task_members_for_tests(
+                &store,
+                "t",
+                &[(end_pid, process_group_id, "end member".into())],
+            )
+            .unwrap();
+            assert_eq!(recorded(&store, end_pid), Some((process_group_id, None)));
+
+            supervisor.deliver_recovery_stop(&target, false).unwrap();
             assert_eq!(store.lock().unwrap().query_row(
                 "SELECT t.lifecycle||':'||t.version||':'||c.state FROM tasks t JOIN claims c ON c.task_id=t.id WHERE t.id='t'",
                 [], |row|row.get::<_,String>(0)).unwrap(), "ending:1:running");
-            supervisor
-                .recover_end_stop("s", "g", "epoch", &reviewed, true)
-                .unwrap();
+            supervisor.deliver_recovery_stop(&target, true).unwrap();
             child.wait().unwrap();
             supervisor.reconcile().unwrap();
             assert_eq!(
@@ -7620,7 +9752,26 @@ exit 23
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
-        supervisor.retry_graceful_stop_exact("s").unwrap();
+        if read_failed {
+            assert!(child.try_wait().unwrap().is_none());
+            assert!(crate::recovery::verify_session_quiescent(&store, "s").is_err());
+            assert!(store
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT json_extract(detail_json,'$.exact_process_live')
+                    AND EXISTS(SELECT 1 FROM occupied_claims WHERE id='claim')
+                 FROM recovery_records WHERE session_id='s'
+                   AND json_extract(detail_json,'$.kind')='graceful_stop_deadline'",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap());
+        }
+        let mut target = StopTarget::read(&store.lock().unwrap(), "s").unwrap();
+        target.require_recovery(&store.lock().unwrap()).unwrap();
+        supervisor.reserve_interrupt(&mut target).unwrap();
+        supervisor.deliver_recovery_stop(&target, false).unwrap();
         {
             let connection = store.lock().unwrap();
             assert_eq!(
@@ -7634,9 +9785,380 @@ exit 23
                 requested_at
             );
         }
-        supervisor.force_stop_exact_managed_process("s").unwrap();
+        supervisor.deliver_recovery_stop(&target, true).unwrap();
         child.wait().unwrap();
         supervisor.reconcile().unwrap();
+        let store = if read_failed {
+            let connection = store.lock().unwrap();
+            assert!(connection.query_row(
+                "SELECT status='recovery_required' AND interrupt_requested_at=?1 AND exit_json IS NULL
+                   AND EXISTS(SELECT 1 FROM occupied_claims WHERE id='claim')
+                   AND (SELECT count(*) FROM recovery_records WHERE session_id='s'
+                        AND state='attention_required' AND json_extract(detail_json,'$.kind')='graceful_stop_deadline')=1
+                   AND (SELECT count(*) FROM recovery_records WHERE session_id='s'
+                        AND state='attention_required' AND json_extract(detail_json,'$.kind')='terminal_unresolved')=1
+                   AND (SELECT count(*) FROM audit_events WHERE event_code='session.terminal.unresolved')=1
+                   AND (SELECT count(*) FROM audit_events WHERE event_code='session.graceful_stop.deadline_elapsed')=1
+                 FROM sessions WHERE id='s'", [&requested_at], |r| r.get::<_, bool>(0),
+            ).unwrap());
+            let (recovery_id, version) = connection
+                .query_row(
+                    "SELECT r.id,t.version FROM recovery_records r JOIN attempts a ON a.id=r.attempt_id
+                     JOIN tasks t ON t.id=a.task_id WHERE r.session_id='s'
+                       AND json_extract(r.detail_json,'$.kind')='terminal_unresolved'",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .unwrap();
+            drop(connection);
+            drop(supervisor);
+            drop(store);
+            let store = Store::open(&root.join("state.sqlite3")).unwrap();
+            let paths = crate::config::InstancePaths::resolve(Some(root.clone())).unwrap();
+            paths.create().unwrap();
+            let app = crate::operations::Application::new(
+                paths,
+                store.clone(),
+                std::env::current_exe().unwrap(),
+            )
+            .unwrap();
+            let command = crate::domain::HumanCommand::ResolveRecovery {
+                operation_id: "confirm-terminal".into(),
+                task_id: "t".into(),
+                attempt_id: "a".into(),
+                recovery_id: recovery_id.clone(),
+                session_id: Some("s".into()),
+                expected_version: version,
+                decision: "confirm_quiescent".into(),
+                evidence: "Check the recorded terminal after restart".into(),
+            };
+            let error = app.execute_human_command(&command).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Terminal output may still be open"),
+                "{error:#}"
+            );
+            let (platform, _) = anchor.boot_identity.rsplit_once(':').unwrap();
+            let prior_boot = format!("{platform}:{}", uuid::Uuid::new_v4());
+            for sql in [
+                "UPDATE sessions SET launch_boot_identity=?1,
+                 recovery_anchor_json=json_set(recovery_anchor_json,'$.boot_identity',?1) WHERE id='s'",
+                "UPDATE audit_events SET detail_json=json_set(detail_json,'$.boot_identity',?1)
+                 WHERE entity_id='s' AND event_code='session.terminal.unresolved'",
+                "UPDATE recovery_records SET detail_json=json_set(detail_json,'$.boot_identity',?1)
+                 WHERE session_id='s' AND json_extract(detail_json,'$.kind')='terminal_unresolved'",
+            ] {
+                assert_eq!(store.lock().unwrap().execute(sql, [&prior_boot]).unwrap(), 1);
+            }
+            let set_ordinal = |ordinal: i64| {
+                store
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE restart_candidates SET result_json=json_set(result_json,
+                     '$.last_resume_outcome.expected_resume_ordinal',?1) WHERE session_id='s'",
+                        [ordinal],
+                    )
+                    .unwrap()
+            };
+            let (expected_error, expected_state) = if interrupt_error.is_some() {
+                (
+                    "completed restart is missing its session evidence",
+                    "delivery_unknown",
+                )
+            } else {
+                assert_eq!(set_ordinal(1), 1);
+                ("completed restart does not match", "running")
+            };
+            let error = app.execute_human_command(&command).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected_error),
+                "expected {expected_error:?}, got {error:#}"
+            );
+            assert!(store.lock().unwrap().query_row(
+                "SELECT i.state=?1 AND i.error IS ?2 AND s.status='recovery_required'
+                   AND s.interrupt_requested_at=?3 AND s.capture_state='failed' AND s.exit_json IS NULL
+                   AND (SELECT count(*) FROM recovery_records WHERE state='attention_required')=2
+                   AND EXISTS(SELECT 1 FROM recovery_records WHERE id=?5 AND state='attention_required')
+                   AND EXISTS(SELECT 1 FROM recovery_records WHERE session_id=s.id
+                     AND json_extract(detail_json,'$.kind')='graceful_stop_deadline'
+                     AND json_extract(detail_json,'$.interrupt_requested_at')=?3 AND state='attention_required')
+                   AND EXISTS(SELECT 1 FROM occupied_claims WHERE id='claim')
+                   AND (SELECT version FROM tasks WHERE id='t')=?4
+                   AND NOT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id='confirm-terminal')
+                 FROM resume_invocations i JOIN sessions s ON s.id=i.session_id WHERE i.id='current'",
+                rusqlite::params![expected_state, interrupt_error, requested_at, version, recovery_id],
+                |r| r.get::<_, bool>(0),
+            ).unwrap());
+            if interrupt_error.is_some() {
+                std::fs::remove_dir(&app.paths.socket_dir).unwrap();
+                drop(app);
+                drop(store);
+                std::fs::remove_dir_all(root).unwrap();
+                return;
+            }
+            assert_eq!(set_ordinal(2), 1);
+            // Public confirmation needs its own transaction before we model the
+            // later Stop. Carry the exact producer bytes into each rollback case.
+            let confirmed_refusal = |epoch: &str| {
+                let mut paths = app.paths.clone();
+                paths.database = root.join(format!("{epoch}.sqlite3"));
+                let history = Store::open(&paths.database).unwrap();
+                seed(&history);
+                let wrapper = (epoch == "wrapper-epoch").then_some(ProcessGenerationAnchor {
+                    pid: 46,
+                    process_group_id: 46,
+                    native_start_marker: "wrapper".into(),
+                    boot_identity: prior_boot.clone(),
+                });
+                let anchor = wrapper.as_ref().map(|a| serde_json::to_string(a).unwrap());
+                {
+                    let mut db = history.lock().unwrap();
+                    let tx = db.transaction().unwrap();
+                    tx.execute_batch(
+                        "UPDATE role_generations SET status='launch_reserved' WHERE id='g';",
+                    )
+                    .unwrap();
+                    tx.execute(
+                        r#"UPDATE sessions SET status='launch_reserved',launch_state='reserved',resume_count=3,
+                           transcript_epoch=?1,native_session_id='retained',capability_key='fixture',
+                           capability_identity_json='{}',capture_state='complete',recovery_process_group_id=41,
+                           process_identity_json='{"pid":42,"process_group_id":41,"native_start_marker":"prior","observed_started_at":"2026-01-01T00:00:00Z"}'
+                           WHERE id='s'"#, [epoch],
+                    ).unwrap();
+                    tx.execute_batch(
+                        r#"INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,
+                             prior_transcript_epoch,prior_exit_json,prior_recovery_process_group_id,
+                             launch_config_json,capability_key,capability_identity_json,state,created_at,updated_at)
+                           SELECT 'ordinary',id,3,transcript_epoch,'restart-epoch','{"process_group_quiescent":true}',41,
+                             '{}','fixture','{}','reserved',created_at,updated_at FROM sessions WHERE id='s';"#,
+                    ).unwrap();
+                    crate::store::PriorCapture::spend(&tx, "s", epoch, &prior_boot).unwrap();
+                    tx.execute(
+                        "UPDATE sessions SET launch_state='spawning',launch_boot_identity=?1,
+                           recovery_anchor_json=?2,recovery_process_group_id=NULL,process_identity_json=NULL WHERE id='s'",
+                        rusqlite::params![prior_boot, anchor],
+                    ).unwrap();
+                    tx.commit().unwrap();
+                }
+                let failure = SpawnFailure::ProvenNondelivery {
+                    spent: true,
+                    target_held: false,
+                    reason: "wrapper".into(),
+                    inventory_unavailable: None,
+                    owned_process_state: OwnedProcessState::Uncertain {
+                        root_pid: wrapper.as_ref().map(|a| a.pid),
+                        process_group_id: wrapper.as_ref().map(|a| a.process_group_id),
+                        members: Vec::new(),
+                    },
+                };
+                assert_eq!(
+                    history
+                        .finish_spawn_failure("s", "g", epoch, &failure, true)
+                        .unwrap(),
+                    (false, false)
+                );
+                let (record, version) = history.lock().unwrap().query_row(
+                    "SELECT id,(SELECT version FROM tasks WHERE id='t') FROM recovery_records WHERE session_id='s'",
+                    [], |r| Ok((r.get(0)?, r.get(1)?)),
+                ).unwrap();
+                let recovery = crate::operations::Application::new(
+                    paths,
+                    history.clone(),
+                    std::env::current_exe().unwrap(),
+                )
+                .unwrap();
+                recovery
+                    .execute_human_command(&crate::domain::HumanCommand::ResolveRecovery {
+                        operation_id: "confirm-wrapper".into(),
+                        task_id: "t".into(),
+                        attempt_id: "a".into(),
+                        recovery_id: record,
+                        session_id: Some("s".into()),
+                        expected_version: version,
+                        decision: "confirm_quiescent".into(),
+                        evidence: "wrapper gone".into(),
+                    })
+                    .unwrap();
+                let db = history.lock().unwrap();
+                db.query_row(
+                    "SELECT i.prior_exit_json,i.process_identity_json,r.detail_json,s.exit_json,
+                            s.recovery_root_pid,s.recovery_anchor_json
+                     FROM sessions s JOIN resume_invocations i ON i.session_id=s.id
+                     JOIN recovery_records r ON r.session_id=s.id AND r.process_identity_json=i.process_identity_json
+                     WHERE r.state='resolved_quiescent' AND json_type(s.exit_json,'$.verification.admission_proof')='null'
+                       AND json_type(r.detail_json,'$.verification.admission_proof') IS NULL
+                       AND json_type(r.detail_json,'$.verification.ownership_proof')='text'",
+                    [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<String>>(5)?)),
+                ).unwrap()
+            };
+            // Roll back each later turn so public confirmation still covers the restart itself.
+            for (stopped, prior) in [
+                (3, "restart-epoch"),
+                (4, "ordinary-epoch"),
+                (5, "ordinary-epoch"),
+                (4, "wrapper-epoch"),
+                (4, "childless-epoch"),
+            ] {
+                let refusal = matches!(prior, "wrapper-epoch" | "childless-epoch")
+                    .then(|| confirmed_refusal(prior));
+                let mut db = store.lock().unwrap();
+                let mut tx = db.transaction().unwrap();
+                tx.execute(
+                    r#"UPDATE sessions SET status='exited',resume_count=?1,exit_json='{"process_group_quiescent":true}' WHERE id='s'"#,
+                    [stopped],
+                ).unwrap();
+                tx.execute(
+                    r#"UPDATE resume_invocations SET resume_ordinal=?1,prior_recovery_process_group_id=CASE WHEN ?1=3 THEN 41 ELSE 44 END,
+                         prior_exit_json='{"process_group_quiescent":true}' WHERE id='current'"#,
+                    [stopped],
+                ).unwrap();
+                tx.execute_batch(
+                    r#"UPDATE role_generations SET status='exited' WHERE id='g';
+                       UPDATE recovery_records SET state='resolved_quiescent'
+                         WHERE session_id='s' AND json_extract(detail_json,'$.kind')='terminal_unresolved';
+                       INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,prior_transcript_epoch,
+                         launch_config_json,capability_key,capability_identity_json,state,process_identity_json,created_at,updated_at)
+                       VALUES('restart','s',2,'restart-epoch','first-epoch','{}','fixture','{}','exited',
+                         '{"pid":42,"process_group_id":41,"native_start_marker":"prior","observed_started_at":"2026-01-01T00:00:00Z"}',
+                         '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');"#,
+                ).unwrap();
+                tx.execute(
+                    r#"INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,
+                         prior_transcript_epoch,prior_exit_json,prior_recovery_process_group_id,
+                         launch_config_json,capability_key,capability_identity_json,state,error,process_identity_json,created_at,updated_at)
+                       SELECT 'ordinary','s',3,'ordinary-epoch','restart-epoch',prior_exit_json,41,
+                         '{}','fixture','{}','exited',NULL,
+                         '{"pid":45,"process_group_id":44,"native_start_marker":"ordinary","observed_started_at":"2026-01-01T00:00:01Z"}',
+                         created_at,updated_at FROM resume_invocations WHERE id='current' AND ?1>=4
+                       UNION ALL
+                       SELECT 'refused','s',4,'refused-epoch','ordinary-epoch',prior_exit_json,44,
+                         '{}','fixture','{}','proven_nondelivery','preflight',NULL,created_at,updated_at
+                         FROM resume_invocations WHERE id='current' AND ?1=5"#,
+                    [stopped],
+                ).unwrap();
+                let now = Utc::now().to_rfc3339();
+                Store::finish_current_resume(&tx, "s", &now).unwrap();
+                let settle = |tx: &mut rusqlite::Transaction<'_>| {
+                    Store::settle_confirmed_terminal_stop(tx, "s", &recovery_id, &now)
+                };
+                let error = settle(&mut tx).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("completed restart does not match"),
+                    "{error:#}"
+                );
+                tx.execute(
+                    "UPDATE resume_invocations SET prior_transcript_epoch=?1 WHERE id='current'",
+                    [prior],
+                )
+                .unwrap();
+                if let Some((capture, process, detail, exit, leader, wrapper)) = refusal {
+                    tx.execute(
+                        "UPDATE resume_invocations SET state='proven_nondelivery_cleanup_unknown',error='wrapper',
+                           transcript_epoch=?1,prior_exit_json=?2,process_identity_json=?3 WHERE id='ordinary'",
+                        rusqlite::params![prior, capture, process],
+                    ).unwrap();
+                    tx.execute(
+                        "UPDATE resume_invocations SET prior_exit_json=?1,prior_launch_boot_identity=?2,
+                           prior_recovery_root_pid=?3,prior_recovery_process_group_id=?3,prior_recovery_anchor_json=?4
+                         WHERE id='current'",
+                        rusqlite::params![exit, prior_boot, leader, wrapper],
+                    ).unwrap();
+                    let error = settle(&mut tx).unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("Missing resolved resume refusal"),
+                        "{error:#}"
+                    );
+                    tx.execute(
+                        "INSERT INTO recovery_records(id,attempt_id,session_id,state,process_identity_json,
+                           detail_json,created_at,updated_at,resolved_at)
+                         VALUES('wrapper-hold','a','s','resolved_quiescent',?1,?2,?3,?3,?3)",
+                        rusqlite::params![process, detail, now],
+                    ).unwrap();
+                    tx.execute(
+                        "UPDATE resume_invocations SET prior_exit_json=json_remove(prior_exit_json,
+                           '$.verification.admission_proof') WHERE id='current'",
+                        [],
+                    )
+                    .unwrap();
+                    assert!(settle(&mut tx).is_err());
+                    tx.execute(
+                        "UPDATE resume_invocations SET prior_exit_json=json_set(?1,
+                           '$.verification.ownership_proof','changed') WHERE id='current'",
+                        [&exit],
+                    )
+                    .unwrap();
+                    assert!(settle(&mut tx).is_err());
+                    tx.execute(
+                        "UPDATE resume_invocations SET prior_exit_json=?1 WHERE id='current'",
+                        [exit],
+                    )
+                    .unwrap();
+                }
+                if stopped == 5 {
+                    tx.execute(
+                        "UPDATE resume_invocations SET prior_exit_json=prior_exit_json||' ' WHERE id='refused'",
+                        [],
+                    ).unwrap();
+                    assert!(settle(&mut tx).is_err());
+                    tx.execute(
+                        "UPDATE resume_invocations SET prior_exit_json=rtrim(prior_exit_json) WHERE id='refused'",
+                        [],
+                    ).unwrap();
+                }
+                assert!(settle(&mut tx).unwrap());
+                assert!(tx.query_row(
+                    "SELECT state='parked' AND json_extract(result_json,'$.last_resume_outcome.expected_resume_ordinal')=2
+                       AND json_extract(result_json,'$.fresh_dispatch_requires_explicit_continue')=1
+                       AND EXISTS(SELECT 1 FROM recovery_records WHERE state='resolved_graceful_stop_quiescent'
+                         AND json_extract(detail_json,'$.next_disposition')='fresh_dispatch_hold_available')
+                       AND EXISTS(SELECT 1 FROM resume_invocations WHERE id='restart' AND state='exited' AND updated_at=created_at)
+                       AND (?1!=5 OR EXISTS(SELECT 1 FROM resume_invocations WHERE id='refused'
+                         AND state='proven_nondelivery' AND error='preflight' AND updated_at=created_at))
+                       AND EXISTS(SELECT 1 FROM resume_invocations WHERE id='current' AND resume_ordinal=?1 AND state='exited')
+                     FROM restart_candidates WHERE session_id='s'", [stopped], |r| r.get::<_, bool>(0),
+                ).unwrap());
+                tx.rollback().unwrap();
+            }
+            let confirmed = app.execute_human_command(&command).unwrap();
+            assert_eq!(confirmed.version, Some(version + 1));
+            assert_eq!(confirmed.state, "recovery_quiescence_confirmed");
+            assert_eq!(
+                serde_json::to_value(app.execute_human_command(&command).unwrap()).unwrap(),
+                serde_json::to_value(confirmed).unwrap()
+            );
+            assert!(store.lock().unwrap().query_row(
+                "SELECT t.version=?1 AND s.capture_state='failed'
+                   AND json_extract(s.exit_json,'$.app_stop_requested')=1
+                   AND json_extract(s.exit_json,'$.verification.verification.source')='operating_system_boot_changed'
+                   AND (SELECT count(*) FROM sessions)=1
+                   AND (SELECT count(*) FROM operation_receipts WHERE operation_id='confirm-terminal')=1
+                   AND EXISTS(SELECT 1 FROM resume_invocations WHERE id='current' AND state='exited'
+                     AND transcript_epoch=s.transcript_epoch AND process_identity_json=s.process_identity_json)
+                   AND EXISTS(SELECT 1 FROM resume_invocations WHERE id='previous'
+                     AND state='proven_nondelivery' AND updated_at=created_at)
+                   AND EXISTS(SELECT 1 FROM restart_candidates WHERE session_id=s.id AND state='parked'
+                     AND json_extract(result_json,'$.agentpane_restart_v1.batch.membership')='completed'
+                     AND json_extract(result_json,'$.agentpane_restart_v1.replacement_failures')=1
+                     AND json_extract(result_json,'$.last_resume_outcome.delivery')='running'
+                     AND json_extract(result_json,'$.fresh_dispatch_requires_explicit_continue')=1
+                     AND json_extract(result_json,'$.automatic_resume')=0
+                     AND json_extract(result_json,'$.fresh_dispatch_started')=0)
+                   AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE state='attention_required')
+                   AND NOT EXISTS(SELECT 1 FROM audit_events WHERE event_code='session.terminal.closed')
+                   AND (SELECT count(*) FROM audit_events WHERE event_code='session.graceful_stop.recovery_quiescent')=1
+                 FROM tasks t JOIN sessions s ON s.id='s' WHERE t.id='t'",
+                [version + 1], |r| r.get::<_, bool>(0),
+            ).unwrap());
+            std::fs::remove_dir(&app.paths.socket_dir).unwrap();
+            store
+        } else {
+            store
+        };
         let connection = store.lock().unwrap();
         assert_eq!(
             connection
@@ -7708,6 +10230,10 @@ exit 23
                         | "role_resume"
                 )
         }));
+        if read_failed {
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
         let version: i64 = store
             .lock()
             .unwrap()
@@ -8360,7 +10886,7 @@ exit 23
             let pty = native_pty_system().openpty(PtySize::default()).unwrap();
             supervisor.sessions.write().unwrap().insert(
                 session.into(),
-                Arc::new(SessionHandle {
+                SessionEntry::Attached(Arc::new(SessionHandle {
                     session_id: session.into(),
                     owner: SessionOwner::RoleGeneration(generation.into()),
                     transcript_epoch: epoch.into(),
@@ -8387,8 +10913,12 @@ exit 23
                     manager_notice: tokio::sync::Notify::new(),
                     agy_turn: Mutex::new(None),
                     reader_pending: Arc::new(AtomicBool::new(false)),
+                    reader: TerminalReader {
+                        eof: true.into(),
+                        ..Default::default()
+                    },
                     _master: Mutex::new(Some(pty.master)),
-                }),
+                })),
             );
 
             let failed = crate::roles::RoleService::new(store.clone(), supervisor.clone())
@@ -9113,6 +11643,13 @@ exit 23
             native_start_marker: native_start_marker(pid).unwrap(),
             observed_started_at: "2026-01-01T00:00:00Z".into(),
         };
+        let process_json = serde_json::to_string(&process).unwrap();
+        let leader = ProcessGenerationAnchor {
+            pid,
+            process_group_id: process.process_group_id,
+            native_start_marker: process.native_start_marker.clone(),
+            boot_identity: system_boot_identity().unwrap(),
+        };
         let (session, generation, epoch) = (
             "7a2d3c0f-4b5e-4f60-9b8c-2d3e4f5a6b70",
             "7a2d3c0f-4b5e-4f60-9b8c-2d3e4f5a6b71",
@@ -9120,7 +11657,6 @@ exit 23
         );
         {
             let connection = store.lock().unwrap();
-            // The idle check's process record lands the hold between selection and acquisition.
             connection.execute_batch(&format!(
                 "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
                    VALUES('p','Project','/tmp/project','identity','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
@@ -9139,8 +11675,43 @@ exit 23
                  INSERT INTO hook_events(id,session_id,role_generation_id,provider,event_name,native_session_id,
                    payload_json,peer_pid,peer_process_group_id,peer_start_marker,provenance_state,received_at)
                    VALUES('failure','{session}','{generation}','codex','StopFailure',NULL,'{{}}',42,42,'peer',
-                   'managed_process_group_untrusted_payload','2026-01-01T00:00:00Z');
-                 CREATE TRIGGER provider_hold_after_selection AFTER INSERT ON session_processes
+                   'managed_process_group_untrusted_payload','2026-01-01T00:00:00Z');"
+            ))
+            .unwrap();
+            connection
+                .execute(
+                    "UPDATE sessions SET process_identity_json=?1,recovery_anchor_json=?2,
+                       launch_boot_identity=?3,recovery_root_pid=?4,recovery_process_group_id=?5
+                     WHERE id=?6",
+                    rusqlite::params![
+                        process_json,
+                        serde_json::to_string(&leader).unwrap(),
+                        leader.boot_identity,
+                        leader.pid,
+                        leader.process_group_id,
+                        session
+                    ],
+                )
+                .unwrap();
+        }
+        store
+            .record_session_process(
+                session,
+                epoch,
+                &process_json,
+                pid,
+                &process.native_start_marker,
+                process.process_group_id,
+                std::process::id(),
+            )
+            .unwrap();
+        // The idle check's process refresh lands the hold between selection and acquisition.
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER provider_hold_after_selection AFTER UPDATE OF last_seen_at ON session_processes
+                 WHEN NEW.session_id='{session}' AND NEW.pid={pid}
                  BEGIN
                    INSERT OR IGNORE INTO provider_failure_holds(id,attempt_id,role_generation_id,session_id,
                      transcript_epoch,failure_hook_event_id,failure_kind,attribution,created_at,state)
@@ -9149,29 +11720,17 @@ exit 23
                  END;"
             ))
             .unwrap();
-            connection
-                .execute(
-                    "UPDATE sessions SET process_identity_json=?1 WHERE id=?2",
-                    rusqlite::params![serde_json::to_string(&process).unwrap(), session],
-                )
-                .unwrap();
-        }
         let supervisor = Supervisor::new(store.clone(), root.join("transcripts"));
         let terminal_input = root.join("terminal-input");
         let pty = native_pty_system().openpty(PtySize::default()).unwrap();
         supervisor.sessions.write().unwrap().insert(
             session.into(),
-            Arc::new(SessionHandle {
+            SessionEntry::Attached(Arc::new(SessionHandle {
                 session_id: session.into(),
                 owner: SessionOwner::RoleGeneration(generation.into()),
                 transcript_epoch: epoch.into(),
                 process: process.clone(),
-                group_leader: ProcessGenerationAnchor {
-                    pid,
-                    process_group_id: process.process_group_id,
-                    native_start_marker: process.native_start_marker.clone(),
-                    boot_identity: system_boot_identity().unwrap(),
-                },
+                group_leader: leader,
                 child: Mutex::new(Box::new(RunningChild {
                     kill_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 })),
@@ -9188,8 +11747,12 @@ exit 23
                 manager_notice: tokio::sync::Notify::new(),
                 agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
+                reader: TerminalReader {
+                    eof: true.into(),
+                    ..Default::default()
+                },
                 _master: Mutex::new(Some(pty.master)),
-            }),
+            })),
         );
         let facts = || {
             store

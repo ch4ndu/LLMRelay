@@ -1,4 +1,5 @@
 use super::bounded_inspection;
+use crate::diagnostics::baseline::Stage;
 use crate::model_catalog::{ModelCatalogEntry, ModelCatalogResponse, MAX_MODELS};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -144,7 +145,13 @@ pub(crate) enum SignIn {
     Undetermined,
 }
 
-pub(crate) fn inspect(bundles: &crate::provider_compatibility::BundleSet) -> Installation {
+pub(crate) fn inspect(
+    bundles: &crate::provider_compatibility::BundleSet,
+    supervisor: &crate::supervisor::Supervisor,
+) -> Installation {
+    if supervisor.agy_inspection_pending() {
+        return Installation::InspectionFailed;
+    }
     // Resolve the same entry point for version, account and quota.
     let executable = match super::locate_provider_executable(crate::domain::Provider::Agy) {
         Ok(path) if path.is_absolute() => path,
@@ -154,7 +161,7 @@ pub(crate) fn inspect(bundles: &crate::provider_compatibility::BundleSet) -> Ins
     inspect_with_profiles(
         bundles,
         Command::new(&executable),
-        |version| check_sign_in(&executable, version),
+        |version| check_sign_in(&executable, version, supervisor),
         || inspect_usage(&executable),
     )
 }
@@ -467,7 +474,11 @@ fn inspect_with_profiles(
 
 // AGY resolves --gemini-dir relative to HOME. Keep its credential lookup intact,
 // but give this inspection its own empty workspace, logs and session storage.
-fn check_sign_in(executable: &Path, version: &str) -> anyhow::Result<SignIn> {
+fn check_sign_in(
+    executable: &Path,
+    version: &str,
+    supervisor: &crate::supervisor::Supervisor,
+) -> anyhow::Result<SignIn> {
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("missing home"))?;
     let home = Path::new(&home);
     anyhow::ensure!(home.is_absolute(), "relative home");
@@ -507,7 +518,7 @@ fn check_sign_in(executable: &Path, version: &str) -> anyhow::Result<SignIn> {
             .arg(state)
             .args(["--app-data-dir", "antigravity-cli", "--log-file"])
             .arg(root.join("acp.log"));
-        inspect_account(&mut command, &workspace, version)
+        supervisor.inspect_agy_account(|| inspect_account(&mut command, &workspace, version))
     })();
     fs::remove_dir_all(root)?;
     result
@@ -520,59 +531,112 @@ fn inspect_account(
 ) -> anyhow::Result<SignIn> {
     let workspace = workspace.to_owned();
     let version = version.to_owned();
-    Ok(acp_exchange(command, move |input, output| {
-        Some(inspect_exchange(input, output, &workspace, &version))
-    })?
-    .unwrap_or(SignIn::Undetermined))
+    Ok(
+        acp_exchange(command, Stage::OtherInventory, move |input, output| {
+            Some(inspect_exchange(input, output, &workspace, &version))
+        })?
+        .unwrap_or(SignIn::Undetermined),
+    )
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("AgentPane could not confirm that the AGY reservation helper stopped.")]
+pub(crate) struct UnresolvedHelper(pub(crate) Option<std::process::Child>);
 
 fn acp_exchange<T: Send + 'static>(
     command: &mut Command,
+    inventory_stage: Stage,
     exchange: impl FnOnce(std::process::ChildStdin, std::process::ChildStdout) -> Option<T>
         + Send
         + 'static,
 ) -> anyhow::Result<Option<T>> {
+    use crate::supervisor::{
+        child_group_current, inventory_for_until, native_start_marker, system_boot_identity,
+    };
+
+    let boot_identity = system_boot_identity()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let inventory = || {
+        inventory_for_until(inventory_stage, || Instant::now() >= deadline)
+            .ok()
+            .flatten()
+    };
     let mut child = command
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let pgid = child.id() as libc::pid_t;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let pid = child.id();
+    let leader = native_start_marker(pid).ok().map(|native_start_marker| {
+        crate::domain::ProcessGenerationAnchor {
+            pid,
+            process_group_id: pid as i32,
+            native_start_marker,
+            boot_identity,
+        }
+    });
+
     let input = child.stdin.take();
     let output = child.stdout.take();
     let (send, recv) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let worker = std::thread::Builder::new().spawn(move || {
         let result = match (input, output) {
             (Some(input), Some(output)) => exchange(input, output),
             _ => None,
         };
         let _ = send.send(result);
     });
-    let result = recv.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-    while Instant::now() < deadline {
+    let exchange_deadline = deadline - Duration::from_secs(1);
+    let result = worker.ok().and_then(|_| {
+        recv.recv_timeout(exchange_deadline.saturating_duration_since(Instant::now()))
+            .ok()
+    });
+    let mut killed = false;
+    loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                // ACP can spawn a worker in this process group.
-                if unsafe { libc::killpg(pgid, 0) } == -1
-                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                let Some(leader) = leader else {
+                    break;
+                };
+                if !inventory()
+                    .is_some_and(|rows| !rows.iter().any(|row| row.pgid == leader.process_group_id))
                 {
-                    return Ok(if status.success() {
-                        result.ok().flatten()
-                    } else {
-                        None
-                    });
+                    return Err(UnresolvedHelper(Some(child)).into());
                 }
+                return Ok(if status.success() && !killed {
+                    result.flatten()
+                } else {
+                    None
+                });
             }
             Err(_) => break,
+            Ok(None) if Instant::now() >= deadline => break,
+            Ok(None) if !killed && Instant::now() >= exchange_deadline => {
+                let (Some(leader), Some(inventory), Ok(boot)) =
+                    (leader.as_ref(), inventory(), system_boot_identity())
+                else {
+                    break;
+                };
+                if !child_group_current(leader, Some(child.id()), &boot, &inventory)
+                    || Instant::now() >= deadline
+                    || unsafe { libc::getpgid(pid as i32) } != leader.process_group_id
+                {
+                    break;
+                }
+                // No wait can reap this child between the generation check and delivery.
+                if unsafe { libc::killpg(leader.process_group_id, libc::SIGKILL) } != 0 {
+                    break;
+                }
+                killed = true;
+            }
             Ok(None) => {}
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
-    unsafe { libc::killpg(pgid, libc::SIGKILL) };
-    child.wait()?;
-    Ok(None)
+    Err(UnresolvedHelper(Some(child)).into())
 }
 
 fn with_acp<T>(
@@ -685,14 +749,37 @@ pub(crate) fn reserve_conversation(
         .arg(scratch.join("reserve.log"));
     let workspace = workspace.to_owned();
     let version = version.to_owned();
-    acp_exchange(&mut command,move |input,output| {
-        with_acp(input,output,&version,|request| {
-            let reply=request(2,"session/new",json!({"cwd":workspace,"mcpServers":[]}))?;
-            let id=uuid::Uuid::parse_str(reply["result"]["sessionId"].as_str()?).ok()?.to_string();
-            request(3,"session/close",json!({"sessionId":id}))?.get("result")?;
-            Some(id)
-        })
-    })?.context("AGY could not reserve and close an empty conversation using the normal CLI account. Check AGY status and sign-in.")
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    // A local helper exit cannot acknowledge a lost conversation response.
+    let pending = Arc::new(AtomicBool::new(false));
+    let sent = Arc::clone(&pending);
+    let reservation = acp_exchange(
+        &mut command,
+        Stage::SessionInventory,
+        move |input, output| {
+            with_acp(input, output, &version, |request| {
+                sent.store(true, Ordering::Release);
+                let reply = request(2, "session/new", json!({"cwd":workspace,"mcpServers":[]}))?;
+                if reply.get("error").is_some() {
+                    sent.store(false, Ordering::Release);
+                    return None;
+                }
+                let id = uuid::Uuid::parse_str(reply["result"]["sessionId"].as_str()?)
+                    .ok()?
+                    .to_string();
+                request(3, "session/close", json!({"sessionId":id}))?.get("result")?;
+                sent.store(false, Ordering::Release);
+                Some(id)
+            })
+        },
+    )?;
+    if pending.load(Ordering::Acquire) {
+        return Err(UnresolvedHelper(None).into());
+    }
+    reservation.context("AGY could not reserve and close an empty conversation using the normal CLI account. Check AGY status and sign-in.")
 }
 
 pub(crate) fn single_agent_native(
@@ -1114,5 +1201,66 @@ mod tests {
                 }
             );
         }
+        let (root, app, _, _) = crate::server::web_operation_tests::server_test_application();
+        let supervisor = &app.supervisor;
+        let retry = || supervisor.inspect_agy_account(|| Ok(SignIn::AuthenticationRequired));
+        assert_eq!(retry().unwrap(), SignIn::AuthenticationRequired);
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let unresolved = supervisor.inspect_agy_account::<SignIn>(|| {
+            assert!(retry().is_err());
+            assert!(app.request_idle_shutdown().is_err());
+            assert!(!app.is_draining());
+            assert!(!supervisor.close_agy_inspection_admission(true));
+            Err(UnresolvedHelper(Some(child)).into())
+        });
+        let helper = unresolved
+            .unwrap_err()
+            .downcast::<UnresolvedHelper>()
+            .unwrap();
+        assert!(helper.0.is_none());
+        assert!(supervisor.agy_inspection_pending());
+        supervisor.fail_process_inventory_for_tests(Some("unknown helper group"));
+        supervisor.reconcile().unwrap();
+        assert!(supervisor.agy_inspection_pending());
+        assert!(retry().is_err());
+        #[cfg(target_os = "macos")]
+        {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "echo 1.5.30"]);
+            assert!(matches!(
+                inspect_with(command, |_| retry(), || panic!("no account evidence")),
+                Installation::Installed {
+                    sign_in: SignIn::Undetermined,
+                    ..
+                }
+            ));
+        }
+        supervisor.fail_process_inventory_for_tests(None);
+        supervisor.reconcile().unwrap();
+        assert!(!supervisor.agy_inspection_pending());
+        assert_eq!(retry().unwrap(), SignIn::AuthenticationRequired);
+        supervisor
+            .inspect_agy_account(|| {
+                app.request_drain();
+                let status = app.drain_status()?;
+                assert_eq!(status["process_inventory"]["state"], "observed");
+                assert_eq!(status["active"], serde_json::json!([]));
+                assert_eq!(status["agy_inspection_pending"], true);
+                assert_eq!(status["quiescent"], false);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(app.drain_status().unwrap()["quiescent"], true);
+        assert!(supervisor
+            .inspect_agy_account::<()>(|| panic!("inspection admitted after drain"))
+            .is_err());
+        std::fs::remove_dir(&app.paths.socket_dir).unwrap();
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

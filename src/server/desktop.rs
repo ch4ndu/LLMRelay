@@ -450,9 +450,11 @@ fn read(app: &Application, features: &[String], path: &str) -> Result<Response, 
             request.validate()?;
             Json(crate::model_catalog::read(&request.provider)).into_response()
         }
-        ["providers", "agy", "installation"] => {
-            Json(crate::providers::agy::inspect(&store.compatibility_bundles)).into_response()
-        }
+        ["providers", "agy", "installation"] => Json(crate::providers::agy::inspect(
+            &store.compatibility_bundles,
+            &app.supervisor,
+        ))
+        .into_response(),
         ["providers", "agy", "models"] => {
             Json(crate::providers::agy::models(&store.compatibility_bundles)).into_response()
         }

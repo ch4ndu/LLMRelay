@@ -54,14 +54,18 @@ impl Turn {
             Some(Resume::Pending {
                 request: next,
                 refused,
-            }) => Ok(self.bind_input(db, request, &next, &refused)? && &self == saved),
+                predecessor,
+            }) => Ok(
+                self.bind_input(db, request, &next, &refused, predecessor.as_deref())?
+                    && &self == saved,
+            ),
             Some(Resume::Advanced) => Ok(true),
             None => Ok(false),
         }
     }
 
     pub(super) fn bind(&mut self, db: &Connection, request: &str) -> Result<bool> {
-        self.bind_input(db, request, request, &[])
+        self.bind_input(db, request, request, &[], None)
     }
 
     fn bind_input(
@@ -70,22 +74,26 @@ impl Turn {
         request: &str,
         input: &str,
         refused: &[crate::domain::ObservedProcessIdentity],
+        predecessor: Option<&history::settlement::Predecessor>,
     ) -> Result<bool> {
         // Reservation moves the exit to the invocation. Refusal restores that
         // exit but retains the successor's input and ordinal. Only the verified
         // failed wrappers are absent from the original digest and recovery count.
         let row = db.query_row(
             "WITH predecessor AS (
-               SELECT x.id,x.role_generation_id,x.status,x.launch_state,x.capture_state,x.process_identity_json,
-                  x.recovery_root_pid,x.recovery_process_group_id,x.recovery_anchor_json,x.resume_count,x.native_session_id,
-                  n.id AS pending,coalesce(n.prior_exit_json,x.exit_json) AS exit_json,
-                  coalesce(n.prior_launch_boot_identity,x.launch_boot_identity) AS launch_boot_identity
-               FROM sessions x LEFT JOIN resume_invocations n ON ?9 AND n.session_id=x.id
-                 AND n.resume_ordinal=x.resume_count AND n.transcript_epoch=x.transcript_epoch
-                 AND n.prior_transcript_epoch=?4 AND n.state=x.launch_state AND n.state IN ('reserved','spawning')
+               SELECT x.id,x.role_generation_id,x.status,x.launch_state,x.resume_count,x.native_session_id,
+                  json_extract(?11,'$.invocation') AS pending,
+                  CASE WHEN ?11 IS NULL THEN x.capture_state ELSE json_extract(?11,'$.capture.state') END AS capture_state,
+                  CASE WHEN ?11 IS NULL THEN x.process_identity_json ELSE json_extract(?11,'$.capture.process') END AS process_identity_json,
+                  CASE WHEN ?11 IS NULL THEN x.recovery_root_pid ELSE json_extract(?11,'$.root') END AS recovery_root_pid,
+                  CASE WHEN ?11 IS NULL THEN x.recovery_process_group_id ELSE json_extract(?11,'$.group') END AS recovery_process_group_id,
+                  CASE WHEN ?11 IS NULL THEN x.recovery_anchor_json ELSE json_extract(?11,'$.anchor') END AS recovery_anchor_json,
+                  CASE WHEN ?11 IS NULL THEN x.exit_json ELSE json_extract(?11,'$.capture.exit') END AS exit_json,
+                  CASE WHEN ?11 IS NULL THEN x.launch_boot_identity ELSE json_extract(?11,'$.boot') END AS launch_boot_identity
+               FROM sessions x
                WHERE x.id=?2 AND x.desired_running=0 AND x.capture_error IS NULL
-                 AND ((x.status='exited' AND x.transcript_epoch=?4 AND n.id IS NULL)
-                   OR (x.status='launch_reserved' AND n.id IS NOT NULL AND x.exit_json IS NULL))),
+                 AND ((x.status='exited' AND x.transcript_epoch=?4 AND ?11 IS NULL)
+                   OR (x.status='launch_reserved' AND ?11 IS NOT NULL AND x.exit_json IS NULL))),
              prior_processes AS (
                SELECT pid,native_start_marker,process_group_id,parent_pid FROM session_processes WHERE session_id=?2
                EXCEPT
@@ -101,7 +109,10 @@ impl Turn {
                 s.exit_json,coalesce(i.resume_ordinal,0),s.native_session_id,i.prior_exit_json,i.prior_launch_boot_identity,
                 i.prior_recovery_anchor_json,i.prior_recovery_root_pid,i.prior_recovery_process_group_id,
                 (SELECT json_group_array(json_array(pid,native_start_marker,process_group_id))
-                   FROM (SELECT * FROM prior_processes ORDER BY pid,native_start_marker)))
+                   FROM (SELECT * FROM prior_processes ORDER BY pid,native_start_marker))),
+                s.launch_boot_identity,
+                CASE WHEN ?7 AND json_extract(s.exit_json,'$.verification.verification.source')='operating_system_boot_changed'
+                  THEN coalesce(json_extract(s.exit_json,'$.verification.verification.current_boot'),'') END
              FROM review_requests r JOIN predecessor s ON s.id=r.session_id
              JOIN role_generations g ON g.id=s.role_generation_id AND g.status=s.status
              LEFT JOIN resume_invocations i ON i.id=?5 AND i.session_id=s.id
@@ -138,18 +149,31 @@ impl Turn {
                      AND ((json_extract(h.detail_json,'$.verification.verification.source')='operating_system_boot_changed'
                        AND json_extract(h.detail_json,'$.verification.verification.recorded_boot')=s.launch_boot_identity
                        AND json_extract(h.detail_json,'$.verification.verification.current_boot')!=s.launch_boot_identity)
-                       OR (json_extract(h.detail_json,'$.verification.verification.process_group_id')=s.recovery_process_group_id
+                       OR (json_extract(h.detail_json,'$.verification.verification.source') IS NOT 'operating_system_boot_changed'
+                       AND json_extract(h.detail_json,'$.verification.verification.process_group_id')=s.recovery_process_group_id
                        AND json_extract(h.detail_json,'$.verification.verification.anchor_pid')=s.recovery_root_pid))
                      AND (s.pending IS NOT NULL OR s.launch_state=CASE WHEN ?9 THEN 'finished' WHEN json_type(h.detail_json,'$.kind') IS NULL
                        THEN 'started' ELSE 'delivery_unknown' END))=1))",
             params![request, self.session, self.generation, self.epoch, self.invocation, self.prior,
                 self.recovered, self.coordinated || self.retirement.is_some(), input != request,
-                serde_json::to_string(refused)?],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                serde_json::to_string(refused)?, predecessor.map(serde_json::to_string).transpose()?],
+            |row| Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            )),
         ).optional()?;
-        let Some((revision, evidence)) = row else {
+        let Some((revision, evidence, boot, reboot)) = row else {
             return Ok(false);
         };
+        if let Some(current) = reboot {
+            if !boot.as_deref().is_some_and(|prior| {
+                crate::supervisor::boot_identity_proves_reboot(prior, &current)
+            }) {
+                return Ok(false);
+            }
+        }
         if crate::review::require_review_input(db, input, &self.session, &self.generation, revision)
             .is_err()
         {

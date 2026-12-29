@@ -685,6 +685,11 @@ impl Application {
     }
 
     pub(crate) fn request_drain(&self) {
+        self.supervisor.close_agy_inspection_admission(false);
+        self.stop_dispatch_for_drain();
+    }
+
+    fn stop_dispatch_for_drain(&self) {
         self.store.cleanup.stop();
         self.scheduler.folders.stop();
         self.dispatch_enabled.store(false, Ordering::SeqCst);
@@ -692,6 +697,7 @@ impl Application {
     }
 
     pub(crate) fn request_idle_shutdown(&self) -> Result<()> {
+        self.supervisor.reconcile_agy_inspection();
         let _coordinator = self
             .coordinator_lock
             .lock()
@@ -700,10 +706,13 @@ impl Application {
             .intake_lock
             .lock()
             .map_err(|_| anyhow!("intake ownership is unavailable; use stop --drain"))?;
-        if self.drain_status()?["quiescent"] != true {
+        // A preflight may finish between observing quiescence and closing admission.
+        if self.observed_drain_status()?["quiescent"] != true
+            || !self.supervisor.close_agy_inspection_admission(true)
+        {
             bail!("service still owns active or unknown sessions or checks; use stop --drain to interrupt and visibly reconcile them")
         }
-        self.request_drain();
+        self.stop_dispatch_for_drain();
         Ok(())
     }
 
@@ -958,7 +967,7 @@ impl Application {
         };
         let active_checks = self.checks.active_status()?;
         let active_chats = crate::chat::active(&*self.store.lock()?)?;
-        let reply = serde_json::json!({"draining":true,"new_dispatch":false,"desired_running_captured":desired_running,"active":active,"active_checks":active_checks,"active_chats":active_chats,"interrupt_requested":interrupted,"already_interrupt_requested":already_interrupt_requested,"check_interrupt_requested":interrupted_checks,"unknown":unknown,"process_inventory":process_inventory});
+        let reply = serde_json::json!({"draining":true,"new_dispatch":false,"desired_running_captured":desired_running,"active":active,"active_checks":active_checks,"active_chats":active_chats,"interrupt_requested":interrupted,"already_interrupt_requested":already_interrupt_requested,"check_interrupt_requested":interrupted_checks,"unknown":unknown,"process_inventory":process_inventory,"agy_inspection_pending":self.supervisor.agy_inspection_pending()});
         for sender in progress
             .stop_replies
             .drain(..)
@@ -970,6 +979,11 @@ impl Application {
     }
 
     pub fn drain_status(&self) -> Result<serde_json::Value> {
+        self.supervisor.reconcile_agy_inspection();
+        self.observed_drain_status()
+    }
+
+    fn observed_drain_status(&self) -> Result<serde_json::Value> {
         let (observed, active, inventory) = match self.supervisor.session_inventory()? {
             SessionInventory::Observed(active) => {
                 (true, active, serde_json::json!({"state":"observed"}))
@@ -984,7 +998,10 @@ impl Application {
         let chats = crate::chat::active(&*self.store.lock()?)?;
         let mobile_jobs = self.mobile.jobs.count()?;
         let cleanup = self.store.cleanup.observation()?;
+        let draining = self.is_draining();
+        let agy_inspection_pending = self.supervisor.agy_inspection_pending();
         let quiescent = observed
+            && !agy_inspection_pending
             && cleanup["quiescent"] == true
             && self.scheduler.folders.quiet()
             && mobile_jobs == 0
@@ -993,7 +1010,7 @@ impl Application {
             && chats == 0
             && crate::chat::workers_quiet(self)?;
         Ok(
-            serde_json::json!({"draining":self.draining.load(Ordering::SeqCst),"new_dispatch":self.dispatch_enabled(),"active":active,"active_checks":checks,"active_chats":chats,"active_mobile_jobs":mobile_jobs,"cleanup":cleanup,"process_inventory":inventory,"quiescent":quiescent}),
+            serde_json::json!({"draining":draining,"new_dispatch":self.dispatch_enabled(),"active":active,"active_checks":checks,"active_chats":chats,"active_mobile_jobs":mobile_jobs,"cleanup":cleanup,"process_inventory":inventory,"agy_inspection_pending":agy_inspection_pending,"quiescent":quiescent}),
         )
     }
 
@@ -1006,6 +1023,7 @@ impl Application {
     }
 
     pub fn coordinator_tick(&self) -> Result<serde_json::Value> {
+        self.supervisor.reconcile_agy_inspection();
         let _guard = self
             .coordinator_lock
             .lock()
@@ -1458,7 +1476,11 @@ impl Application {
                     rusqlite::params![now.to_rfc3339(),target.id])?;
                 continue;
             }
-            let result = self.supervisor.signal_schedule_stop(&target.binding, force);
+            let result = self.supervisor.signal_schedule_stop(&target, force);
+            if matches!(result, Ok(false)) {
+                // A repeated pass cannot upgrade an earlier unconfirmed delivery.
+                continue;
+            }
             let connection = self.store.lock()?;
             let status = if crate::recipes::schedule_native_target_quiescent_in(
                 &connection,
@@ -2921,8 +2943,13 @@ impl Application {
         ) {
             Ok(process) => process,
             Err(error) => {
-                let (delivery_unknown, retryable) =
-                    self.record_spawn_failure(&session_id, &error, false)?;
+                let (delivery_unknown, retryable) = self.store.finish_spawn_failure(
+                    &session_id,
+                    &role_generation_id,
+                    &transcript_epoch,
+                    &error,
+                    false,
+                )?;
                 self.store.finalize_validation_receipt(
                     &request.operation_id,
                     &serde_json::json!({"state":if delivery_unknown{"delivery_unknown"}else if retryable{"launch_failed"}else{"provider_nondelivery_cleanup_unknown"},"session_id":session_id,"reason":error.reason()}),
@@ -2935,9 +2962,12 @@ impl Application {
             &transcript_epoch,
             &serde_json::to_string(&process)?,
         ) {
-            let _ = self.supervisor.interrupt(&session_id);
-            self.store
-                .mark_session_delivery_ambiguous(&session_id, &format!("{error:#}"))?;
+            self.supervisor.hold_started_invocation(
+                &session_id,
+                &transcript_epoch,
+                &process,
+                &format!("{error:#}"),
+            )?;
             self.store.finalize_validation_receipt(
                 &request.operation_id,
                 &serde_json::json!({"state":"delivery_unknown","session_id":session_id,"reason":format!("{error:#}")}),
@@ -3215,7 +3245,7 @@ impl Application {
             return Ok(BrowserLaunchDispatch::Existing(existing));
         }
         let process = if self.synthetic_dispatch_for_tests {
-            self.synthetic_resume_intent(session_id, &epoch)?;
+            self.synthetic_resume_intent(session_id, generation, &epoch)?;
             ProcessIdentity {
                 pid: std::process::id(),
                 process_group_id: 0,
@@ -3231,7 +3261,8 @@ impl Application {
             ) {
                 Ok(process) => process,
                 Err(error) => {
-                    self.record_spawn_failure(session_id, &error, true)?;
+                    self.store
+                        .finish_spawn_failure(session_id, generation, &epoch, &error, true)?;
                     return Err(error.into());
                 }
             }
@@ -3240,9 +3271,12 @@ impl Application {
             self.store
                 .update_session_running(session_id, &epoch, &serde_json::to_string(&process)?)
         {
-            let _ = self.supervisor.interrupt(session_id);
-            self.store
-                .mark_session_delivery_ambiguous(session_id, &format!("{error:#}"))?;
+            self.supervisor.hold_started_invocation(
+                session_id,
+                &epoch,
+                &process,
+                &format!("{error:#}"),
+            )?;
             return Err(
                 error.context("resumed provider spawned but durable running state is ambiguous")
             );
@@ -3988,8 +4022,13 @@ impl Application {
         if self.checkout_scope(record["attempt_id"].as_str().unwrap_or_default())? != checkout_scope
         {
             let error=anyhow!("Checkout protections changed after resume reservation; the native conversation was not started");
-            self.store
-                .restore_resume_after_proven_nondelivery(session_id, &error.to_string())?;
+            self.store.refuse_reservation(
+                session_id,
+                &generation,
+                &epoch,
+                &error.to_string(),
+                true,
+            )?;
             return Err(if browser_receipt.is_some() {
                 CheckedOperationRefused::new(error).into()
             } else {
@@ -3997,7 +4036,7 @@ impl Application {
             });
         }
         let process = if self.synthetic_dispatch_for_tests {
-            self.synthetic_resume_intent(session_id, &epoch)?;
+            self.synthetic_resume_intent(session_id, &generation, &epoch)?;
             ProcessIdentity {
                 pid: std::process::id(),
                 process_group_id: 0,
@@ -4013,7 +4052,13 @@ impl Application {
             ) {
                 Ok(process) => process,
                 Err(error) => {
-                    self.record_spawn_failure(session_id, &error, true)?;
+                    self.store.finish_spawn_failure(
+                        session_id,
+                        &generation,
+                        &epoch,
+                        &error,
+                        true,
+                    )?;
                     return Err(error.into());
                 }
             }
@@ -4022,9 +4067,12 @@ impl Application {
             self.store
                 .update_session_running(session_id, &epoch, &serde_json::to_string(&process)?)
         {
-            let _ = self.supervisor.interrupt(session_id);
-            self.store
-                .mark_session_delivery_ambiguous(session_id, &format!("{error:#}"))?;
+            self.supervisor.hold_started_invocation(
+                session_id,
+                &epoch,
+                &process,
+                &format!("{error:#}"),
+            )?;
             return Err(
                 error.context("resumed role spawned but durable running state is ambiguous")
             );
@@ -4629,7 +4677,8 @@ impl Application {
                     let refused = error.is::<CheckedOperationRefused>()
                         || matches!(
                             error.downcast_ref::<SpawnFailure>(),
-                            Some(SpawnFailure::ProvenNondelivery { .. })
+                            Some(SpawnFailure::ProvenNondelivery { owned_process_state, .. })
+                                if owned_process_state.is_quiescent()
                         );
                     if !refused {
                         return Err(crate::trip::outcome_unknown(error));
@@ -5184,8 +5233,13 @@ impl Application {
             let error = anyhow!(
                 "Checkout protections changed after reservation; no role process was started"
             );
-            self.store
-                .update_session_launch_failed(&context.session_id, &error.to_string())?;
+            self.store.refuse_reservation(
+                &context.session_id,
+                &context.role_generation_id,
+                &context.transcript_epoch,
+                &error.to_string(),
+                false,
+            )?;
             return Err(if browser_receipt.is_some() {
                 CheckedOperationRefused::new(error).into()
             } else {
@@ -5205,8 +5259,13 @@ impl Application {
                 &context.role_generation_id,
                 context.settings_revision,
             ) {
-                self.store
-                    .update_session_launch_failed(&context.session_id, &error.to_string())?;
+                self.store.refuse_reservation(
+                    &context.session_id,
+                    &context.role_generation_id,
+                    &context.transcript_epoch,
+                    &error.to_string(),
+                    false,
+                )?;
                 return Err(error);
             }
         }
@@ -5222,8 +5281,13 @@ impl Application {
                 "synthetic-dispatch-no-process",
             ) {
                 if crate::delivery::target::gate::held(&error) {
-                    self.store
-                        .update_session_launch_failed(&context.session_id, &error.to_string())?;
+                    self.store.refuse_reservation(
+                        &context.session_id,
+                        &context.role_generation_id,
+                        &context.transcript_epoch,
+                        &error.to_string(),
+                        false,
+                    )?;
                     if let Some(request) = review_request {
                         self.reviews.mark_delivery_failure(
                             request,
@@ -5256,8 +5320,13 @@ impl Application {
             ) {
                 Ok(process) => process,
                 Err(error) => {
-                    let (delivery_unknown, retryable) =
-                        self.record_spawn_failure(&context.session_id, &error, false)?;
+                    let (delivery_unknown, retryable) = self.store.finish_spawn_failure(
+                        &context.session_id,
+                        &context.role_generation_id,
+                        &context.transcript_epoch,
+                        &error,
+                        false,
+                    )?;
                     if let Some(request) = review_request {
                         self.reviews.mark_delivery_failure(
                             request,
@@ -5289,7 +5358,12 @@ impl Application {
             &context.transcript_epoch,
             &serde_json::to_string(&process)?,
         ) {
-            let _ = self.supervisor.interrupt(&context.session_id);
+            self.supervisor.hold_started_invocation(
+                &context.session_id,
+                &context.transcript_epoch,
+                &process,
+                &format!("{error:#}"),
+            )?;
             if let Some(request) = review_request {
                 self.reviews.mark_delivery_failure(
                     request,
@@ -5298,8 +5372,6 @@ impl Application {
                     &format!("{error:#}"),
                 )?;
             }
-            self.store
-                .mark_session_delivery_ambiguous(&context.session_id, &format!("{error:#}"))?;
             if let Some((_, operation, _)) = validation {
                 self.store.finalize_workflow_validation(
                     operation,
@@ -5315,15 +5387,16 @@ impl Application {
                 &context.role_generation_id,
                 context.settings_revision,
             ) {
-                let _ = self.supervisor.interrupt(&context.session_id);
+                self.supervisor.hold_started_invocation(
+                    &context.session_id,
+                    &context.transcript_epoch,
+                    &process,
+                    &format!("review delivery binding failed after native spawn: {error:#}"),
+                )?;
                 self.reviews.mark_delivery_failure(
                     request,
                     Some(&context.session_id),
                     true,
-                    &format!("review delivery binding failed after native spawn: {error:#}"),
-                )?;
-                self.store.mark_session_delivery_ambiguous(
-                    &context.session_id,
                     &format!("review delivery binding failed after native spawn: {error:#}"),
                 )?;
                 if let Some((_, operation, _)) = validation {
@@ -5356,70 +5429,22 @@ impl Application {
         Ok(BrowserLaunchDispatch::Launched(result))
     }
 
-    fn synthetic_resume_intent(&self, session: &str, epoch: &str) -> Result<()> {
+    fn synthetic_resume_intent(&self, session: &str, generation: &str, epoch: &str) -> Result<()> {
         let result =
             self.store
                 .mark_session_spawning(session, epoch, "synthetic-resume-no-process");
         if let Err(error) = &result {
             if crate::delivery::target::gate::held(error) {
-                self.store
-                    .restore_resume_after_proven_nondelivery(session, &error.to_string())?;
+                self.store.refuse_reservation(
+                    session,
+                    generation,
+                    epoch,
+                    &error.to_string(),
+                    true,
+                )?;
             }
         }
         result
-    }
-
-    fn record_spawn_failure(
-        &self,
-        session_id: &str,
-        failure: &SpawnFailure,
-        resumed: bool,
-    ) -> Result<(bool, bool)> {
-        match failure {
-            SpawnFailure::ProvenNondelivery {
-                reason,
-                owned_process_state,
-                ..
-            } => {
-                let (root_pid, process_group_id, members) = owned_process_state.evidence();
-                self.store.record_session_spawn_uncertainty(
-                    session_id,
-                    root_pid,
-                    process_group_id,
-                    members,
-                )?;
-                if owned_process_state.is_quiescent() {
-                    if resumed {
-                        self.store
-                            .restore_resume_after_proven_nondelivery(session_id, reason)?;
-                    } else {
-                        self.store
-                            .update_session_launch_failed(session_id, reason)?;
-                    }
-                    Ok((false, true))
-                } else {
-                    self.store
-                        .hold_session_after_proven_nondelivery(session_id, reason, resumed)?;
-                    Ok((false, false))
-                }
-            }
-            SpawnFailure::DeliveryUnknown {
-                reason,
-                root_pid,
-                process_group_id,
-                members,
-            } => {
-                self.store.record_session_spawn_uncertainty(
-                    session_id,
-                    *root_pid,
-                    *process_group_id,
-                    members,
-                )?;
-                self.store
-                    .mark_session_delivery_ambiguous(session_id, reason)?;
-                Ok((true, false))
-            }
-        }
     }
 
     pub fn execute_human_command(&self, command: &HumanCommand) -> Result<OperationResult> {
@@ -5490,6 +5515,12 @@ impl Application {
         if matches!(command, HumanCommand::StopFailedSession { .. }) {
             return self.supervisor.stop_failed_session(command);
         }
+        if matches!(
+            command,
+            HumanCommand::RetryGracefulStop { .. } | HumanCommand::ForceStopExactProcess { .. }
+        ) {
+            return self.execute_exact_stop_recovery(command, Supervisor::deliver_recovery_stop);
+        }
         if let HumanCommand::ResolveRecovery {
             operation_id,
             recovery_id,
@@ -5522,12 +5553,7 @@ impl Application {
         // Recorded-state commands stay available while inventory is unknown;
         // quiescence proofs re-inventory on their own and fail closed.
         if let ProcessInventory::Unavailable(error) = self.supervisor.reconcile_inventory()? {
-            if matches!(
-                command,
-                HumanCommand::RetryGracefulStop { .. }
-                    | HumanCommand::ForceStopExactProcess { .. }
-                    | HumanCommand::Trip { .. }
-            ) {
+            if matches!(command, HumanCommand::Trip { .. }) {
                 return Err(error.context("AgentPane cannot act on agent processes yet"));
             }
         }
@@ -5560,16 +5586,6 @@ impl Application {
                     attempt_id,
                     workspace_id,
                     *expected_version,
-                );
-            }
-            HumanCommand::RetryGracefulStop { .. } => {
-                return self
-                    .execute_exact_stop_recovery(command, Supervisor::retry_graceful_stop_exact);
-            }
-            HumanCommand::ForceStopExactProcess { .. } => {
-                return self.execute_exact_stop_recovery(
-                    command,
-                    Supervisor::force_stop_exact_managed_process,
                 );
             }
             _ => {}
@@ -5609,6 +5625,8 @@ impl Application {
                 expected_project_version,
             } = action
             {
+                let reviewed =
+                    crate::supervisor::StopTarget::setup_manager(&self.store, setup_operation_id);
                 let preparation = crate::trip::prepare_setup_manager_stop(
                     &self.store,
                     operation_id,
@@ -5625,12 +5643,15 @@ impl Application {
                             crate::trip::SetupManagerSignalDelivery::Requested
                         }
                         Some(session_id) => {
-                            let outcome = if preparation.retry_signal_delivery {
-                                self.supervisor
-                                    .retry_setup_manager_interrupt_once(session_id)
-                            } else {
-                                self.supervisor.interrupt_once(session_id)
-                            };
+                            let outcome = reviewed.and_then(|target| {
+                                self.supervisor.interrupt_setup_manager(
+                                    session_id,
+                                    target,
+                                    &preparation.control_id,
+                                    operation_id,
+                                    preparation.retry_signal_delivery,
+                                )
+                            });
                             match outcome {
                                 Ok(crate::supervisor::InterruptOutcome::Requested) => {
                                     crate::trip::SetupManagerSignalDelivery::Requested
@@ -5746,16 +5767,13 @@ impl Application {
                     )?;
                     (rework_recovery, coordinator_failure)
                 };
-                if rework_recovery || coordinator_failure {
-                    // Checked inside the workflow transaction; no process inventory applies here.
-                } else if decision == "confirm_quiescent" {
-                    if let Some(session) = session_id.as_deref() {
-                        crate::recovery::verify_session_quiescent(&self.store, session)?;
-                    } else {
+                if !rework_recovery && !coordinator_failure {
+                    // The workflow selects the check or restore scope for a sessionless confirmation.
+                    if decision == "cancel" {
                         crate::recovery::verify_attempt_quiescent(&self.store, attempt_id)?;
+                    } else if let Some(session) = session_id.as_deref() {
+                        crate::recovery::verify_session_quiescent(&self.store, session)?;
                     }
-                } else if !rework_recovery {
-                    crate::recovery::verify_attempt_quiescent(&self.store, attempt_id)?;
                 }
             }
             prior_receipt
@@ -5842,7 +5860,7 @@ impl Application {
     fn execute_exact_stop_recovery(
         &self,
         command: &HumanCommand,
-        deliver: impl FnOnce(&Supervisor, &str) -> Result<()>,
+        deliver: impl FnOnce(&Supervisor, &crate::supervisor::StopTarget, bool) -> Result<()>,
     ) -> Result<OperationResult> {
         let (
             operation_id,
@@ -5901,12 +5919,24 @@ impl Application {
         )? {
             return Ok(serde_json::from_value(receipt)?);
         }
+        if let ProcessInventory::Unavailable(error) = self.supervisor.reconcile_inventory()? {
+            return Err(error.context("AgentPane cannot act on agent processes yet"));
+        }
         let now = Utc::now().to_rfc3339();
-        let end_owned;
+        let mut target;
         {
             let mut connection = self.store.lock()?;
             let transaction =
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(saved) = crate::store::Store::operation_receipt_in(
+                &transaction,
+                operation_id,
+                "human_control",
+                "session_stop_recovery",
+                &request_hash,
+            )? {
+                return Ok(serde_json::from_value(saved)?);
+            }
             let current: Option<String> = transaction
                 .query_row(
                     "SELECT s.process_identity_json FROM sessions s
@@ -5928,18 +5958,19 @@ impl Application {
             if stored_identity != *process_identity {
                 bail!("exact graceful-stop process identity changed")
             }
-            end_owned = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM role_generations g JOIN task_end_attempts e ON e.attempt_id=g.attempt_id
-                 WHERE g.id=?1)", [generation_id], |r| r.get::<_,bool>(0))?;
-            if end_owned {
-                crate::supervisor::Supervisor::end_stop_target(
-                    &transaction,
-                    session_id,
-                    generation_id,
-                    transcript_epoch,
-                    process_identity,
-                )?;
+            target = crate::supervisor::StopTarget::read(&transaction, session_id)?;
+            target.require_recovery(&transaction)?;
+            if action == "retry_graceful_stop"
+                && !target.ending
+                && transaction.query_row(
+                    "SELECT status='recovery_required' FROM sessions WHERE id=?1",
+                    [session_id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                crate::store::Store::mark_interrupt_requested_in(&transaction, session_id, &now)?;
             }
+
             let pending = OperationResult {
                 operation_id: operation_id.to_owned(),
                 entity_kind: "session".to_owned(),
@@ -5967,19 +5998,16 @@ impl Application {
                     now,
                 ],
             )?;
+            target.reservation = Some(serde_json::json!([operation_id, request_hash]).to_string());
+            target.recheck(&transaction)?;
             transaction.commit()?;
         }
-        let delivery = if end_owned {
-            self.supervisor.recover_end_stop(
-                session_id,
-                generation_id,
-                transcript_epoch,
-                process_identity,
-                matches!(command, HumanCommand::ForceStopExactProcess { .. }),
-            )
-        } else {
-            deliver(&self.supervisor, session_id)
-        };
+        let delivery = deliver(
+            &self.supervisor,
+            &target,
+            matches!(command, HumanCommand::ForceStopExactProcess { .. }),
+        );
+
         let result = match delivery {
             Ok(()) => OperationResult {
                 operation_id: operation_id.to_owned(),
@@ -7247,6 +7275,10 @@ fn can_confirm_launch_preflight_refusal(error: &anyhow::Error) -> bool {
         && !matches!(
             error.downcast_ref::<SpawnFailure>(),
             Some(SpawnFailure::DeliveryUnknown { .. })
+                | Some(SpawnFailure::ProvenNondelivery {
+                    owned_process_state: crate::supervisor::OwnedProcessState::Uncertain { .. },
+                    ..
+                })
         )
 }
 
@@ -9133,9 +9165,11 @@ impl Application {
             }
         }
         match resume {
-            Some(mode) => self
-                .store
-                .reserve_single_agent_resume(&context, mode, &prepared, human)?,
+            Some(mode) => {
+                self.supervisor.require_launch_slot(&context.session_id)?;
+                self.store
+                    .reserve_single_agent_resume(&context, mode, &prepared, human)?
+            }
             None => self
                 .store
                 .reserve_single_agent_invocation(&context, &prepared)?,
@@ -9163,15 +9197,13 @@ impl Application {
             Ok(())
         })();
         if let Err(error) = checkout_check {
-            if resume.is_some() {
-                self.store.restore_resume_after_proven_nondelivery(
-                    &context.session_id,
-                    &error.to_string(),
-                )?;
-            } else {
-                self.store
-                    .update_session_launch_failed(&context.session_id, &error.to_string())?;
-            }
+            self.store.refuse_reservation(
+                &context.session_id,
+                &context.role_generation_id,
+                &context.transcript_epoch,
+                &error.to_string(),
+                resume.is_some(),
+            )?;
             return Err(error);
         }
         let process = if self.synthetic_dispatch_for_tests {
@@ -9182,17 +9214,17 @@ impl Application {
                 monotonic_deadline,
                 Some(&self.dispatch_enabled),
             ) {
-                if crate::delivery::target::gate::held(&error) && resume.is_some() {
-                    self.store.restore_resume_after_proven_nondelivery(
-                        &context.session_id,
-                        &error.to_string(),
-                    )?;
-                } else if (context.review_delivery_id.is_some()
+                if (context.review_delivery_id.is_some()
                     || crate::delivery::target::gate::held(&error))
                     && !error.is::<crate::review::SingleAgentReviewDeferred>()
                 {
-                    self.store
-                        .update_session_launch_failed(&context.session_id, &error.to_string())?;
+                    self.store.refuse_reservation(
+                        &context.session_id,
+                        &context.role_generation_id,
+                        &context.transcript_epoch,
+                        &error.to_string(),
+                        resume.is_some(),
+                    )?;
                 }
                 return Err(error);
             }
@@ -9213,7 +9245,13 @@ impl Application {
             ) {
                 Ok(process) => process,
                 Err(error) => {
-                    self.record_spawn_failure(&context.session_id, &error, resume.is_some())?;
+                    self.store.finish_spawn_failure(
+                        &context.session_id,
+                        &context.role_generation_id,
+                        &context.transcript_epoch,
+                        &error,
+                        resume.is_some(),
+                    )?;
                     return Err(error.into());
                 }
             }
@@ -9223,13 +9261,11 @@ impl Application {
             &context.transcript_epoch,
             &serde_json::to_string(&process)?,
         ) {
-            let stop = match self.supervisor.interrupt(&context.session_id) {
-                Ok(()) => String::new(),
-                Err(stop) => format!("; the stop signal was not confirmed ({stop:#})"),
-            };
-            self.store.mark_session_delivery_ambiguous(
+            self.supervisor.hold_started_invocation(
                 &context.session_id,
-                &format!("{error:#}{stop}"),
+                &context.transcript_epoch,
+                &process,
+                &format!("{error:#}"),
             )?;
             return Err(
                 error.context("the agent started but its durable running state is ambiguous")
@@ -9691,14 +9727,23 @@ fn desktop_stop_finalization_failure_keeps_the_reservation_without_redelivery() 
     {
         let connection = app.store.lock()?;
         connection.execute(
-            "UPDATE sessions SET status='recovery_required',interrupt_requested_at=updated_at
+            "UPDATE tasks SET attention='needs_recovery' WHERE id='task'",
+            [],
+        )?;
+        connection.execute(
+            "UPDATE sessions SET status='recovery_required',interrupt_requested_at=updated_at,
+               recovery_root_pid=9001,recovery_process_group_id=9001,launch_boot_identity='fixture',
+               recovery_anchor_json=json_object('pid',9001,'process_group_id',9001,
+                 'boot_identity','fixture','native_start_marker','server-boundary-target')
              WHERE id=?1",
             [&binding.session_id],
         )?;
         connection.execute(
             "INSERT INTO recovery_records(id,session_id,attempt_id,state,process_identity_json,detail_json,created_at,updated_at)
              SELECT 'stop',id,'attempt','attention_required',process_identity_json,
-                    json_object('kind','graceful_stop_deadline'),created_at,updated_at
+                    json_object('kind','graceful_stop_deadline','role_generation_id',role_generation_id,
+                      'transcript_epoch',transcript_epoch,'interrupt_requested_at',interrupt_requested_at),
+                    created_at,updated_at
              FROM sessions WHERE id=?1",
             [&binding.session_id],
         )?;
@@ -9718,8 +9763,16 @@ fn desktop_stop_finalization_failure_keeps_the_reservation_without_redelivery() 
         expected_version: 1,
     };
     let deliveries = std::cell::Cell::new(0);
-    let deliver = |_: &Supervisor, session: &str| {
-        assert_eq!(session, binding.session_id);
+    let deliver = |_: &Supervisor, target: &crate::supervisor::StopTarget, force: bool| {
+        assert_eq!(target.session, binding.session_id);
+        assert!(!force);
+        let db = app.store.lock()?;
+        target.recheck(&db)?;
+        db.execute(
+            "UPDATE sessions SET transcript_epoch='replaced' WHERE id=?1",
+            [&target.session],
+        )?;
+        assert!(target.recheck(&db).is_err());
         deliveries.set(deliveries.get() + 1);
         Ok(())
     };
@@ -9741,6 +9794,54 @@ fn desktop_stop_finalization_failure_keeps_the_reservation_without_redelivery() 
     assert_eq!(replay.operation_id, "stop");
     assert_eq!(replay.state, "stop_recovery_reserved");
     assert_eq!(deliveries.get(), 1);
+    {
+        let db = app.store.lock()?;
+        db.execute_batch("DROP TRIGGER reject_stop_finalization")?;
+        db.execute(
+            "UPDATE sessions SET transcript_epoch=?1 WHERE id=?2",
+            rusqlite::params![binding.transcript_epoch, binding.session_id],
+        )?;
+    }
+    let force = HumanCommand::ForceStopExactProcess {
+        operation_id: "force".into(),
+        task_id: "task".into(),
+        session_id: binding.session_id.clone(),
+        role_generation_id: binding.role_generation_id.clone(),
+        transcript_epoch: binding.transcript_epoch.clone(),
+        process_identity: serde_json::to_value(&binding.process)?,
+        expected_version: 1,
+    };
+    let finalized = app.execute_exact_stop_recovery(&force, |_, target, force| {
+        assert!(force);
+        target.recheck(&*app.store.lock()?)?;
+        deliveries.set(deliveries.get() + 1);
+        Ok(())
+    })?;
+    assert_eq!(finalized.state, "force_stop_requested");
+    app.supervisor
+        .fail_process_inventory_for_tests(Some("inventory unavailable"));
+    for (request, saved) in [(&command, replay), (&force, finalized)] {
+        assert_eq!(
+            serde_json::to_value(app.execute_human_command(request)?)?,
+            serde_json::to_value(saved)?
+        );
+        let mut conflict = request.clone();
+        match &mut conflict {
+            HumanCommand::RetryGracefulStop {
+                expected_version, ..
+            }
+            | HumanCommand::ForceStopExactProcess {
+                expected_version, ..
+            } => *expected_version += 1,
+            _ => unreachable!(),
+        }
+        assert!(app
+            .execute_human_command(&conflict)
+            .unwrap_err()
+            .to_string()
+            .contains("different input"));
+    }
+    assert_eq!(deliveries.get(), 2);
     std::fs::remove_dir(&app.paths.socket_dir)?;
     std::fs::remove_dir_all(root)?;
     Ok(())

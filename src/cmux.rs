@@ -3553,6 +3553,42 @@ mod g14_tests {
         assert_eq!(failed_replacement.surface_id, None);
         assert_eq!(failed_replacement.desired_input_state, "view_only");
 
+        let other = app.store.admission_connection().unwrap();
+        let session = first.session_id.clone();
+        crate::store::AFTER_INPUT_INSPECTION.set(Some(Box::new(move || {
+            other
+                .execute(
+                    "UPDATE sessions SET transcript_epoch='changed' WHERE id=?1",
+                    [session],
+                )
+                .unwrap();
+        })));
+        let stale = app.store.set_cmux_keyboard_control(
+            &uuid::Uuid::new_v4().to_string(),
+            &service_boot_id,
+            &first.session_id,
+            &first_surface.id,
+            first_surface.binding_revision,
+            0,
+            CmuxKeyboardControlAction::Acquire,
+        );
+        assert!(stale.unwrap_err().to_string().contains("changed"));
+        assert_eq!(
+            app.store
+                .cmux_session_surface(&first_surface.id)
+                .unwrap()
+                .control_revision,
+            0
+        );
+        app.store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET transcript_epoch=?1 WHERE id=?2",
+                rusqlite::params![first.transcript_epoch, first.session_id],
+            )
+            .unwrap();
+
         // The browser can advance only desired control revisions. It obtains
         // no lease material, and replay has to preserve its original input.
         let acquire_operation = uuid::Uuid::new_v4().to_string();

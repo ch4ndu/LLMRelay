@@ -625,6 +625,7 @@ impl RoleService {
         {
             bail!("terminal, archived, or retired attempts cannot switch role authority")
         }
+        Store::require_consistent_resume_history(&transaction, attempt)?;
         if role == "manager" && lifecycle == "awaiting_review" {
             bail!("While awaiting your review, manager changes apply only to future tasks. You cannot switch managers, resume, or rerun final review.")
         }
@@ -989,6 +990,7 @@ impl RoleService {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.store.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Store::require_consistent_resume_history(&transaction, &attempt)?;
         transaction.execute(
             "UPDATE role_generations SET status='replaced',updated_at=?1 WHERE id=?2",
             params![now, old],

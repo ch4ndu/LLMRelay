@@ -202,14 +202,33 @@ fn running_code_review(name: &str) -> Result<(Fixture, Application, DispatchPlan
     let (fixture, app, parent, review) = code_round(name)?;
     fixture.execute_batch(
         "UPDATE role_generations SET status='launch_reserved' WHERE id='g-reviewer';
-         UPDATE sessions SET status='launch_reserved',launch_state='spawning',exit_json=NULL
+         UPDATE sessions SET status='launch_reserved',launch_state='spawning',exit_json=NULL,
+           process_identity_json=NULL,capture_state='capturing',capture_error=NULL
            WHERE id='s-reviewer' AND role_generation_id='g-reviewer';",
     );
-    let (epoch, process): (String, String) = fixture.connection().query_row(
-        "SELECT transcript_epoch,json_set(process_identity_json,'$.observed_started_at',?1)
-         FROM sessions WHERE id='s-reviewer'",
-        [chrono::Utc::now().to_rfc3339()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+    let (epoch, wrapper, group): (String, u32, i32) = fixture.connection().query_row(
+        "SELECT s.transcript_epoch,p.pid,p.process_group_id FROM sessions s
+         JOIN session_processes p ON p.session_id=s.id AND p.pid=s.recovery_root_pid
+           AND p.native_start_marker=json_extract(s.recovery_anchor_json,'$.native_start_marker')
+         WHERE s.id='s-reviewer'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let provider = ProcessIdentity {
+        pid: 2_000_000_004,
+        process_group_id: group,
+        native_start_marker: "review-provider".into(),
+        observed_started_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let process = serde_json::to_string(&provider)?;
+    app.store.record_session_process(
+        "s-reviewer",
+        &epoch,
+        &process,
+        provider.pid,
+        &provider.native_start_marker,
+        group,
+        wrapper,
     )?;
     app.store
         .update_session_running("s-reviewer", &epoch, &process)?;
@@ -269,10 +288,14 @@ fn ambiguous_trip_review_blocks_comparison_and_retains_its_charge_after_recovery
          FROM recovery_records r JOIN sessions s ON s.id=r.session_id
          JOIN review_requests q ON q.id=json_extract(r.detail_json,'$.review_request_id')
            AND q.session_id=s.id AND q.budget_spent_at=json_extract(r.detail_json,'$.budget_spent_at')
+         JOIN session_processes p ON p.session_id=s.id
+           AND p.pid=json_extract(s.process_identity_json,'$.pid')
+           AND p.native_start_marker=json_extract(s.process_identity_json,'$.native_start_marker')
          WHERE s.id='s-reviewer' AND r.state='resolved_quiescent' AND s.status='exited'
            AND json_extract(r.detail_json,'$.verification.session_id')=s.id
-           AND json_extract(r.detail_json,'$.verification.verification.anchor_pid')=
-               json_extract(s.process_identity_json,'$.pid')",
+           AND json_extract(r.detail_json,'$.verification.verification.anchor_pid')=s.recovery_root_pid
+           AND p.pid!=s.recovery_root_pid AND p.parent_pid=s.recovery_root_pid
+           AND p.process_group_id=s.recovery_process_group_id",
         review.request_id.clone(),
     );
     fixture.assert_scalar(&charge, 1_i64);
@@ -2068,6 +2091,10 @@ fn ordered_repeat(
     let (fixture, app, parent, first) = automatic_recheck(name, false)?;
     running_recheck(&fixture, &parent, &first)?;
     stop_reviewer(&fixture, "s-reviewer")?;
+    fixture.execute_batch(
+        "UPDATE sessions SET exit_json=' '||exit_json||' ',transcript_last_sequence=2
+         WHERE id='s-reviewer' AND transcript_epoch='recheck-epoch';",
+    );
     let closed = close_unanswered_recheck(&fixture, &app, &parent, &first)?;
     let ready = release_interruption(&fixture, &app, &parent, &first, &closed)?;
     order_repeat(&app, &ready)?;
@@ -2139,6 +2166,11 @@ fn prior_boot_nondelivery_retries_the_identical_inspected_recheck() -> Result<()
     assert_ne!(next.request_id, first.request_id);
     assert_ne!(next.candidate_hash, first.candidate_hash);
     interrupt_review_spawn(&fixture, &app, &next)?;
+    fixture.assert_scalar(
+        "SELECT process_identity_json IS NULL AND prior_exit_json LIKE ' % '
+         FROM resume_invocations WHERE session_id='s-reviewer' AND resume_ordinal=2",
+        true,
+    );
     let startup = recovery::reconcile_prior_boot(&app.store)?;
     assert!(startup.iter().any(|record| {
         record["session_id"] == "s-reviewer"
@@ -2221,55 +2253,138 @@ fn attached_recheck_refusals_wait_for_retry_and_spend_once() -> Result<()> {
 
 #[test]
 fn attached_recheck_without_a_child_retries_the_same_request() -> Result<()> {
-    recorded_recheck_refusal("target-repeat-no-child", false)
+    recorded_recheck_refusal("target-repeat-no-child", None)
 }
 
 #[test]
 fn attached_recheck_with_a_quiescent_wrapper_retries_the_same_request() -> Result<()> {
-    recorded_recheck_refusal("target-repeat-wrapper", true)
+    recorded_recheck_refusal("target-repeat-reaped", Some(false))?;
+    recorded_recheck_refusal("target-repeat-wrapper", Some(true))
 }
 
-fn recorded_recheck_refusal(name: &str, wrapper: bool) -> Result<()> {
+fn recorded_recheck_refusal(name: &str, observed: Option<bool>) -> Result<()> {
     let (fixture, app, parent, first, closed) = ordered_repeat(name)?;
     let next = reserve_repeat_for_coordinator(&fixture, &app, &parent)?;
     assert_ne!(next.request_id, first.request_id);
     assert_ne!(next.candidate_hash, first.candidate_hash);
     let refusal = interrupt_review_spawn(&fixture, &app, &next)?;
 
-    // Supply the supervisor's quiescent inventory to the same writes as record_spawn_failure.
     let session = "s-reviewer";
-    let reason = if wrapper {
-        let epoch: String =
-            fixture.scalar("SELECT transcript_epoch FROM sessions WHERE id='s-reviewer'");
-        let anchor = ProcessGenerationAnchor {
-            pid: 2_000_000_006,
-            process_group_id: 2_000_000_006,
-            native_start_marker: "refused-wrapper".into(),
-            boot_identity: agentpane::supervisor::system_boot_identity()?,
-        };
-        app.store
-            .mark_session_spawning(session, &epoch, &anchor.boot_identity)?;
-        app.store.record_session_anchor(session, &epoch, &anchor)?;
-        let member = ObservedProcessIdentity {
-            pid: anchor.pid,
-            parent_pid: 1,
-            process_group_id: anchor.process_group_id,
-            native_start_marker: anchor.native_start_marker,
-        };
-        app.store.record_session_spawn_uncertainty(
-            session,
-            Some(member.pid),
-            Some(member.process_group_id),
-            &[member],
-        )?;
+    let epoch: String =
+        fixture.scalar("SELECT transcript_epoch FROM sessions WHERE id='s-reviewer'");
+    let prior: String = fixture.scalar(
+        "SELECT prior_exit_json FROM resume_invocations WHERE session_id='s-reviewer' AND resume_ordinal=2",
+    );
+    let claim = "SELECT json_array(c.id,c.state,c.parked_generation) FROM claims c
+                 JOIN role_generations g ON g.attempt_id=c.attempt_id WHERE g.id='g-reviewer'";
+    let ownership: String = fixture.scalar(claim);
+    let reboot = observed == Some(false);
+    let boot = if reboot {
+        m4a_prior_boot_identity()
+    } else {
+        agentpane::supervisor::system_boot_identity()?
+    };
+    let intent = || app.store.mark_session_spawning(session, &epoch, &boot);
+    intent()?;
+    let stale = intent().unwrap_err();
+    assert!(stale.to_string().contains("reserved resume"), "{stale:#}");
+    let snapshot: String = fixture.scalar(
+        "SELECT prior_exit_json FROM resume_invocations WHERE session_id='s-reviewer' AND state='spawning'",
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&snapshot)?["_prior_capture"]["exit"],
+        prior
+    );
+    for change in [
+        "UPDATE sessions SET transcript_last_sequence=1 WHERE id='s-reviewer'",
+        "UPDATE sessions SET capture_error='lost' WHERE id='s-reviewer'",
+        "UPDATE sessions SET recovery_root_pid=17 WHERE id='s-reviewer'",
+        "UPDATE resume_invocations SET prior_exit_json=json_remove(prior_exit_json,'$._prior_capture.process')
+         WHERE session_id='s-reviewer' AND state='spawning'",
+        "UPDATE resume_invocations SET prior_exit_json=json_set(prior_exit_json,'$.code',12)
+         WHERE session_id='s-reviewer' AND state='spawning'",
+    ] {
+        fixture.execute_batch(change);
+        let held = intent().unwrap_err();
+        assert!(held.to_string().contains("Review target changes"), "{held:#}");
+        fixture.execute_batch(
+            "UPDATE sessions SET transcript_last_sequence=2,capture_error=NULL,recovery_root_pid=NULL
+             WHERE id='s-reviewer'",
+        );
+        fixture.execute(
+            "UPDATE resume_invocations SET prior_exit_json=?1 WHERE session_id='s-reviewer' AND state='spawning'",
+            [&snapshot],
+        );
+    }
+    assert!(intent()
+        .unwrap_err()
+        .to_string()
+        .contains("reserved resume"));
+    let pid = if reboot { 2_000_000_005 } else { 2_000_000_006 };
+    let anchor = observed.map(|_| ProcessGenerationAnchor {
+        pid,
+        process_group_id: pid as i32,
+        native_start_marker: (if reboot { session } else { "refused-wrapper" }).into(),
+        boot_identity: boot.clone(),
+    });
+    let mut members = Vec::new();
+    let reason = if let Some(leader) = &anchor {
+        if !reboot {
+            let stale = ProcessGenerationAnchor {
+                pid: 2_000_000_005,
+                process_group_id: 2_000_000_005,
+                native_start_marker: format!("  {session} "),
+                boot_identity: boot.clone(),
+            };
+            let refused = app
+                .store
+                .record_session_anchor(session, &epoch, &stale)
+                .unwrap_err();
+            assert!(
+                refused.to_string().contains("prior invocation"),
+                "{refused:#}"
+            );
+        }
+        app.store.record_session_anchor(session, &epoch, leader)?;
+        if observed == Some(true) {
+            fixture.execute(
+                "INSERT INTO session_processes(session_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
+                 VALUES(?1,?2,?3,?4,1,?5)",
+                params![session, leader.pid, leader.native_start_marker, leader.process_group_id, chrono::Utc::now().to_rfc3339()],
+            );
+            members.push(ObservedProcessIdentity {
+                pid: leader.pid,
+                parent_pid: 1,
+                process_group_id: leader.process_group_id,
+                native_start_marker: leader.native_start_marker.clone(),
+            });
+        }
         "wrapper refused before provider launch"
     } else {
-        app.store
-            .record_session_spawn_uncertainty(session, None, None, &[])?;
         refusal.as_str()
     };
+    // Same explicit refusal receipt as the private supervisor tests. Unknown
+    // delivery has a distinct null value and cannot stand in for this proof.
+    let proof = json!({
+        "provider_spawned":false, "wrapper_anchor":anchor, "launch_boot_identity":boot,
+        "root_pid":anchor.as_ref().map(|a| a.pid),
+        "process_group_id":anchor.as_ref().map(|a| a.process_group_id), "observed_members":members
+    });
+    let alter = "UPDATE resume_invocations SET process_identity_json=?1
+                 WHERE session_id='s-reviewer' AND resume_ordinal=2";
+    fixture.execute(alter, [proof.to_string()]);
     app.store
         .restore_resume_after_proven_nondelivery(session, reason)?;
+    let reopened = Store::open(&fixture.database)?;
+    assert_eq!(
+        reopened.session_json(session)?["transcript_last_sequence"],
+        2
+    );
+    fixture.assert_scalar(claim, ownership);
+    fixture.assert_scalar(
+        "SELECT exit_json FROM sessions WHERE id='s-reviewer'",
+        prior,
+    );
     let restored = restored_repeat(&fixture, &parent, &next);
 
     let original: String = fixture.scalar(
@@ -2277,8 +2392,15 @@ fn recorded_recheck_refusal(name: &str, wrapper: bool) -> Result<()> {
          WHERE session_id='s-reviewer' AND resume_ordinal=2 AND state='proven_nondelivery'",
     );
     let mut evidence: Value = serde_json::from_str(&original)?;
+    assert_eq!(original, proof.to_string());
     assert_eq!(evidence["provider_spawned"], false);
-    if wrapper {
+    let mut unknown = proof.clone();
+    unknown["provider_spawned"] = Value::Null;
+    fixture.execute(alter, [unknown.to_string()]);
+    let held = app.coordinator_tick()?;
+    assert_eq!(held["for"], "target_review", "{held}");
+    fixture.execute(alter, [&original]);
+    if observed == Some(true) {
         fixture.assert_scalar(
             "SELECT count(*) FROM session_processes WHERE session_id='s-reviewer'
              AND native_start_marker='refused-wrapper'",
@@ -2300,13 +2422,17 @@ fn recorded_recheck_refusal(name: &str, wrapper: bool) -> Result<()> {
         assert_eq!(held["for"], "target_review", "{held}");
         fixture.execute(update, [seen]);
         evidence["observed_members"][0]["native_start_marker"] = json!("another-wrapper");
+    } else if reboot {
+        assert_eq!(evidence["observed_members"], json!([]));
+        let same = agentpane::supervisor::system_boot_identity()?;
+        evidence["launch_boot_identity"] = json!(same);
+        evidence["wrapper_anchor"]["boot_identity"] = json!(same);
     } else {
         assert!(evidence["root_pid"].is_null());
+        assert!(evidence["wrapper_anchor"].is_null());
         assert_eq!(evidence["observed_members"], json!([]));
         evidence["provider_spawned"] = json!(true);
     }
-    let alter = "UPDATE resume_invocations SET process_identity_json=?1
-                 WHERE session_id='s-reviewer' AND resume_ordinal=2";
     fixture.execute(alter, [evidence.to_string()]);
     let held = app.coordinator_tick()?;
     assert_eq!(held["for"], "target_review", "{held}");
@@ -2386,6 +2512,12 @@ fn retry_attached_recheck(
     assert_eq!(paid["review_history"][2], closed["review_history"][2]);
     assert_eq!(paid["review_resumes"][3]["request_id"], request);
     assert_eq!(paid["review_resumes"][3]["state"], "running");
+    let waiting = app.coordinator_tick()?;
+    assert_eq!(
+        waiting["decision"]["reason_code"], "workflow.review_result_pending",
+        "{waiting}"
+    );
+    assert_eq!(view()["spent"], 4);
     Ok(())
 }
 
