@@ -61,6 +61,29 @@
         {"target": "lib", "text": "mobile::"},
         {"target": "lib", "text": "delivery::"}
       ]
+    },
+    "quick": {
+      "description": "Rust cases run by verify.sh --quick, including every runtime case",
+      "substrings": [
+        {"target": "lib", "text": "service::tests::"},
+        {"target": "lib", "text": "catalog::tests::"},
+        {"target": "lib", "text": "permissions::tests::"},
+        {"target": "lib", "text": "task_access_"},
+        {"target": "lib", "text": "ledger::tests::"},
+        {"target": "lib", "text": "store::manager_notice::"},
+        {"target": "lib", "text": "manager_terminal::tests::"},
+        {"target": "lib", "text": "snapshot::comparison::tests::"},
+        {"target": "lib", "text": "restorepoint_new_current_"},
+        {"target": "lib", "text": "interrupted_apply_recovery_tests::"},
+        {"target": "contracts", "text": "taskdeck_"},
+        {"target": "contracts", "text": "project_registration_binds_"},
+        {"target": "contracts", "text": "trip_team_and_parallel_"},
+        {"target": "contracts", "text": "trip_review_budgets_"},
+        {"target": "contracts", "text": "single_agent_runs_without_trip_"},
+        {"target": "contracts", "text": "single_agent_native_permission_"},
+        {"target": "contracts", "text": "task_access_"}
+      ],
+      "complete_targets": ["runtime"]
     }
   }
 }

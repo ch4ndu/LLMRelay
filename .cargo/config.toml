@@ -1,0 +1,6 @@
+# Cargo resolves these paths from the checkout root. See "Mac test safety" in docs/BUILDING.md.
+[target.aarch64-apple-darwin]
+runner = "scripts/macos-test-runner"
+
+[target.x86_64-apple-darwin]
+runner = "scripts/macos-test-runner"

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import contextlib
 import hashlib
 import json
 import os
@@ -15,7 +16,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from types import ModuleType
 from typing import NamedTuple
 
 
@@ -26,6 +29,12 @@ TARGETS = {
     "contracts": ("--test", "contracts"),
     "runtime": ("--test", "runtime"),
 }
+TARGET_LABELS = {
+    "unittests src/lib.rs": "lib",
+    "tests/contracts.rs": "contracts",
+    "tests/runtime.rs": "runtime",
+}
+BROAD_REQUIRED = (*TARGETS, "unittests src/main.rs", "Doc-tests agentpane")
 PLATFORMS = ("Darwin", "Linux")
 INPUT_FOLDERS = ("src", "tests", "migrations", "resources", "contracts", "scripts", ".cargo")
 INPUT_FILES = ("Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml")
@@ -37,14 +46,21 @@ BUILD_SETTINGS = (
 
 TEST_NAME = re.compile(r"\w+(?:::\w+)*")
 MODULE_PREFIX = re.compile(r"(?:\w+::)+")
-LISTED_TEST = re.compile(r"(\S+): test")
+SUBSTRING_FILTER = re.compile(r"\w+(?:::\w+)*(?:::)?")
+# Only rustdoc names contain spaces, and they always end with a line number.
+REPORTED_NAME = r"(?:\S+ - .*\(line \d+\)|\S+)"
+REPORTED_MODE = r"(?: - (?:should panic|compile fail|compile))?"
+LISTED_TEST = re.compile(rf"({REPORTED_NAME}): test")
 LISTED_TOTAL = re.compile(r"(\d+) tests?, 0 benchmarks")
 STARTED_TOTAL = re.compile(r"running (\d+) tests?")
-PASSED_TEST = re.compile(r"test (\S+)(?: - should panic)? \.\.\. ok")
-TEST_STATUS = re.compile(r"\btest \S+(?: - should panic)? \.\.\.")
+TEST_RESULT = re.compile(rf"test ({REPORTED_NAME}){REPORTED_MODE} \.\.\. (?:ok|(ignored)(?:, .*)?)")
+TEST_STATUS = re.compile(rf"\btest {REPORTED_NAME}{REPORTED_MODE} \.\.\.")
+# Unanchored at the start because a fixture can leave a partial line on inherited stderr.
+CARGO_TARGET = re.compile(r" {5}Running ((?:unittests )?\S+) \(.+\)$| {3}(Doc-tests \S+)$", re.MULTILINE)
 SUMMARY = re.compile(
     r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; "
     r"(\d+) filtered out; finished in ([\d.]+)s")
+RUNNER_OVERRIDE = re.compile(r"CARGO_TARGET_\w+_RUNNER")
 
 
 class SelectionError(Exception):
@@ -84,9 +100,10 @@ class Group(NamedTuple):
     modules: tuple = ()
     substrings: tuple = ()
     allowed_ignored: dict = {}
+    complete_targets: tuple = ()
 
     def targets(self):
-        return {member.test.target for member in self.members} | {
+        return {member.test.target for member in self.members} | set(self.complete_targets) | {
             selector.target for selector in (*self.modules, *self.substrings, *self.allowed_ignored)}
 
 
@@ -188,7 +205,7 @@ def read_module(entry, where):
 def read_group(name, entry):
     where = f"Test group {name}"
     checked_fields(entry, where, ("description",),
-                   ("members", "modules", "substrings", "allowed_ignored"))
+                   ("members", "modules", "substrings", "allowed_ignored", "complete_targets"))
     members = tuple(read_member(item, where)
                     for item in checked_list(entry.get("members", []), where))
     modules = tuple(read_module(item, where)
@@ -197,14 +214,19 @@ def read_group(name, entry):
     for item in checked_list(entry.get("substrings", []), where):
         checked_fields(item, where, ("target", "text"))
         substrings.append(Substring(checked_target(item["target"], where),
-                                    checked_text(item["text"], where, MODULE_PREFIX)))
+                                    checked_text(item["text"], where, SUBSTRING_FILTER)))
+    complete_targets = tuple(checked_target(item, where)
+                             for item in checked_list(entry.get("complete_targets", []), where))
     exceptions = []
     for item in checked_list(entry.get("allowed_ignored", []), where):
         checked_fields(item, where, ("target", "name", "reason"))
         exceptions.append((read_test(item, where), checked_text(item["reason"], where)))
 
-    if not (members or modules or substrings):
+    if not (members or modules or substrings or complete_targets):
         raise SelectionError(f"{where} selects nothing.")
+    narrower = {member.test.target for member in members} | {
+        selector.target for selector in (*modules, *substrings)}
+    reject_duplicates([*complete_targets, *narrower], f"{where} complete target selection")
     named = [member.test for member in members]
     named += [test for module in modules for test in module.required]
     named += [test for test, _ in exceptions]
@@ -216,7 +238,7 @@ def read_group(name, entry):
                for module in modules):
             raise SelectionError(f"{where} repeats a module test as a member: {member.test}")
     return Group(checked_text(entry["description"], where), members, modules,
-                 tuple(substrings), dict(exceptions))
+                 tuple(substrings), dict(exceptions), complete_targets)
 
 
 def read_definitions(path):
@@ -264,28 +286,79 @@ def parse_listing(stdout):
     return tuple(names)
 
 
-def reconcile_results(stdout, expected, listed_count):
-    """Require one unambiguous pass per expected test and return libtest's own duration."""
+def checked_listing(target, names, ignored):
+    if not set(ignored) <= set(names):
+        raise SelectionError(f"The ignored listing for {target} names unlisted tests.")
+    return Listing(names, frozenset(ignored))
+
+
+def pair_blocks(stdout, stderr, closing):
+    """Match Cargo's target markers with libtest's blocks by order, since they are separate files."""
+    if not stdout.endswith("\n"):
+        raise SelectionError("Cargo output ended with a partial line.")
+    labels = [test_target or doc_target for test_target, doc_target in CARGO_TARGET.findall(stderr)]
+    if reserved := sorted(set(labels) & set(TARGETS)):
+        raise SelectionError(f"Cargo announced unrecognized targets with reserved names: {', '.join(reserved)}")
+    targets = [TARGET_LABELS.get(label, label) for label in labels]
+    reject_duplicates(targets, "Cargo target list")
+    lines = stdout.split("\n")
+    ends = [number for number, line in enumerate(lines, 1) if closing.fullmatch(line)]
+    if len(ends) != len(targets):
+        raise SelectionError(f"Cargo announced {len(targets)} targets but {len(ends)} reported complete "
+                             f"totals. Announced: {', '.join(targets) or 'none'}")
+    starts = [0, *ends[:-1]]
+    ends[-1:] = [len(lines)]
+    return {target: "\n".join([*lines[start:end], ""])
+            for target, start, end in zip(targets, starts, ends)}
+
+
+def parse_broad_listing(stdout, stderr):
+    names = {}
+    for target, block in pair_blocks(stdout, stderr, LISTED_TOTAL).items():
+        try:
+            names[target] = parse_listing(block)
+        except SelectionError as error:
+            raise SelectionError(f"{target}: {error}") from error
+    if missing := [target for target in BROAD_REQUIRED if target not in names]:
+        raise SelectionError(f"Cargo did not list required targets: {', '.join(missing)}")
+    return names
+
+
+def reconcile_broad(stdout, stderr, listings, parallel):
+    blocks = pair_blocks(stdout, stderr, SUMMARY)
+    if list(blocks) != list(listings):
+        raise SelectionError(f"Cargo ran different targets than it listed. Listed: {', '.join(listings)}. "
+                             f"Ran: {', '.join(blocks)}")
+    for target, listing in listings.items():
+        try:
+            reconcile_results(blocks[target], parallel[target], len(listing.names), listing.ignored)
+        except SelectionError as error:
+            raise SelectionError(f"{target}: {error}") from error
+
+
+def reconcile_results(stdout, expected, listed_count, ignored=()):
+    """Require one unambiguous result per planned test and return libtest's own duration."""
     if not stdout.endswith("\n"):
         raise SelectionError("Test output ended with a partial line.")
-    passed, started, summaries = [], [], []
+    passed, skipped, started, summaries = [], [], [], []
     for line in stdout.split("\n"):
-        if result := PASSED_TEST.fullmatch(line):
-            passed.append(result[1])
+        if result := TEST_RESULT.fullmatch(line):
+            (skipped if result[2] else passed).append(result[1])
         elif TEST_STATUS.search(line):
             raise SelectionError(f"Ambiguous or unsuccessful test result: {line!r}")
         elif total := STARTED_TOTAL.fullmatch(line):
             started.append(int(total[1]))
         elif summary := SUMMARY.fullmatch(line):
             summaries.append(summary)
-    reject_duplicates(passed, "Test output")
-    if missing := sorted(set(expected) - set(passed)):
-        raise SelectionError(f"No result for: {', '.join(missing)}")
-    if unexpected := sorted(set(passed) - set(expected)):
-        raise SelectionError(f"Unexpected result for: {', '.join(unexpected)}")
-    count = len(expected)
+    reject_duplicates([*passed, *skipped], "Test output")
+    for outcome, reported, planned in (("passing", passed, expected), ("ignored", skipped, ignored)):
+        if missing := sorted(set(planned) - set(reported)):
+            raise SelectionError(f"No {outcome} result for: {', '.join(missing)}")
+        if unexpected := sorted(set(reported) - set(planned)):
+            raise SelectionError(f"Unexpected {outcome} result for: {', '.join(unexpected)}")
+    count = len(expected) + len(ignored)
     totals = [tuple(map(int, summary.groups()[:5])) for summary in summaries]
-    if started != [count] or totals != [(count, 0, 0, 0, listed_count - count)]:
+    if started != [count] or totals != [(len(expected), 0, len(ignored), 0, listed_count - count)]:
         raise SelectionError(f"Test totals do not match the {count} selected tests. "
                              f"Started {started}, summaries {totals}.")
     return float(summaries[0][6])
@@ -328,6 +401,10 @@ def resolve_group(name, group, listings, system):
         candidates.update(Test(target, listed) for listed in found)
         nested = [listed for listed in found if not listed.startswith(text)]
         matches[f"{target} {text}"] = {"rooted": len(found) - len(nested), "nested": nested}
+    for target in group.complete_targets:
+        if not listings[target].names:
+            raise SelectionError(f"Test group {name} needs every {target} test, but none are listed.")
+        candidates.update(Test(target, listed) for listed in listings[target].names)
     for test in group.allowed_ignored:
         if test.name not in listings[test.target].ignored:
             raise SelectionError(f"Test group {name} permits an ignored test that is missing or active: {test}")
@@ -360,6 +437,12 @@ def broad_command(serial):
     return ["cargo", "test", "--locked", "--no-fail-fast", "--", "--exact", *skips]
 
 
+def broad_parallel_names(listings, serial):
+    return {target: tuple(name for name in listing.names
+                          if name not in listing.ignored and Test(target, name) not in serial)
+            for target, listing in listings.items()}
+
+
 def input_digest(root, definitions_content):
     paths = [root / name for name in INPUT_FILES if (root / name).exists()]
     for folder in INPUT_FOLDERS:
@@ -375,6 +458,66 @@ def input_digest(root, definitions_content):
         entry = [str(path.relative_to(root)), linked, hashlib.sha256(content).hexdigest()]
         digest.update(json.dumps(entry).encode())
     return digest.hexdigest()
+
+
+def require_mac_inputs(root):
+    """Refuse redirected or non-executable Mac test inputs, which the input digest does not detect."""
+    settings, scripts = root / ".cargo", root / "scripts"
+    launcher = scripts / "macos-test-runner"
+    files = (settings / "config.toml", scripts / "macos_test_runner.py", launcher)
+    if (any(path.is_symlink() for path in (settings, scripts, *files))
+            or not all(path.is_file() for path in files) or not os.access(launcher, os.X_OK)):
+        raise SelectionError("Restore .cargo/config.toml, scripts/macos_test_runner.py and the executable "
+                             "scripts/macos-test-runner as regular files.")
+    if os.path.lexists(settings / "config"):
+        raise SelectionError("Remove .cargo/config. Cargo would use it instead of .cargo/config.toml.")
+
+
+class MacSafety(NamedTuple):
+    policy: ModuleType
+    environment: dict
+    tools: dict
+
+    def admissions(self, stderr):
+        return re.findall(rf"{re.escape(self.policy.ADMITTED)}.+$", stderr, re.MULTILINE)
+
+    def require_admissions(self, command, stderr):
+        launch = self.policy.plan_launch(command[command.index("--") + 1:],
+                                         self.environment["RUST_TEST_THREADS"])
+        expected = self.policy.admission(launch, self.tools)
+        admissions = self.admissions(stderr)
+        started = sum(bool(test_target) for test_target, _ in CARGO_TARGET.findall(stderr))
+        # A quiet Cargo setting hides the target markers of a single-target command.
+        if admissions != [expected] * max(1, started):
+            raise SelectionError(f"Cargo started {started} test programs, but the Mac test runner reported "
+                                 f"{admissions or 'none'}. Each program should report: {expected}")
+
+
+def mac_safety():
+    """Return the settings for grouped Cargo on macOS and what was checked before starting it.
+
+    Call require_mac_inputs first, because this imports the policy it checks.
+    """
+    if overrides := sorted(filter(RUNNER_OVERRIDE.fullmatch, os.environ)):
+        raise SelectionError(f"Clear {', '.join(overrides)}. Mac test groups use the project test runner.")
+    import macos_test_runner as policy
+
+    requested = os.environ.get("RUST_TEST_THREADS")
+    try:
+        threads = policy.plan_launch((), requested).threads
+        harness_environment = policy.test_environment(os.environ)
+        tools = policy.check_tools(harness_environment)
+    except policy.SafetyError as error:
+        raise SelectionError(str(error)) from error
+    # Cargo splits this value at spaces and resolves the relative path from its working directory.
+    runner = f"scripts/macos-test-runner {policy.GROUP_THREADS}{threads}"
+    # Doctests do not use the Cargo runner, so they get the thread limit and system Git from here.
+    environment = {**os.environ, **dict.fromkeys(policy.GROUP_RUNNERS, runner),
+                   "RUST_TEST_THREADS": str(threads), "PATH": harness_environment["PATH"]}
+    return MacSafety(policy, environment, tools), {
+        "requested_threads": requested or "default", "applied_threads": threads, "tools": tools,
+        "scope": "Cargo test harnesses, one at a time for this user. "
+                 "Doctests get the thread limit and PATH only."}
 
 
 def evidence_folder(root):
@@ -402,7 +545,7 @@ def read_inventory(path):
         stored = json.loads(path.read_text(encoding="utf-8"))
         return {target: {kind: [str(name) for name in stored[target][kind]]
                          for kind in ("names", "ignored")}
-                for target in TARGETS if target in stored}
+                for target in stored}
     except (OSError, ValueError, KeyError, TypeError):
         print("The earlier local inventory is unreadable and will be replaced.", flush=True)
         return {}
@@ -423,12 +566,50 @@ def compare_inventory(prior, listings):
     return comparison
 
 
+def show_growth(streams, finished, failures):
+    try:
+        with contextlib.ExitStack() as files:
+            sources = [(files.enter_context(path.open(encoding="utf-8", errors="replace")), console)
+                       for path, console in streams]
+            while True:
+                final_read = finished.is_set()
+                for source, console in sources:
+                    console.write(source.read())
+                    console.flush()
+                if final_read:
+                    return
+                finished.wait(0.2)
+    except Exception as error:
+        failures.append(error)
+
+
+@contextlib.contextmanager
+def live_output(*streams):
+    """Show regular files as they grow. Unlike a pipe, a handle inherited by a fixture cannot delay the end.
+
+    Yields the display failures, complete on exit, so the caller can report Cargo's own failure first.
+    """
+    finished, failures = threading.Event(), []
+    follower = threading.Thread(target=show_growth, args=(streams, finished, failures))
+    try:
+        try:
+            follower.start()
+        except RuntimeError as error:
+            raise SelectionError(f"Cannot start the live output display: {error}") from error
+        yield failures
+    finally:
+        finished.set()
+        if follower.ident is not None:
+            follower.join()
+
+
 class Attempt:
     """One invocation with its own evidence folder. Nothing reads it back as a result."""
 
     def __init__(self, root, definitions_path, arguments):
         self.root = root
         self.definitions_path = definitions_path
+        self.mac = None
         self.folder = evidence_folder(root)
         self.directory = Path(tempfile.mkdtemp(
             prefix=time.strftime("%Y%m%dT%H%M%SZ-", time.gmtime()), dir=self.folder))
@@ -442,7 +623,8 @@ class Attempt:
 
     def execute(self, phase, command, **streams):
         started = time.monotonic()
-        code = subprocess.run(command, cwd=self.root, **streams).returncode
+        environment = self.mac.environment if self.mac else None
+        code = subprocess.run(command, cwd=self.root, env=environment, **streams).returncode
         entry = {"phase": phase, "command": command, "exit_code": code,
                  "seconds": round(time.monotonic() - started, 3)}
         self.record["commands"].append(entry)
@@ -454,19 +636,33 @@ class Attempt:
         if entry["exit_code"]:
             raise SelectionError(f"Cargo exited with {entry['exit_code']} during {phase}.")
 
-    def capture(self, phase, command, inspect):
-        """Keep stdout separate from stderr and show both only when the phase fails."""
+    def capture(self, phase, command, inspect, live=False):
+        """Keep stdout separate from stderr and show both live, or only when the phase fails."""
         output, errors = (self.directory / f"{phase}.{name}" for name in ("stdout", "stderr"))
-        with output.open("xb") as stdout, errors.open("xb") as stderr:
+        for path in (output, errors):
+            path.touch(exist_ok=False)
+        console = (live_output((output, sys.stdout), (errors, sys.stderr)) if live
+                   else contextlib.nullcontext([]))
+        with console as display_failures, output.open("wb") as stdout, errors.open("wb") as stderr:
             entry = self.execute(phase, command, stdout=stdout, stderr=stderr)
+        if display_failures:
+            entry["display_error"] = str(display_failures[0])
+        contents = [path.read_text(encoding="utf-8", errors="replace") for path in (output, errors)]
+        if self.mac:
+            entry["mac_admissions"] = self.mac.admissions(contents[1])
         try:
             if entry["exit_code"]:
                 raise SelectionError(f"Cargo exited with {entry['exit_code']} during {phase}.")
-            return inspect(output.read_text(encoding="utf-8", errors="replace"))
+            inspected = inspect(*contents)
+            if self.mac:
+                self.mac.require_admissions(command, contents[1])
+            if display_failures:
+                raise SelectionError(f"Live output failed during {phase}: {display_failures[0]}")
+            return inspected
         except SelectionError:
-            for path in (output, errors):
-                sys.stderr.write(path.read_text(encoding="utf-8", errors="replace"))
-            sys.stderr.flush()
+            if not live:
+                sys.stderr.write("".join(contents))
+                sys.stderr.flush()
             raise
 
     def tool_version(self, tool):
@@ -482,28 +678,43 @@ class Attempt:
             build_settings={name: os.environ[name] for name in BUILD_SETTINGS if name in os.environ},
             build_cache_present=Path(
                 self.root, os.environ.get("CARGO_TARGET_DIR", "target"), "debug").is_dir(),
-            parallel_test_threads=os.environ.get("RUST_TEST_THREADS", "libtest default"))
+            parallel_test_threads=(self.mac.environment if self.mac else os.environ).get(
+                "RUST_TEST_THREADS", "libtest default"))
 
     def discover(self, target):
         command = ["cargo", "test", "--locked", *TARGETS[target], "--", "--list"]
-        names = self.capture(f"list-{target}", command, parse_listing)
-        ignored = self.capture(f"list-{target}-ignored", [*command, "--ignored"], parse_listing)
-        if not set(ignored) <= set(names):
-            raise SelectionError(f"The ignored listing for {target} names unlisted tests.")
-        return Listing(names, frozenset(ignored))
+        names = self.capture(f"list-{target}", command, lambda stdout, _: parse_listing(stdout))
+        ignored = self.capture(f"list-{target}-ignored", [*command, "--ignored"],
+                               lambda stdout, _: parse_listing(stdout))
+        return checked_listing(target, names, ignored)
+
+    def discover_broad(self):
+        command = ["cargo", "test", "--locked", "--no-fail-fast", "--", "--list"]
+        names = self.capture("list-broad", command, parse_broad_listing)
+        ignored = self.capture("list-broad-ignored", [*command, "--ignored"], parse_broad_listing)
+        if list(ignored) != list(names):
+            raise SelectionError(f"Cargo targets changed between listings: {', '.join(names)}, "
+                                 f"then {', '.join(ignored)}")
+        return {target: checked_listing(target, names[target], ignored[target]) for target in names}
 
     def require_inputs(self, expected):
+        if self.mac:
+            require_mac_inputs(self.root)
         if input_digest(self.root, read_definitions(self.definitions_path)) != expected:
             raise SelectionError("Source, test or build inputs changed during this attempt. Run it again.")
 
-    def report_inventory(self, listings):
+    def report_inventory(self, listings, every_target):
         path = self.folder / "inventory.json"
         prior = read_inventory(path)
-        comparison = compare_inventory(prior, listings)
+        gone = [target for target in prior if target not in listings] if every_target else []
+        comparison = compare_inventory(
+            prior, {**listings, **{target: Listing((), frozenset()) for target in gone}})
         current = {target: {"names": listing.names, "ignored": sorted(listing.ignored)}
                    for target, listing in listings.items()}
-        self.save(inventory=current, inventory_comparison=comparison)
-        write_json(path, {**prior, **current})
+        self.save(inventory=current, inventory_comparison=comparison, removed_targets=gone)
+        write_json(path, current if every_target else {**prior, **current})
+        for target in gone:
+            print(f"Cargo target removed since the earlier listing: {target}", flush=True)
         for target, change in comparison.items():
             if change == "first use":
                 print(f"Inventory {target}: first use, no earlier local listing to compare.", flush=True)
@@ -520,7 +731,8 @@ class Attempt:
                   f"Output: {self.directory.relative_to(self.root)}/{batch.label}.stdout", flush=True)
             duration = self.capture(
                 batch.label, batch.command(),
-                lambda stdout: reconcile_results(stdout, batch.names, len(listings[batch.target].names)))
+                lambda stdout, _: reconcile_results(
+                    stdout, batch.names, len(listings[batch.target].names)))
             self.record["commands"][-1]["libtest_seconds"] = duration
             self.require_inputs(inputs)
             self.save()
@@ -551,6 +763,16 @@ def report_selection(attempt, selections, batches, show_names):
     report_batches(batches, show_names)
 
 
+def report_broad(listings, parallel, show_names):
+    for target, listing in listings.items():
+        print(f"{target}: {len(parallel[target])} parallel and {len(listing.ignored)} ignored tests", flush=True)
+        if show_names:
+            for name in parallel[target]:
+                print(f"  {name}", flush=True)
+            for name in sorted(listing.ignored):
+                print(f"  ignored {name}", flush=True)
+
+
 def report_batches(batches, show_names):
     for batch in batches:
         print(f"{batch.label}: {len(batch.names)} tests", flush=True)
@@ -560,26 +782,39 @@ def report_batches(batches, show_names):
 
 def perform(attempt, options, definitions, requested):
     system = platform.system()
+    if system not in PLATFORMS:
+        raise SelectionError(f"Unsupported operating system: {system or 'unknown'}. "
+                             f"Use {' or '.join(PLATFORMS)}.")
     serial = [member.test for member in definitions.serial if member.applies_to(system)]
     if not serial:
         raise SelectionError(f"The serial roster has no test for {system}.")
-    needed = ({test.target for test in serial} if options.broad
-              else set().union(*(group.targets() for group in requested.values())))
+    needed = set().union(*(group.targets() for group in requested.values()))
     targets = [target for target in TARGETS if target in needed]
+    if system == "Darwin":
+        require_mac_inputs(attempt.root)
     inputs = input_digest(attempt.root, definitions.content)
+    if system == "Darwin":
+        attempt.mac, evidence = mac_safety()
+        attempt.save(mac_safety=evidence)
     attempt.record_configuration(inputs, system, targets)
 
+    # A broad run names no target here, so Cargo compiles all of them.
     attempt.stream("compile", ["cargo", "test", "--locked", "--no-run",
                                *(argument for target in targets for argument in TARGETS[target])])
-    listings = {target: attempt.discover(target) for target in targets}
+    listings = (attempt.discover_broad() if options.broad
+                else {target: attempt.discover(target) for target in targets})
+    attempt.save(targets=list(listings))
     attempt.require_inputs(inputs)
-    attempt.report_inventory(listings)
+    attempt.report_inventory(listings, options.broad)
     validate_serial([test for test in serial if test.target in listings], listings)
 
     planning = options.operation == "plan"
     if options.broad:
         batches = make_batches(serial, set(serial))
+        parallel = broad_parallel_names(listings, set(serial))
+        attempt.save(broad_parallel=parallel)
         print(f"Broad: every Cargo target and doctest except {len(serial)} serial tests", flush=True)
+        report_broad(listings, parallel, planning)
         report_batches(batches, planning)
     else:
         selections = {name: resolve_group(name, group, listings, system)
@@ -595,7 +830,8 @@ def perform(attempt, options, definitions, requested):
         attempt.save(status="planned")
         return
     if options.broad:
-        attempt.stream("broad-compile-and-execution", broad_command(serial))
+        attempt.capture("broad-parallel", broad_command(serial),
+                        lambda stdout, stderr: reconcile_broad(stdout, stderr, listings, parallel), live=True)
         attempt.require_inputs(inputs)
     attempt.run_batches(batches, listings, inputs)
     attempt.save(status="passed")

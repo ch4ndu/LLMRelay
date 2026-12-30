@@ -8,12 +8,19 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import macos_test_runner
 import test_groups as groups
 
 
 SERIAL = "delivery::tests::slow_cleanup"
 LIBRARY = ("alpha::tests::first", "alpha::tests::second", "nested::alpha::tests::third", SERIAL)
 CONTRACTS = ("contract_serial", "contract_parallel")
+MAIN = "unittests src/main.rs"
+DOCS = "Doc-tests agentpane"
+LABELS = {target: label for label, target in groups.TARGET_LABELS.items()}
+MAC_SAFETY = groups.MacSafety(macos_test_runner, {"RUST_TEST_THREADS": "2"}, {
+    "git": "/Developer/usr/bin/git", "git_version": "2.50.1", "architecture": "arm64"})
+MAC_INPUTS = (".cargo/config.toml", "scripts/macos_test_runner.py", "scripts/macos-test-runner")
 DEFINITIONS = {
     "schema": 1,
     "serial": [{"target": "lib", "name": SERIAL},
@@ -31,37 +38,61 @@ def listing(names):
     return "".join(f"{name}: test\n" for name in names) + f"\n{len(names)} tests, 0 benchmarks\n"
 
 
-def results(names, listed, count=None):
+def results(names, listed, count=None, ignored=()):
     count = len(names) if count is None else count
-    lines = "".join(f"test {name} ... ok\n" for name in names)
-    return (f"\nrunning {count} tests\n{lines}\ntest result: ok. {count} passed; 0 failed; 0 ignored; "
-            f"0 measured; {listed - count} filtered out; finished in 0.25s\n\n")
+    lines = "".join([*(f"test {name} ... ok\n" for name in names),
+                     *(f"test {name} ... ignored, needs a device\n" for name in ignored)])
+    return (f"\nrunning {count + len(ignored)} tests\n{lines}\ntest result: ok. {count} passed; 0 failed; "
+            f"{len(ignored)} ignored; 0 measured; {listed - count - len(ignored)} filtered out; "
+            "finished in 0.25s\n\n")
 
 
 class FakeCargo:
     def __init__(self):
-        self.names = {"lib": LIBRARY, "contracts": CONTRACTS}
-        self.ignored = {"lib": (), "contracts": ()}
+        self.names = {"lib": LIBRARY, MAIN: (), "contracts": CONTRACTS, "runtime": ("managed_pty",), DOCS: ()}
+        self.ignored = dict.fromkeys(self.names, ())
         self.executed = []
         self.exit_codes = {}
+        self.harness_threads = MAC_SAFETY.environment["RUST_TEST_THREADS"]
         self.before_reply = lambda phase: None
+        self.rewrite_broad = lambda stdout, stderr: (stdout, stderr)
 
-    def __call__(self, command, cwd, stdout=None, stderr=None, check=False):
+    def __call__(self, command, cwd, stdout=None, stderr=None, check=False, env=None):
         if "--version" in command:
             return SimpleNamespace(returncode=0, stdout=b"tool 1.86.0\n")
         phase, reply = self.answer(command)
         self.before_reply(phase)
         if stdout is not None:
+            launch = macos_test_runner.plan_launch(command[command.index("--") + 1:], self.harness_threads)
+            admission = macos_test_runner.admission(launch, MAC_SAFETY.tools) + "\n"
+            messages = admission if {"--lib", "--test"} & set(command) else self.target_markers(admission)
+            if phase == "broad":
+                reply, messages = self.rewrite_broad(reply, messages)
             stdout.write(reply.encode())
+            stderr.write(messages.encode())
         return SimpleNamespace(returncode=self.exit_codes.get(phase, 0))
+
+    def target_markers(self, admission):
+        return "    Finished `test` profile target(s) in 0.05s\n" + "".join(
+            f"   {target}\n" if target.startswith("Doc-tests")
+            else f"     Running {LABELS.get(target, target)} (target/debug/deps/case-1f)\n{admission}"
+            for target in self.names)
+
+    def broad_results(self, target, command):
+        ignored = self.ignored.get(target, ())
+        passed = [name for name in self.names[target] if name not in ignored and name not in command]
+        return results(passed, len(self.names[target]), ignored=ignored)
 
     def answer(self, command):
         if "--no-run" in command:
             return "compile", ""
         if "--skip" in command:
             self.executed.append(command)
-            return "broad", ""
-        target = "lib" if "--lib" in command else "contracts"
+            return "broad", "".join(self.broad_results(target, command) for target in self.names)
+        if "--list" in command and not {"--lib", "--test"} & set(command):
+            listed = self.ignored if "--ignored" in command else self.names
+            return "list", "".join(listing(listed.get(target, ())) for target in self.names)
+        target = "lib" if "--lib" in command else command[command.index("--test") + 1]
         if "--list" in command:
             return "list", listing((self.ignored if "--ignored" in command else self.names)[target])
         self.executed.append(command)
@@ -77,10 +108,14 @@ class Selection(unittest.TestCase):
         (self.root / "src").mkdir()
         (self.root / "src/lib.rs").write_text("// source\n")
         (self.root / ".local").mkdir()
+        for name in MAC_INPUTS:
+            (self.root / name).parent.mkdir(exist_ok=True)
+            (self.root / name).touch(mode=0o755)
         self.definitions = self.root / "groups.json"
         self.define(DEFINITIONS)
         self.cargo = FakeCargo()
         for patcher in (patch.object(groups.subprocess, "run", self.cargo),
+                        patch.object(groups, "mac_safety", return_value=(MAC_SAFETY, {})),
                         patch.object(groups.platform, "system", return_value="Darwin")):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -125,6 +160,12 @@ class Selection(unittest.TestCase):
                            "--target", "contracts", "--exact", "contract_parallel"]):
             with self.subTest(arguments=arguments), self.assertRaises(SystemExit):
                 self.invoke(*arguments)
+        with patch.object(groups.subprocess, "run", side_effect=AssertionError("Cargo ran")):
+            for system in ("", "FreeBSD"):
+                with self.subTest(system=system), patch.object(groups.platform, "system", return_value=system):
+                    code, output = self.invoke("run", "--broad")
+                    self.assertEqual(code, 1)
+                    self.assertIn("Unsupported operating system", output)
         repeated = json.loads(json.dumps(DEFINITIONS))
         repeated["groups"]["module"]["members"] = [{"target": "lib", "name": "alpha::tests::first"}]
         for text in ('{"schema": 1, "schema": 1}', json.dumps(repeated)):
@@ -169,6 +210,32 @@ class Selection(unittest.TestCase):
                        "noise\n" + listing(["a"])):
             with self.subTest(output=output), self.assertRaises(groups.SelectionError):
                 groups.parse_listing(output)
+
+    def test_mac_safety_mismatch_or_redirected_inputs_fail_the_attempt(self):
+        self.cargo.harness_threads = "1"
+        for selection in ("module", "--broad"):
+            self.assertIn("Each program should report", self.invoke("run", selection)[1])
+        self.cargo.harness_threads = "2"
+        policy, launcher = (self.root / name for name in MAC_INPUTS[1:])
+
+        def redirect_policy(phase):
+            if phase == "list" and not policy.is_symlink():
+                policy.symlink_to(policy.rename(self.root / "moved.py"))
+
+        self.cargo.before_reply = redirect_policy
+        self.assertIn("as regular files", self.invoke("run", "module")[1])
+        groups.mac_safety.reset_mock()
+        with patch.object(groups, "input_digest") as inventory:
+            self.assertIn("as regular files", self.invoke("run", "module")[1])
+        inventory.assert_not_called()
+        groups.mac_safety.assert_not_called()
+        self.assertEqual(self.cargo.executed, [])
+
+        (self.root / "moved.py").replace(policy)
+        self.cargo.before_reply = lambda phase: phase == "tests" and launcher.chmod(0o644)
+        code, output = self.invoke("run", "module")
+        self.assertEqual(code, 1)
+        self.assertIn("as regular files", output)
 
     def test_results_require_one_unambiguous_pass_each(self):
         noise = "fixture output\ntest a has been running for over 60 seconds\n"
@@ -283,6 +350,88 @@ class Selection(unittest.TestCase):
             ["cargo", "test", "--locked", "--test", "contracts", "--", "--exact",
              "--test-threads=1", "contract_serial"]])
 
+    def test_complete_target_and_name_filters_keep_serial_isolation(self):
+        document = json.loads(json.dumps(DEFINITIONS))
+        document["groups"]["mixed"] = {
+            "description": "Filters and one whole target", "complete_targets": ["runtime"],
+            "substrings": [{"target": "lib", "text": "third"}, {"target": "lib", "text": "slow_"}]}
+        self.define(document)
+        self.assertEqual(self.invoke("run", "mixed")[0], 0)
+        self.assertEqual(self.cargo.executed, [
+            ["cargo", "test", "--locked", "--lib", "--", "--exact", LIBRARY[2]],
+            ["cargo", "test", "--locked", "--test", "runtime", "--", "--exact", "managed_pty"],
+            ["cargo", "test", "--locked", "--lib", "--", "--exact", "--test-threads=1", SERIAL]])
+
+        self.cargo.executed.clear()
+        self.cargo.ignored["runtime"] = ("managed_pty",)
+        self.assertIn("undeclared ignored", self.invoke("run", "mixed")[1])
+        self.cargo.names["runtime"] = self.cargo.ignored["runtime"] = ()
+        self.assertIn("none are listed", self.invoke("run", "mixed")[1])
+        document["groups"]["mixed"]["complete_targets"] = ["runtime", "lib"]
+        self.define(document)
+        self.assertIn("repeats: lib", self.invoke("run", "mixed")[1])
+        self.assertEqual(self.cargo.executed, [])
+
+    def test_broad_run_requires_each_planned_result_in_its_own_target(self):
+        compiled = "src/lib.rs - Pane::open (line 9)"
+        self.cargo.names.update({"contracts": (*CONTRACTS, "shared"), "runtime": ("managed_pty", "shared"),
+                                 DOCS: ("src/lib.rs - (line 3)", compiled, "src/lib.rs - skipped (line 20)")})
+        self.cargo.ignored[DOCS] = ("src/lib.rs - skipped (line 20)",)
+
+        def realistic(stdout, stderr):
+            return (stdout.replace(f"{compiled} ...", f"{compiled} - compile ...").replace(
+                        "test shared", "test shared has been running for over 60 seconds\ntest shared"),
+                    stderr.replace("     Running tests/runtime", "fixture noise     Running tests/runtime"))
+
+        self.cargo.rewrite_broad = realistic
+        code, output = self.invoke("run", "--broad")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.count("fixture noise"), 1)
+        self.assertEqual(len(self.cargo.executed), 3)
+
+        def without_docs(stdout, stderr):
+            return stdout[:stdout.rindex("\nrunning ")], stderr.replace(f"   {DOCS}\n", "")
+
+        def swapped(stdout, stderr):
+            return stdout, stderr.replace("tests/contracts", "tests/x").replace(
+                "tests/runtime", "tests/contracts").replace("tests/x", "tests/runtime")
+
+        for expected, rewrite in (
+                ("contracts: No passing result for: shared",
+                 lambda stdout, stderr: (stdout.replace("test shared ... ok\n", "", 1), stderr)),
+                ("announced 4 targets but 5",
+                 lambda stdout, stderr: (stdout, stderr.replace(f"   {DOCS}\n", ""))),
+                ("different targets", without_docs),
+                ("different targets", swapped),
+                ("reserved names: contracts",
+                 lambda stdout, stderr: (stdout, stderr.replace("tests/contracts.rs", "contracts"))),
+                ("Unexpected passing result",
+                 lambda stdout, stderr: (stdout.replace("ignored, needs a device", "ok"), stderr)),
+                ("unsuccessful test result",
+                 lambda stdout, stderr: (stdout.replace(f"{compiled} ... ok", f"{compiled} ... FAILED"), stderr))):
+            with self.subTest(expected=expected):
+                self.cargo.executed.clear()
+                self.cargo.rewrite_broad = rewrite
+                code, output = self.invoke("run", "--broad")
+                self.assertEqual(code, 1)
+                self.assertIn(expected, output)
+                self.assertEqual(len(self.cargo.executed), 1)
+
+    def test_broad_discovery_covers_targets_outside_the_serial_roster(self):
+        extra = "tests/extra.rs"
+        self.cargo.names[extra] = (SERIAL,)
+        self.assertIn("shared by targets", self.invoke("run", "--broad")[1])
+        self.cargo.names[extra] = ("added",)
+        code, output = self.invoke("plan", "--broad")
+        self.assertEqual(code, 0)
+        self.assertIn(f"{extra}: 1 parallel and 0 ignored tests\n  added\n", output)
+        self.assertNotIn("target removed", self.invoke("plan", "module")[1])
+        del self.cargo.names[extra]
+        self.assertIn(f"target removed since the earlier listing: {extra}", self.invoke("plan", "--broad")[1])
+        del self.cargo.names[MAIN]
+        self.assertIn(f"did not list required targets: {MAIN}", self.invoke("run", "--broad")[1])
+        self.assertEqual(self.cargo.executed, [])
+
 
 class CheckedInDefinitions(unittest.TestCase):
     def test_reviewed_groups_and_platform_roster(self):
@@ -298,6 +447,10 @@ class CheckedInDefinitions(unittest.TestCase):
         self.assertEqual(len(reconnect.members), 10)
         self.assertEqual([selector.text for selector in definitions.groups["mobile-qualification"].substrings],
                          ["mobile::", "delivery::"])
+        quick = definitions.groups["quick"]
+        self.assertEqual({target: sum(selector.target == target for selector in quick.substrings)
+                          for target in ("lib", "contracts")}, {"lib": 10, "contracts": 7})
+        self.assertEqual(quick.complete_targets, ("runtime",))
 
 
 if __name__ == "__main__":

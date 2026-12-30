@@ -39,6 +39,11 @@ on macOS. It skips the macOS terminal screen replay, release compilation,
 live service installation and the full Rust suite. It cannot issue a release
 receipt.
 
+The Rust cases come from the `quick` group described below. Serial cases in
+the group run alone. Quick fails if a filter matches nothing, a selected case
+is unexpectedly ignored or the source changes during the run. To preview the
+cases, run `python3 -B scripts/test_groups.py plan quick`.
+
 ### Selected test groups
 
 Use the test group helper to run a named set of Rust cases and confirm that
@@ -54,14 +59,19 @@ python3 -B scripts/test_groups.py run check-race
 | `check-race` | Check observation and final handoff against competing work |
 | `mobile-reconnect` | Phone listener loss, revocation, pairing and recovery of pending actions |
 | `mobile-qualification` | Every library case matched by the `mobile::` and `delivery::` filters |
+| `quick` | The Rust cases in `verify.sh --quick`, including every `runtime` case |
 | `--target lib --exact <name>...` | Fully qualified cases in `lib`, `contracts` or `runtime` |
 | `--broad` | Every Cargo target and doctest, with the serial cases run alone at the end |
 
 Both commands compile the needed test targets and list their cases. `plan`
 stops before running them. A missing or unexpectedly ignored case, an
-unclear result or a source change during the run fails the command. The
-`--broad` run uses Cargo's exit status for the parallel tests and checks
-named results only for the serial cases.
+unclear result or a source change during the run fails the command.
+
+Use `--broad` when you cannot tell which tests a change affects. It asks
+Cargo to list every target and doctest, then requires one matching result
+for each case in its own target, including ignored cases. A missing target
+or result fails the run even if Cargo exits successfully. The serial cases
+start only after the parallel results match.
 
 Each attempt keeps its output, inputs and timings in a new folder under
 `.local/test-groups/`. The helper also reports tests added or removed since
@@ -70,6 +80,48 @@ and the serial cases are defined in `scripts/test_groups.json`.
 
 A passing group is development evidence. It cannot replace full verification
 or issue a package receipt.
+
+### Mac test safety
+
+On macOS, `.cargo/config.toml` starts each Cargo test program through
+`scripts/macos-test-runner`. This applies to test groups and to direct
+commands such as `cargo test --locked --lib`. The runner:
+
+- Runs at most two tests at a time. It keeps a lower limit from
+  `--test-threads=1` or `RUST_TEST_THREADS=1`, lowers a higher
+  `RUST_TEST_THREADS` value and refuses a higher `--test-threads` value.
+- Uses the system `/usr/bin/git`. It requires signed Apple Git 2.36 or later
+  that is built for this Mac, and refuses to run under Rosetta.
+- Runs one Cargo test program at a time for each user, across all checkouts.
+  Listing tests does not wait.
+
+The runner reports the thread limit and Git version it applied. Test groups
+also save them in the attempt's `record.json`. A group fails if a test
+program does not report the expected limit and Git, if a runner file is a
+symlink or if the launcher is not executable. Groups also refuse
+`CARGO_TARGET_*_RUNNER` variables and a Cargo `[env]` setting that changes
+`RUST_TEST_THREADS`.
+
+If the runner stops before a test, follow its message:
+
+- **Another test program is running:** Wait for it to finish, then run the
+  command again. The lock ends with the test program that holds it. Do not
+  delete the lock file in `/private/tmp`.
+- **Git was refused:** Run `xcode-select -p` to see which developer tools are
+  selected. Update them or select a current version.
+- **Rosetta was detected:** Use a native terminal and Rust toolchain.
+
+These limits reduce load from repeated test runs. They do not cover builds,
+other users or programs that a test starts. Doctests do not use the runner.
+Test groups pass them the thread limit and the system Git path, but a direct
+`cargo test` does not. The runner is also skipped if you run a test program
+directly, start Cargo outside this checkout or override the Cargo runner.
+The installed AgentPane service finds Git separately, so it can still use
+an older copy.
+
+macOS removes `DYLD_*` variables from programs started through the runner,
+including `cargo run`. To test with those variables, start the built program
+directly.
 
 ### Mac task status, role selection, background reads and alerts
 
@@ -147,6 +199,10 @@ Fetch the locked dependencies. Run the full check once the code and documentatio
 cargo fetch --locked
 ./scripts/verify.sh
 ```
+
+On macOS, clear `CARGO_BUILD_TARGET` first and remove `build.target` from
+your Cargo configuration. The script stops if Cargo does not build the
+release executable at `target/release/agentpane`.
 
 Without arguments, the verification script checks formatting, compiles locked Rust dependencies and runs the Rust suites. On macOS it also builds the optimized `agentpane` executable, runs a terminal screen replay and compiles the Swift sources under `macos/` for macOS 12 or later. Bundle verification checks the foreground app metadata, executable identities and bundled CLI, then records source, build configuration and artifact hashes in `.local/native-menu/verification.json`.
 

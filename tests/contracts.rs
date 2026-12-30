@@ -9848,6 +9848,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
+        let boot = agentpane::supervisor::system_boot_identity().unwrap();
         let current_pid = std::process::id();
         let current_pgid = unsafe { libc::getpgid(current_pid as libc::pid_t) };
         let current_start = String::from_utf8(
@@ -9863,8 +9864,8 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
         recovery_fixture.execute(
             "UPDATE sessions SET status='exited',launch_state='finished',
                  exit_json='{\"process_group_quiescent\":true,\"synthetic_original_precondition\":true}',
-                 recovery_anchor_json=NULL,recovery_process_group_id=?1 WHERE id=?2",
-            params![current_pgid, recovered.session_id],
+                 recovery_anchor_json=NULL,recovery_process_group_id=?1,launch_boot_identity=?2 WHERE id=?3",
+            params![current_pgid, boot, recovered.session_id],
         );
         recovery_fixture.execute(
             "UPDATE attempts SET status='needs_recovery' WHERE id=?1",
@@ -9938,7 +9939,6 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
             "DELETE FROM session_processes WHERE session_id=?1",
             params![recovered.session_id],
         );
-        let boot = agentpane::supervisor::system_boot_identity().unwrap();
         recovery_fixture.execute(
             "UPDATE sessions SET recovery_anchor_json=?1,launch_boot_identity=?2,recovery_process_group_id=2000000000 WHERE id=?3",
             params![serde_json::json!({"pid":2000000000_u32,"process_group_id":2000000000,"native_start_marker":"synthetic-absent-setup-generation","boot_identity":boot}).to_string(),boot,recovered.session_id],

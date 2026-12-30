@@ -14,13 +14,7 @@ case "$#:${1:-}" in
         python3 -B scripts/test_provider_compatibility.py
         cargo fmt --check
         cargo check --locked
-        cargo test --locked --lib -- service::tests:: catalog::tests:: permissions::tests:: task_access_ \
-            ledger::tests:: store::manager_notice:: manager_terminal::tests:: \
-            snapshot::comparison::tests:: restorepoint_new_current_ interrupted_apply_recovery_tests::
-        cargo test --locked --test contracts -- taskdeck_ project_registration_binds_ \
-            trip_team_and_parallel_ trip_review_budgets_ single_agent_runs_without_trip_ \
-            single_agent_native_permission_ task_access_
-        cargo test --locked --test runtime
+        python3 -B scripts/test_groups.py run quick
         if [ "$host_os" = Darwin ]; then
             /usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -typecheck \
                 -j 4 -enable-batch-mode -driver-batch-count 16 \
@@ -35,16 +29,38 @@ if [ -n "${CARGO_TARGET_DIR:-}" ] || [ -n "${RUSTC_WRAPPER:-}" ] || [ -n "${RUST
     exit 2
 fi
 if [ "$host_os" = Darwin ]; then
+    if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
+        echo "Exact package verification requires the default Cargo target. Clear CARGO_BUILD_TARGET for this command." >&2
+        exit 2
+    fi
     sh "$root/scripts/build-macos-menu.sh" prepare
 fi
 python3 -B scripts/test_provider_compatibility.py
 python3 -B scripts/test_test_groups.py
+if [ "$host_os" = Darwin ]; then
+    python3 -B scripts/test_macos_test_runner.py
+fi
 cargo fmt --check
 cargo check --locked
 # Lesson cases share a 100 ms deadline and cleanup cases need exclusive files, so both run alone last.
 python3 -B scripts/test_groups.py run --broad
 if [ "$host_os" = Darwin ]; then
-    cargo build --locked --release
+    # User Cargo settings can redirect the build and leave an older executable at the packaged path.
+    python3 - "$root" <<'PY'
+import json, pathlib, subprocess, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+build = subprocess.run(['cargo', 'build', '--locked', '--release', '--message-format=json-render-diagnostics'],
+    cwd=root, stdout=subprocess.PIPE, encoding='utf-8')
+if build.returncode: raise SystemExit(build.returncode)
+messages = [json.loads(line) for line in build.stdout.splitlines() if line.startswith('{')]
+built = [message['executable'] for message in messages
+    if message.get('reason') == 'compiler-artifact' and message['manifest_path'] == str(root / 'Cargo.toml')
+    and message['target']['kind'] == ['bin'] and message['target']['name'] == 'agentpane']
+expected = str(root / 'target/release/agentpane')
+if built != [expected]:
+    raise SystemExit(f'Cargo did not build exactly one release executable at {expected}. '
+        f'Reported: {built or "none"}. Remove target settings from your Cargo configuration.')
+PY
     sh "$root/scripts/build-macos-menu.sh" compile
     python3 "$root/scripts/check-macos-startup.py"
     sh "$root/scripts/build-macos-menu.sh" receipt

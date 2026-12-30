@@ -21,6 +21,13 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 def inputs():
+    settings, scripts = root / '.cargo', root / 'scripts'
+    runner = scripts / 'macos-test-runner'
+    required = (settings / 'config.toml', scripts / 'macos_test_runner.py', runner)
+    if (any(path.is_symlink() for path in (settings, scripts, *required))
+            or not all(path.is_file() for path in required)
+            or os.path.lexists(settings / 'config') or not os.access(runner, os.X_OK)):
+        raise SystemExit('Mac test runner inputs are missing, redirected, overridden or not executable')
     files = [root / 'LICENSE']
     for folder in ('src', 'tests', 'migrations', 'resources', 'macos', 'scripts', 'docs', 'contracts', '.cargo'):
         directory = root / folder
