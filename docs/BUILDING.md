@@ -46,13 +46,34 @@ cases, run `python3 -B scripts/test_groups.py plan quick`.
 
 ### Selected test groups
 
-Use the test group helper to run a named set of Rust cases and confirm that
-each one passed. Preview the selection first, then run it.
+Use the test group helper to run Rust cases and confirm that each one passed.
+To preview any selection, replace `run` with `plan`.
 
 ```sh
+# One observation race
+python3 -B scripts/test_groups.py run --target lib --exact \
+    checks::tests::observation_races::trip_before_reload_grant
+
+# All 24 observation races under the former test name
+python3 -B scripts/test_groups.py run \
+    checks::tests::observed_check_loses_to_exact_competing_work_at_each_window
+
+# All 28 handoff races under the former test name
+python3 -B scripts/test_groups.py run \
+    checks::tests::marker_and_final_handoff_recheck_selected_authority
+
+# Preview and run all 52 observation and handoff races
 python3 -B scripts/test_groups.py plan check-race
 python3 -B scripts/test_groups.py run check-race
 ```
+
+Linux can list `check-race` with `plan`. Run the group on macOS to qualify
+the behavior of these managed checks.
+
+The former test names work only as group names. The helper rejects them
+with `--exact` because that option requires a compiled test name.
+Do not pass a former name to `cargo test` with `--exact`. Cargo reports
+success after running zero tests.
 
 | Selection | Cases |
 | --- | --- |
@@ -164,7 +185,7 @@ A global skill update leaves the bundled files unchanged.
 
 The full script runs the parallel tests first. Cargo reports failures across
 test binaries in that group before the script stops. If the group passes,
-the script runs six lesson cases and three macOS cleanup cases one at a
+the script runs six lesson cases and 13 macOS cleanup cases one at a
 time. A failed parallel test can then be corrected before the long cleanup
 tests start. Each selected test runs once on a passing build.
 
@@ -179,17 +200,26 @@ workspaces after a restore. Concurrent fixtures can cause a valid cleanup to
 be held. The release run keeps the same ownership checks and requires each
 case to pass.
 
-On macOS, run this test alone after changes to discard, automatic cleanup
-or recovery of merged history after a restore.
+On macOS, run these 11 cases after changes to discard, automatic cleanup
+or recovery of merged history after a restore. The helper runs them one at
+a time.
 
 ```sh
-cargo test --locked --lib -- --exact --test-threads=1 \
+python3 -B scripts/test_groups.py run \
     delivery::tests::cleanup_discard_and_merged_history_survive_restore
 ```
 
-Check that the named test reports `ok` and the summary shows `1 passed`,
-`0 failed` and `0 ignored`. A successful exit with zero tests means the
-case did not run.
+Check that the command succeeds, then open the `lib-serial.stdout` file named
+in its output and check for `11 passed`, `0 failed` and `0 ignored`. The
+following command runs only the discard case.
+
+```sh
+python3 -B scripts/test_groups.py run --target lib --exact \
+    delivery::tests::cleanup::discard
+```
+
+The group uses the former name of a single test. Do not pass that name to
+`cargo test` with `--exact`. Cargo reports success after running zero tests.
 
 ### Release verification
 

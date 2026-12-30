@@ -62,19 +62,63 @@ fn local_squash_releases_the_claim_and_rechecks_dependency_effects() -> Result<(
     accepted_delivery("local-squash")
 }
 
-#[test]
-fn cleanup_discard_and_merged_history_survive_restore() -> Result<()> {
-    accepted_delivery("discard")?;
-    accepted_delivery("automatic-cleanup")?;
-    accepted_delivery("archive-inspecting")?;
-    accepted_delivery("drain-inspecting")?;
-    accepted_delivery("drain-removing")?;
-    accepted_delivery("rework-removing")?;
-    accepted_delivery("legacy-settlement")?;
-    accepted_delivery("settling-delete")?;
-    accepted_delivery("settling-discard")?;
-    accepted_delivery("settling-held")?;
-    accepted_delivery("cleanup")
+mod cleanup {
+    use super::*;
+
+    #[test]
+    fn discard() -> Result<()> {
+        accepted_delivery("discard")
+    }
+
+    #[test]
+    fn automatic_cleanup() -> Result<()> {
+        accepted_delivery("automatic-cleanup")
+    }
+
+    #[test]
+    fn archive_inspecting() -> Result<()> {
+        accepted_delivery("archive-inspecting")
+    }
+
+    #[test]
+    fn drain_inspecting() -> Result<()> {
+        accepted_delivery("drain-inspecting")
+    }
+
+    #[test]
+    fn drain_removing() -> Result<()> {
+        accepted_delivery("drain-removing")
+    }
+
+    #[test]
+    fn rework_removing() -> Result<()> {
+        accepted_delivery("rework-removing")
+    }
+
+    #[test]
+    fn legacy_settlement() -> Result<()> {
+        accepted_delivery("legacy-settlement")
+    }
+
+    #[test]
+    fn settling_delete() -> Result<()> {
+        accepted_delivery("settling-delete")
+    }
+
+    #[test]
+    fn settling_discard() -> Result<()> {
+        accepted_delivery("settling-discard")
+    }
+
+    #[test]
+    fn settling_held() -> Result<()> {
+        accepted_delivery("settling-held")
+    }
+
+    #[test]
+    fn cleanup() -> Result<()> {
+        accepted_delivery("cleanup")
+    }
 }
 
 fn deferred_sibling_rework(app: &Application) -> Result<()> {

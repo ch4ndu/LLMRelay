@@ -9345,123 +9345,282 @@ mod tests {
         )?)
     }
 
-    #[test]
-    fn observed_check_loses_to_exact_competing_work_at_each_window() -> Result<()> {
-        for single in [false, true] {
-            for window in [&BEFORE_CHECK_RELOAD, &BEFORE_CHECK_RESERVE] {
-                for race in [
-                    "grant",
-                    "reselect",
-                    "direct",
-                    "completion",
-                    "delete",
-                    "edit",
-                ] {
-                    let (root, _cleanup) = temp_root("check-observation");
-                    let lifetime = if race == "grant" { "task" } else { "once" };
-                    let app = sealed_check(&root, single, "/usr/bin/false", lifetime)?;
-                    let db = app.store.admission_connection()?;
-                    let writer = app.store.admission_connection()?;
-                    let input = app.paths.artifacts.join("worktrees/a/input");
-                    let checks = app.checks.clone();
-                    let task = || {
-                        db.query_row(
-                            "SELECT json_array(t.version,t.attention,a.status,a.step_budget,
+    mod race_permit {
+        use std::sync::{Condvar, Mutex, PoisonError};
+
+        const CONCURRENT_CASES: usize = 2;
+        static ACTIVE_CASES: Mutex<usize> = Mutex::new(0);
+        static CASE_FINISHED: Condvar = Condvar::new();
+
+        pub(super) struct CasePermit;
+
+        impl CasePermit {
+            pub(super) fn acquire() -> Self {
+                let active = ACTIVE_CASES.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut active = CASE_FINISHED
+                    .wait_while(active, |active| *active >= CONCURRENT_CASES)
+                    .unwrap_or_else(PoisonError::into_inner);
+                *active += 1;
+                Self
+            }
+        }
+
+        impl Drop for CasePermit {
+            fn drop(&mut self) {
+                *ACTIVE_CASES.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+                CASE_FINISHED.notify_one();
+            }
+        }
+    }
+    use race_permit::CasePermit;
+
+    // An interrupted tick can leave the callback, and the fixture state it owns, on this thread.
+    struct HookReset(&'static std::thread::LocalKey<std::cell::Cell<Option<Box<dyn FnOnce()>>>>);
+
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            drop(self.0.take());
+        }
+    }
+
+    mod observation_races {
+        use super::*;
+
+        fn competing_work_wins(
+            single: bool,
+            window: &'static std::thread::LocalKey<std::cell::Cell<Option<Box<dyn FnOnce()>>>>,
+            race: &'static str,
+        ) -> Result<()> {
+            // Declared first so the slot stays held until the fixture is removed.
+            let _permit = CasePermit::acquire();
+            let (root, _cleanup) = temp_root("check-observation");
+            let lifetime = if race == "grant" { "task" } else { "once" };
+            let app = sealed_check(&root, single, "/usr/bin/false", lifetime)?;
+            let db = app.store.admission_connection()?;
+            let writer = app.store.admission_connection()?;
+            let input = app.paths.artifacts.join("worktrees/a/input");
+            let checks = app.checks.clone();
+            let task = || {
+                db.query_row(
+                    "SELECT json_array(t.version,t.attention,a.status,a.step_budget,
                           (SELECT count(*) FROM operation_receipts),
                           (SELECT count(*) FROM audit_events WHERE event_code IN
                             ('attempt.attention.changed','single_agent.attempt.held')))
                          FROM tasks t JOIN attempts a ON a.task_id=t.id WHERE a.id='a'",
-                            [],
-                            |r| r.get::<_, String>(0),
-                        )
-                    };
-                    let before = task()?;
-                    window.set(Some(Box::new(move || {
-                        match race {
-                            "grant" => assert_eq!(writer.execute(
-                                "UPDATE task_access_grants SET id='replacement' WHERE id='grant'", [],
-                            ).unwrap(), 1),
-                            "reselect" => reselect(&writer, single).unwrap(),
-                            "direct" => {
-                                let result = if single {
-                                    checks.run_single_agent_check("a", "local")
-                                } else {
-                                    checks.run_selected("a", "local")
-                                }.unwrap();
-                                assert_eq!(result["exit_code"], 1, "{result}");
-                                let winner: String = writer.query_row(
-                                    "SELECT id FROM check_runs WHERE status='finished'", [], |r| r.get(0),
-                                ).unwrap();
-                                assert_eq!(result["check_id"], winner);
-                            }
-                            "completion" => writer.execute_batch(
-                                "INSERT INTO check_runs(id,attempt_id,candidate_hash,check_id,
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+            };
+            let before = task()?;
+            let _reset = HookReset(window);
+            window.set(Some(Box::new(move || {
+                match race {
+                    "grant" => assert_eq!(writer.execute(
+                        "UPDATE task_access_grants SET id='replacement' WHERE id='grant'", [],
+                    ).unwrap(), 1),
+                    "reselect" => reselect(&writer, single).unwrap(),
+                    "direct" => {
+                        let result = if single {
+                            checks.run_single_agent_check("a", "local")
+                        } else {
+                            checks.run_selected("a", "local")
+                        }.unwrap();
+                        assert_eq!(result["exit_code"], 1, "{result}");
+                        let winner: String = writer.query_row(
+                            "SELECT id FROM check_runs WHERE status='finished'", [], |r| r.get(0),
+                        ).unwrap();
+                        assert_eq!(result["check_id"], winner);
+                    }
+                    "completion" => writer.execute_batch(
+                        "INSERT INTO check_runs(id,attempt_id,candidate_hash,check_id,
                                    selected_check_revision,executable,arguments_json,cwd,status,launch_state,
                                    exit_code,freshness_state,inputs_hash,created_at,finished_at)
                                  SELECT 'competing',id,candidate_hash,'local',1,'/usr/bin/false','[]','.',
                                    'finished','finished',1,'failed','input','now','now' FROM attempts WHERE id='a';",
-                            ).unwrap(),
-                            "delete" => std::fs::remove_file(input).unwrap(),
-                            "edit" => std::fs::write(input, "different").unwrap(),
-                            _ => unreachable!(),
-                        }
-                    })));
-                    let result = crate::coordinator::tick(&app)?;
-                    assert!(window.take().is_none(), "{single} {race}: {result}");
-                    let won = matches!(race, "direct" | "completion");
-                    assert_eq!(SPAWN_ATTEMPTS.get(), usize::from(race == "direct"));
-                    assert_eq!(
-                        check_counts(&db)?,
-                        (i64::from(won), i64::from(race == "direct"), 0, 0)
-                    );
-                    if !matches!(race, "delete" | "edit") {
-                        assert_eq!(task()?, before, "{single} {race}: {result}");
-                    }
-                    match race {
-                        "grant" => assert_eq!(
-                            task_access::grant_id_in(&db, "a")?.as_deref(),
-                            Some("replacement")
-                        ),
-                        "reselect" => assert_eq!(
-                            selected_identity(&db, "a", "local", !single)?
-                                .unwrap()
-                                .selected_revision,
-                            2
-                        ),
-                        "completion" => assert_eq!(
-                            db.query_row("SELECT id FROM check_runs", [], |r| r
-                                .get::<_, String>(0))?,
-                            "competing"
-                        ),
-                        _ => {}
-                    }
-                    let app = reopen_check(app)?;
-                    for _ in 0..2 {
-                        crate::coordinator::tick(&app)?;
-                    }
-                    let runs = i64::from(won || race == "grant");
-                    assert_eq!(
-                        check_counts(&db)?,
-                        (
-                            runs,
-                            i64::from(race == "direct" || (single && race == "grant")),
-                            0,
-                            0
-                        )
-                    );
-                    assert_eq!(
-                        SPAWN_ATTEMPTS.get(),
-                        usize::from(matches!(race, "direct" | "grant"))
-                    );
-                    assert_eq!(db.query_row(
-                        "SELECT count(*) FROM audit_events WHERE entity_id='a' AND event_code IN
-                          ('attempt.attention.changed','single_agent.attempt.held')",
-                        [], |r| r.get::<_, i64>(0),
-                    )?, 1, "{single} {race}");
+                    ).unwrap(),
+                    "delete" => std::fs::remove_file(input).unwrap(),
+                    "edit" => std::fs::write(input, "different").unwrap(),
+                    _ => unreachable!(),
                 }
+            })));
+            let result = crate::coordinator::tick(&app)?;
+            assert!(window.take().is_none(), "{single} {race}: {result}");
+            let won = matches!(race, "direct" | "completion");
+            assert_eq!(SPAWN_ATTEMPTS.get(), usize::from(race == "direct"));
+            assert_eq!(
+                check_counts(&db)?,
+                (i64::from(won), i64::from(race == "direct"), 0, 0)
+            );
+            if !matches!(race, "delete" | "edit") {
+                assert_eq!(task()?, before, "{single} {race}: {result}");
             }
+            match race {
+                "grant" => assert_eq!(
+                    task_access::grant_id_in(&db, "a")?.as_deref(),
+                    Some("replacement")
+                ),
+                "reselect" => assert_eq!(
+                    selected_identity(&db, "a", "local", !single)?
+                        .unwrap()
+                        .selected_revision,
+                    2
+                ),
+                "completion" => assert_eq!(
+                    db.query_row("SELECT id FROM check_runs", [], |r| r.get::<_, String>(0))?,
+                    "competing"
+                ),
+                _ => {}
+            }
+            let app = reopen_check(app)?;
+            for _ in 0..2 {
+                crate::coordinator::tick(&app)?;
+            }
+            let runs = i64::from(won || race == "grant");
+            assert_eq!(
+                check_counts(&db)?,
+                (
+                    runs,
+                    i64::from(race == "direct" || (single && race == "grant")),
+                    0,
+                    0
+                )
+            );
+            assert_eq!(
+                SPAWN_ATTEMPTS.get(),
+                usize::from(matches!(race, "direct" | "grant"))
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM audit_events WHERE entity_id='a' AND event_code IN
+                          ('attempt.attention.changed','single_agent.attempt.held')",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?,
+                1,
+                "{single} {race}"
+            );
+            Ok(())
         }
-        Ok(())
+
+        #[test]
+        fn trip_before_reload_grant() -> Result<()> {
+            competing_work_wins(false, &BEFORE_CHECK_RELOAD, "grant")
+        }
+
+        #[test]
+        fn trip_before_reload_reselect() -> Result<()> {
+            competing_work_wins(false, &BEFORE_CHECK_RELOAD, "reselect")
+        }
+
+        #[test]
+        fn trip_before_reload_direct() -> Result<()> {
+            competing_work_wins(false, &BEFORE_CHECK_RELOAD, "direct")
+        }
+
+        #[test]
+        fn trip_before_reload_completion() -> Result<()> {
+            competing_work_wins(false, &BEFORE_CHECK_RELOAD, "completion")
+        }
+
+        #[test]
+        fn trip_before_reload_delete() -> Result<()> {
+            competing_work_wins(false, &BEFORE_CHECK_RELOAD, "delete")
+        }
+
+        #[test]
+        fn trip_before_reload_edit() -> Result<()> {
+            competing_work_wins(false, &BEFORE_CHECK_RELOAD, "edit")
+        }
+
+        #[test]
+        fn trip_before_reserve_grant() -> Result<()> {
+            competing_work_wins(false, &BEFORE_CHECK_RESERVE, "grant")
+        }
+
+        #[test]
+        fn trip_before_reserve_reselect() -> Result<()> {
+            competing_work_wins(false, &BEFORE_CHECK_RESERVE, "reselect")
+        }
+
+        #[test]
+        fn trip_before_reserve_direct() -> Result<()> {
+            competing_work_wins(false, &BEFORE_CHECK_RESERVE, "direct")
+        }
+
+        #[test]
+        fn trip_before_reserve_completion() -> Result<()> {
+            competing_work_wins(false, &BEFORE_CHECK_RESERVE, "completion")
+        }
+
+        #[test]
+        fn trip_before_reserve_delete() -> Result<()> {
+            competing_work_wins(false, &BEFORE_CHECK_RESERVE, "delete")
+        }
+
+        #[test]
+        fn trip_before_reserve_edit() -> Result<()> {
+            competing_work_wins(false, &BEFORE_CHECK_RESERVE, "edit")
+        }
+
+        #[test]
+        fn single_before_reload_grant() -> Result<()> {
+            competing_work_wins(true, &BEFORE_CHECK_RELOAD, "grant")
+        }
+
+        #[test]
+        fn single_before_reload_reselect() -> Result<()> {
+            competing_work_wins(true, &BEFORE_CHECK_RELOAD, "reselect")
+        }
+
+        #[test]
+        fn single_before_reload_direct() -> Result<()> {
+            competing_work_wins(true, &BEFORE_CHECK_RELOAD, "direct")
+        }
+
+        #[test]
+        fn single_before_reload_completion() -> Result<()> {
+            competing_work_wins(true, &BEFORE_CHECK_RELOAD, "completion")
+        }
+
+        #[test]
+        fn single_before_reload_delete() -> Result<()> {
+            competing_work_wins(true, &BEFORE_CHECK_RELOAD, "delete")
+        }
+
+        #[test]
+        fn single_before_reload_edit() -> Result<()> {
+            competing_work_wins(true, &BEFORE_CHECK_RELOAD, "edit")
+        }
+
+        #[test]
+        fn single_before_reserve_grant() -> Result<()> {
+            competing_work_wins(true, &BEFORE_CHECK_RESERVE, "grant")
+        }
+
+        #[test]
+        fn single_before_reserve_reselect() -> Result<()> {
+            competing_work_wins(true, &BEFORE_CHECK_RESERVE, "reselect")
+        }
+
+        #[test]
+        fn single_before_reserve_direct() -> Result<()> {
+            competing_work_wins(true, &BEFORE_CHECK_RESERVE, "direct")
+        }
+
+        #[test]
+        fn single_before_reserve_completion() -> Result<()> {
+            competing_work_wins(true, &BEFORE_CHECK_RESERVE, "completion")
+        }
+
+        #[test]
+        fn single_before_reserve_delete() -> Result<()> {
+            competing_work_wins(true, &BEFORE_CHECK_RESERVE, "delete")
+        }
+
+        #[test]
+        fn single_before_reserve_edit() -> Result<()> {
+            competing_work_wins(true, &BEFORE_CHECK_RESERVE, "edit")
+        }
     }
 
     #[test]
@@ -10188,108 +10347,254 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn marker_and_final_handoff_recheck_selected_authority() -> Result<()> {
-        for single in [false, true] {
-            for window in [&BEFORE_MARKER, &AFTER_MARKER, &BEFORE_FINAL_FILES] {
-                for change in [
-                    "deny",
-                    "rule",
-                    "grant",
-                    "selection",
-                    "end",
-                    "delete",
-                    "edit",
-                ] {
-                    if (single && change == "rule")
-                        || (std::ptr::eq(window, &BEFORE_FINAL_FILES) && change != "deny")
-                    {
-                        continue;
+    mod handoff_races {
+        use super::*;
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum RaceWindow {
+            BeforeMarker,
+            AfterMarker,
+            BeforeFinalFiles,
+        }
+
+        fn selected_authority_is_rechecked(
+            single: bool,
+            window: RaceWindow,
+            change: &'static str,
+        ) -> Result<()> {
+            // Declared first so the slot stays held until the fixture is removed.
+            let _permit = CasePermit::acquire();
+            let hook = match window {
+                RaceWindow::BeforeMarker => &BEFORE_MARKER,
+                RaceWindow::AfterMarker => &AFTER_MARKER,
+                RaceWindow::BeforeFinalFiles => &BEFORE_FINAL_FILES,
+            };
+            let lifetime = match change {
+                "grant" => "task",
+                "rule" => "family",
+                _ => "once",
+            };
+            let (root, _cleanup) = temp_root("marker-race");
+            let app = sealed_check(&root, single, "/usr/bin/false", lifetime)?;
+            let db = app.store.admission_connection()?;
+            let writer = app.store.admission_connection()?;
+            let input = app.paths.artifacts.join("worktrees/a/input");
+            let store = app.store.clone();
+            let last = window == RaceWindow::BeforeFinalFiles;
+            let public_deny = change == "deny" && !single && window == RaceWindow::BeforeMarker;
+            let peer = app.clone();
+            let _reset = HookReset(hook);
+            hook.set(Some(Box::new(move || {
+                if last {
+                    assert!(store.connection.try_lock().is_err());
+                }
+                match change {
+                    "deny" if public_deny => {
+                        decide_selected(&peer, false, "deny-reserved", false, "once").unwrap();
                     }
-                    let lifetime = match change {
-                        "grant" => "task",
-                        "rule" => "family",
-                        _ => "once",
-                    };
-                    let (root, _cleanup) = temp_root("marker-race");
-                    let app = sealed_check(&root, single, "/usr/bin/false", lifetime)?;
-                    let db = app.store.admission_connection()?;
-                    let writer = app.store.admission_connection()?;
-                    let input = app.paths.artifacts.join("worktrees/a/input");
-                    let store = app.store.clone();
-                    let last = std::ptr::eq(window, &BEFORE_FINAL_FILES);
-                    let public_deny =
-                        change == "deny" && !single && std::ptr::eq(window, &BEFORE_MARKER);
-                    let peer = app.clone();
-                    window.set(Some(Box::new(move || {
-                        if last {
-                            assert!(store.connection.try_lock().is_err());
-                        }
-                        match change {
-                            "deny" if public_deny => {
-                                decide_selected(&peer, false, "deny-reserved", false, "once").unwrap();
-                            }
-                            "deny" => {
-                                let table = if single { "workflow_check_authorizations" } else { "trip_check_authorizations" };
-                                assert_eq!(writer.execute(&format!(
-                                    "INSERT INTO {table}(id,attempt_id,check_id,selected_revision,
+                    "deny" => {
+                        let table = if single { "workflow_check_authorizations" } else { "trip_check_authorizations" };
+                        assert_eq!(writer.execute(&format!(
+                            "INSERT INTO {table}(id,attempt_id,check_id,selected_revision,
                                        exact_command_hash,scope_hash,decision,lifetime,created_at)
                                      SELECT 'later',attempt_id,check_id,selected_revision,exact_command_hash,
                                         scope_hash,'denied','once','1999' FROM {table} WHERE attempt_id='a'"
-                                ), []).unwrap(), 1);
-                            }
-                            "rule" => assert_eq!(writer.execute(
-                                "UPDATE trip_check_permission_rules SET revoked_at='now',revision=revision+1", [],
-                            ).unwrap(), 1),
-                            "grant" => assert_eq!(writer.execute(
-                                "UPDATE task_access_grants SET id='another' WHERE id='grant'", [],
-                            ).unwrap(), 1),
-                            "selection" => reselect(&writer, single).unwrap(),
-                            "end" => writer.execute_batch(
-                                "INSERT INTO task_ends(task_id,end_id,version,choice,phase,reason,scope_hash,review_key,updated_at)
-                                 VALUES('t','stop',1,'keep','held','End','scope','key','now');",
-                            ).unwrap(),
-                            "delete" => std::fs::remove_file(input).unwrap(),
-                            "edit" => std::fs::write(input, "different").unwrap(),
-                            _ => unreachable!(),
-                        }
-                    })));
-                    let result = crate::coordinator::tick(&app)?;
-                    assert!(window.take().is_none(), "{single} {change} {result}");
-                    assert_eq!(SPAWN_ATTEMPTS.get(), 0, "{change}");
-                    assert_eq!(db.query_row(
-                        "SELECT count(*) FROM operation_receipts WHERE operation_id='deny-reserved'",
-                        [], |r| r.get::<_, i64>(0),
-                    )?, i64::from(public_deny));
-                    let uses = i64::from(
-                        lifetime == "once"
-                            || (single && change == "grant" && std::ptr::eq(window, &AFTER_MARKER)),
-                    );
-                    assert_eq!(
-                        check_counts(&db)?,
-                        (1, uses, i64::from(change == "rule"), 0),
-                        "{change}: {result}"
-                    );
-                    assert!(db.query_row(
-                        &format!(
-                            "SELECT ({}) FROM check_runs c",
-                            crate::recovery::CHECK_UNSPAWNED
-                        ),
-                        [],
-                        |r| r.get::<_, bool>(0),
-                    )?);
-                    if change == "deny" {
-                        let app = reopen_check(app)?;
-                        for _ in 0..2 {
-                            crate::coordinator::tick(&app)?;
-                        }
-                        assert_eq!(check_counts(&db)?, (1, 1, 0, 0));
-                        assert_eq!(SPAWN_ATTEMPTS.get(), 0);
+                        ), []).unwrap(), 1);
                     }
+                    "rule" => assert_eq!(writer.execute(
+                        "UPDATE trip_check_permission_rules SET revoked_at='now',revision=revision+1", [],
+                    ).unwrap(), 1),
+                    "grant" => assert_eq!(writer.execute(
+                        "UPDATE task_access_grants SET id='another' WHERE id='grant'", [],
+                    ).unwrap(), 1),
+                    "selection" => reselect(&writer, single).unwrap(),
+                    "end" => writer.execute_batch(
+                        "INSERT INTO task_ends(task_id,end_id,version,choice,phase,reason,scope_hash,review_key,updated_at)
+                                 VALUES('t','stop',1,'keep','held','End','scope','key','now');",
+                    ).unwrap(),
+                    "delete" => std::fs::remove_file(input).unwrap(),
+                    "edit" => std::fs::write(input, "different").unwrap(),
+                    _ => unreachable!(),
                 }
+            })));
+            let result = crate::coordinator::tick(&app)?;
+            assert!(hook.take().is_none(), "{single} {change} {result}");
+            assert_eq!(SPAWN_ATTEMPTS.get(), 0, "{change}");
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM operation_receipts WHERE operation_id='deny-reserved'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?,
+                i64::from(public_deny)
+            );
+            let uses = i64::from(
+                lifetime == "once"
+                    || (single && change == "grant" && window == RaceWindow::AfterMarker),
+            );
+            assert_eq!(
+                check_counts(&db)?,
+                (1, uses, i64::from(change == "rule"), 0),
+                "{change}: {result}"
+            );
+            assert!(db.query_row(
+                &format!(
+                    "SELECT ({}) FROM check_runs c",
+                    crate::recovery::CHECK_UNSPAWNED
+                ),
+                [],
+                |r| r.get::<_, bool>(0),
+            )?);
+            if change == "deny" {
+                let app = reopen_check(app)?;
+                for _ in 0..2 {
+                    crate::coordinator::tick(&app)?;
+                }
+                assert_eq!(check_counts(&db)?, (1, 1, 0, 0));
+                assert_eq!(SPAWN_ATTEMPTS.get(), 0);
             }
+            Ok(())
         }
-        Ok(())
+
+        #[test]
+        fn trip_before_marker_deny() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::BeforeMarker, "deny")
+        }
+
+        #[test]
+        fn trip_before_marker_rule() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::BeforeMarker, "rule")
+        }
+
+        #[test]
+        fn trip_before_marker_grant() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::BeforeMarker, "grant")
+        }
+
+        #[test]
+        fn trip_before_marker_selection() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::BeforeMarker, "selection")
+        }
+
+        #[test]
+        fn trip_before_marker_end() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::BeforeMarker, "end")
+        }
+
+        #[test]
+        fn trip_before_marker_delete() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::BeforeMarker, "delete")
+        }
+
+        #[test]
+        fn trip_before_marker_edit() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::BeforeMarker, "edit")
+        }
+
+        #[test]
+        fn trip_after_marker_deny() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::AfterMarker, "deny")
+        }
+
+        #[test]
+        fn trip_after_marker_rule() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::AfterMarker, "rule")
+        }
+
+        #[test]
+        fn trip_after_marker_grant() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::AfterMarker, "grant")
+        }
+
+        #[test]
+        fn trip_after_marker_selection() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::AfterMarker, "selection")
+        }
+
+        #[test]
+        fn trip_after_marker_end() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::AfterMarker, "end")
+        }
+
+        #[test]
+        fn trip_after_marker_delete() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::AfterMarker, "delete")
+        }
+
+        #[test]
+        fn trip_after_marker_edit() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::AfterMarker, "edit")
+        }
+
+        #[test]
+        fn trip_before_final_files_deny() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::BeforeFinalFiles, "deny")
+        }
+
+        #[test]
+        fn single_before_marker_deny() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::BeforeMarker, "deny")
+        }
+
+        #[test]
+        fn single_before_marker_grant() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::BeforeMarker, "grant")
+        }
+
+        #[test]
+        fn single_before_marker_selection() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::BeforeMarker, "selection")
+        }
+
+        #[test]
+        fn single_before_marker_end() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::BeforeMarker, "end")
+        }
+
+        #[test]
+        fn single_before_marker_delete() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::BeforeMarker, "delete")
+        }
+
+        #[test]
+        fn single_before_marker_edit() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::BeforeMarker, "edit")
+        }
+
+        #[test]
+        fn single_after_marker_deny() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::AfterMarker, "deny")
+        }
+
+        #[test]
+        fn single_after_marker_grant() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::AfterMarker, "grant")
+        }
+
+        #[test]
+        fn single_after_marker_selection() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::AfterMarker, "selection")
+        }
+
+        #[test]
+        fn single_after_marker_end() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::AfterMarker, "end")
+        }
+
+        #[test]
+        fn single_after_marker_delete() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::AfterMarker, "delete")
+        }
+
+        #[test]
+        fn single_after_marker_edit() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::AfterMarker, "edit")
+        }
+
+        #[test]
+        fn single_before_final_files_deny() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::BeforeFinalFiles, "deny")
+        }
     }
 
     #[test]

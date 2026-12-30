@@ -432,14 +432,57 @@ class Selection(unittest.TestCase):
         self.assertIn(f"did not list required targets: {MAIN}", self.invoke("run", "--broad")[1])
         self.assertEqual(self.cargo.executed, [])
 
+    def test_checked_in_race_groups_require_and_select_exact_cases(self):
+        observation = {
+            f"checks::tests::observation_races::{mode}_before_{window}_{action}"
+            for mode in ("trip", "single")
+            for window in ("reload", "reserve")
+            for action in ("grant", "reselect", "direct", "completion", "delete", "edit")
+        }
+        handoff = {
+            f"checks::tests::handoff_races::{mode}_{window}_{change}"
+            for mode, changes in (
+                ("trip", ("deny", "rule", "grant", "selection", "end", "delete", "edit")),
+                ("single", ("deny", "grant", "selection", "end", "delete", "edit")))
+            for window in ("before_marker", "after_marker")
+            for change in changes
+        } | {f"checks::tests::handoff_races::{mode}_before_final_files_deny" for mode in ("trip", "single")}
+        self.assertEqual((len(observation), len(handoff)), (24, 28))
+
+        document = json.loads(groups.DEFINITIONS.read_text())
+        self.define(document)
+        serial = [entry["name"] for entry in document["serial"] if entry["target"] == "lib"]
+        self.cargo.names["lib"] = (*LIBRARY, *serial, *sorted(observation | handoff))
+        for name, expected in (
+                ("checks::tests::observed_check_loses_to_exact_competing_work_at_each_window", observation),
+                ("checks::tests::marker_and_final_handoff_recheck_selected_authority", handoff),
+                ("check-race", observation | handoff)):
+            with self.subTest(group=name):
+                group = document["groups"][name]
+                required = [member["name"] for member in group.get("members", ())]
+                required += [case for module in group.get("modules", ()) for case in module["required"]]
+                self.assertCountEqual(required, expected)
+                self.cargo.executed.clear()
+                code, output = self.invoke("run", name)
+                self.assertEqual(code, 0, output)
+                (command,) = self.cargo.executed
+                self.assertEqual(command[:6], ["cargo", "test", "--locked", "--lib", "--", "--exact"])
+                self.assertCountEqual(command[6:], expected)
+
 
 class CheckedInDefinitions(unittest.TestCase):
     def test_reviewed_groups_and_platform_roster(self):
         definitions = groups.load_definitions(groups.DEFINITIONS)
         applicable = {system: sum(member.applies_to(system) for member in definitions.serial)
                       for system in groups.PLATFORMS}
-        self.assertEqual(applicable, {"Darwin": 9, "Linux": 6})
-        self.assertEqual(len(definitions.groups["check-race"].members), 2)
+        self.assertEqual(applicable, {"Darwin": 19, "Linux": 6})
+        cleanup = [groups.Member(groups.Test("lib", f"delivery::tests::cleanup::{label}"), "Darwin") for label in (
+            "discard", "automatic_cleanup", "archive_inspecting", "drain_inspecting", "drain_removing",
+            "rework_removing", "legacy_settlement", "settling_delete", "settling_discard", "settling_held", "cleanup")]
+        former_name = "delivery::tests::cleanup_discard_and_merged_history_survive_restore"
+        self.assertCountEqual(definitions.groups[former_name].members, cleanup)
+        self.assertCountEqual([member for member in definitions.serial
+                               if member.test.name.startswith("delivery::")], cleanup)
         reconnect = definitions.groups["mobile-reconnect"]
         self.assertEqual([module.prefix for module in reconnect.modules],
                          ["mobile::access::", "mobile::network::"])
