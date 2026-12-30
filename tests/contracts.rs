@@ -80919,7 +80919,14 @@ fn prepared_single_agent_continue_refuses_execution_history_and_unsafe_holds() {
             operation_id: format!("refuse-{name}"), task_id: task.clone(), expected_version: version,
             action: "continue".into(), payload: serde_json::json!({}),
         }).unwrap_err().to_string();
-        assert!(error.contains("workflow control is not available"), "{name}: {error}");
+        if name == "workspace recovery" {
+            assert_eq!(
+                error,
+                "Review target changes before starting more work. Pause now to settle an active session."
+            );
+        } else {
+            assert!(error.contains("workflow control is not available"), "{name}: {error}");
+        }
         fixture.assert_scalar(&format!("SELECT status FROM attempts WHERE id='{attempt}'"), "held".to_owned());
         fixture.assert_scalar(&format!("SELECT version FROM tasks WHERE id='{task}'"), version);
         fixture.execute(revert, params![attempt]);
