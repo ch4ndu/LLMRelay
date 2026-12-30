@@ -390,6 +390,13 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
     // the start of the Close interval from the worker.
     let notified = close.map(|signal| signal.committed(version, std::time::Instant::now()));
     drop(db);
+    match &cmd {
+        Command::Limits { .. } => sessions::notify_workers(app, None),
+        Command::Close(target) | Command::Pause(target) | Command::Resume(target) => {
+            sessions::notify_workers(app, Some(&target.chat_id));
+        }
+        Command::Open { .. } | Command::DeleteRecording(_) => {}
+    }
     // The committed receipt owns the reply. A supervision failure changes live state only.
     let follow_up = if let Some(plan) = launch {
         sessions::start(app, id, epoch, plan)
@@ -400,6 +407,7 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
     };
     if follow_up.is_err() {
         let _ = sessions::hold_interrupted(&app.store, &result.entity_id);
+        sessions::notify_workers(app, Some(&result.entity_id));
     }
     Ok(result)
 }

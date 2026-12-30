@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration as StdDuration, Instant};
 
+pub(crate) mod chat_observation;
 mod input;
 mod interrupt;
 mod inventory;
@@ -34,7 +35,10 @@ pub(crate) use inventory::{
     bounded_ps_output, child_group_current, discover_processes, inventory_for_until,
     original_group_may_remain, process_inventory, process_inventory_until,
 };
-use inventory::{dedicated_group, inventory_for, retain_members};
+use inventory::{
+    capture_inventory, dedicated_group, inventory_for, parse_process_rows, retain_members,
+    Inspection,
+};
 
 const SERVICE_STOP_SETTLING_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const GRACEFUL_STOP_SECONDS: i64 = 30;

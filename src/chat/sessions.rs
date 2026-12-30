@@ -9,23 +9,32 @@ use crate::{
     domain::{same_process_start, PeerProcessIdentity, ProcessGenerationAnchor},
     operations::Application,
     store::Store,
-    supervisor::{self, ProcessInfo},
+    supervisor::{
+        self,
+        chat_observation::{Receiver, Snapshot, Subscription, Wake},
+        ProcessInfo,
+    },
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
-    process::Child,
-    sync::{Arc, Mutex},
+    os::fd::AsRawFd,
+    panic::{catch_unwind, AssertUnwindSafe},
+    process::{Child, ChildStdin},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
 mod observation;
-use observation::{Observer, Tick};
+use observation::{Observer, Tick, CLOSE_WAIT};
 
 pub(super) const LOST:&str="Terminal ownership was interrupted. No input was replayed. Restart the computer to verify that all children stopped.";
 const WAIT:&str="Claude or a child may still be running. Check the process and retry Close. The folder stays reserved.";
+
+// Checks must start within 100 ms of each other even when the scheduler wakes this thread late.
+const CHILD_CHECK: Duration = Duration::from_millis(25);
 
 pub(super) struct Worker {
     pub epoch: String,
@@ -39,23 +48,146 @@ struct Close {
     started: Instant,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum ChildState {
+    #[default]
+    Running,
+    Exited,
+    Unsupervised,
+}
+
+// The worker and the child supervisor each consume an accepted Close once.
+#[derive(Default)]
+struct Pending {
+    worker: Option<Close>,
+    hangup: Option<Close>,
+    child: ChildState,
+    stopped: bool,
+}
+
 // One worker owns this slot for its entire epoch, including startup. Never
 // acquire a second lock while holding the slot.
 #[derive(Default)]
 pub(super) struct CloseSignal {
-    pending: Mutex<Option<Close>>,
+    pending: Mutex<Pending>,
+    attention: Condvar,
+    wake: Arc<Wake>,
 }
 
 impl CloseSignal {
+    fn lock(&self) -> Result<MutexGuard<'_, Pending>> {
+        self.pending.lock().map_err(|_| anyhow::anyhow!(STOPPED))
+    }
+
     fn is_pending(&self) -> Result<bool> {
-        let pending = self.pending.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
-        Ok(pending.is_some())
+        Ok(self.lock()?.worker.is_some())
     }
 
     pub(super) fn committed(&self, version: i64, started: Instant) -> Result<()> {
-        let mut pending = self.pending.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
-        *pending = Some(Close { version, started });
+        let mut pending = self.lock()?;
+        let close = Close { version, started };
+        pending.worker = Some(close);
+        if pending.child == ChildState::Running {
+            pending.hangup = Some(close);
+        }
         Ok(())
+    }
+
+    // Call after a commit, without the Store guard.
+    pub(super) fn notify(&self) {
+        self.wake.notify_changed();
+        self.attention.notify_one();
+    }
+
+    fn child_exited(&self) -> Result<bool> {
+        let pending = self.lock()?;
+        ensure!(pending.child != ChildState::Unsupervised, STOPPED);
+        Ok(pending.child == ChildState::Exited)
+    }
+
+    fn record_exit(&self) -> Result<()> {
+        let mut pending = self.lock()?;
+        pending.child = ChildState::Exited;
+        pending.hangup = None;
+        Ok(())
+    }
+
+    fn fresh_hangup(&self) -> Result<Option<Close>> {
+        let mut pending = self.lock()?;
+        pending.hangup = pending
+            .hangup
+            .filter(|close| close.started.elapsed() < CLOSE_WAIT);
+        Ok(pending.hangup)
+    }
+
+    // The identity probe ran without the slot. Spend only the attempt it was
+    // for, and only while that attempt still permits a signal.
+    fn claim_hangup(&self, probed: Close) -> Result<bool> {
+        let mut pending = self.lock()?;
+        let current = pending
+            .hangup
+            .is_some_and(|close| close.version == probed.version);
+        if !current || pending.stopped || pending.child != ChildState::Running {
+            return Ok(false);
+        }
+        pending.hangup = None;
+        Ok(probed.started.elapsed() < CLOSE_WAIT)
+    }
+
+    // Returns false once the worker needs the child back.
+    fn await_hangup(&self, until: Instant) -> Result<bool> {
+        let pending = self.lock()?;
+        let limit = until.saturating_duration_since(Instant::now());
+        let (pending, _) = self
+            .attention
+            .wait_timeout_while(pending, limit, |p| p.hangup.is_none() && !p.stopped)
+            .map_err(|_| anyhow::anyhow!(STOPPED))?;
+        Ok(!pending.stopped)
+    }
+
+    fn is_notified(&self) -> Result<bool> {
+        Ok(self.is_pending()? || self.wake.is_stale())
+    }
+}
+
+// The supervisor's last act on every path, including unwinding.
+struct EndSupervision<'a>(&'a CloseSignal);
+
+impl Drop for EndSupervision<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.child == ChildState::Running {
+            pending.child = ChildState::Unsupervised;
+        }
+        drop(pending);
+        self.0.notify();
+    }
+}
+
+// Lets the scope join when the worker returns or unwinds.
+struct StopSupervision<'a>(&'a CloseSignal);
+
+impl Drop for StopSupervision<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.stopped = true;
+        drop(pending);
+        self.0.attention.notify_one();
+    }
+}
+
+// The host pass recovers any notice that cannot be sent here.
+pub(super) fn notify_workers(app: &Application, chat: Option<&str>) {
+    let signals = match app.chats.workers.lock() {
+        Ok(workers) => workers
+            .iter()
+            .filter(|(id, _)| chat.is_none_or(|chat| chat == id.as_str()))
+            .map(|(_, worker)| worker.close.clone())
+            .collect::<Vec<_>>(),
+        Err(_) => return,
+    };
+    for signal in signals {
+        signal.notify();
     }
 }
 
@@ -97,7 +229,12 @@ pub(crate) fn workers_quiet(app: &Application) -> Result<bool> {
         .lock()
         .map_err(|_| anyhow::anyhow!("Chat worker inventory unavailable."))?;
     workers.retain(|_, worker| !worker.thread.is_finished());
-    Ok(workers.is_empty())
+    Ok(workers.is_empty()
+        && app
+            .chats
+            .sampler
+            .get()
+            .is_none_or(|sampler| sampler.quiet()))
 }
 
 pub(crate) fn drain(app: &Application) -> Result<()> {
@@ -126,12 +263,20 @@ fn drain_active(store: &Store, owners: &HashMap<(String, String), Arc<CloseSigna
     drop(query);
     tx.commit()?;
     let started = Instant::now();
+    let mut recorded = Ok(());
+    let mut signals = Vec::new();
     for (key, version) in changed {
         if let Some(signal) = owners.get(&key) {
-            signal.committed(version, started)?;
+            // One failed slot must not hide the shutdown from the other chats.
+            recorded = recorded.and(signal.committed(version, started));
+            signals.push(signal);
         }
     }
-    Ok(())
+    drop(db);
+    for signal in signals {
+        signal.notify();
+    }
+    recorded
 }
 
 fn failed_start(store: &Store, id: &str, epoch: &str, reason: &str) -> Result<()> {
@@ -243,7 +388,11 @@ pub(super) fn start(app: &Application, id: String, epoch: String, plan: Launch) 
     let worker = std::thread::Builder::new()
         .name("chat-pty".into())
         .spawn(move || {
-            let Ok((mut child, master)) = launch::spawn(&service, &plan, &chat) else {
+            let launched = worker_close.wake.listen().and_then(|wakes| {
+                let (child, master) = launch::spawn(&service, &plan, &chat)?;
+                Ok((wakes, child, master))
+            });
+            let Ok((wakes, mut child, master)) = launched else {
                 while failed_start(
                     &service.store,
                     &chat,
@@ -257,16 +406,20 @@ pub(super) fn start(app: &Application, id: String, epoch: String, plan: Launch) 
                 return;
             };
             let mut members = Members::default();
-            let outcome = observe(
-                &service,
-                &chat,
-                worker_epoch.clone(),
-                worker_close,
-                plan,
-                master,
-                &mut child,
-                &mut members,
-            );
+            // A panic must reach the same hold as any other lost owner.
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                observe(
+                    &service,
+                    &chat,
+                    worker_epoch.clone(),
+                    (worker_close, wakes),
+                    plan,
+                    master,
+                    &mut child,
+                    &mut members,
+                )
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!(STOPPED)));
             let removed = service.chats.live.lock().ok().and_then(|mut sessions| {
                 if sessions.get(&chat)?.epoch != worker_epoch {
                     return None;
@@ -281,10 +434,10 @@ pub(super) fn start(app: &Application, id: String, epoch: String, plan: Launch) 
             if outcome.is_err() {
                 // Dropping the PTY requests hangup. Never guess at a PID or release a lost generation.
                 loop {
-                    let running = matches!(child.try_wait(), Ok(None));
+                    let reaped = matches!(child.try_wait(), Ok(Some(_)));
                     let recorded =
                         members.hold_interrupted(&service.store, &chat, &worker_epoch, child.id());
-                    if !running && recorded.is_ok() {
+                    if reaped && recorded.is_ok() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(500));
@@ -310,6 +463,17 @@ pub(super) fn start(app: &Application, id: String, epoch: String, plan: Launch) 
     Ok(())
 }
 
+// An occupied group keeps its ID from becoming a new PID. A different leader
+// therefore proves that the original group emptied and this one is not ours.
+// Any other replacement is uncertain, so the original claim stays.
+fn group_replaced(anchor: &ProcessGenerationAnchor, current: Option<&ProcessInfo>) -> bool {
+    current.is_some_and(|row| {
+        row.pgid == anchor.process_group_id
+            && !row.start.trim().is_empty()
+            && !same_process_start(&row.start, &anchor.native_start_marker)
+    })
+}
+
 type Member = (u32, String, i32);
 
 #[derive(Default)]
@@ -319,6 +483,68 @@ struct Members {
 }
 
 impl Members {
+    fn known(&self) -> HashMap<u32, &String> {
+        self.committed
+            .iter()
+            .map(|(pid, marker, _)| (*pid, marker))
+            .collect()
+    }
+
+    fn extend_snapshot(
+        &mut self,
+        snapshot: &Snapshot,
+        anchor: &ProcessGenerationAnchor,
+    ) -> Result<()> {
+        ensure!(self.pending.is_empty(), STOPPED);
+        let previous = self
+            .known()
+            .into_iter()
+            .filter_map(|(pid, marker)| {
+                let row = snapshot.process(pid)?;
+                same_process_start(marker, &row.start).then_some(pid)
+            })
+            .collect::<HashSet<_>>();
+        let mut found = previous.clone();
+        if !group_replaced(anchor, snapshot.process(anchor.pid)) {
+            found.extend(snapshot.group(anchor.process_group_id).map(|p| p.pid));
+        }
+        let mut parents = found.iter().copied().collect::<Vec<_>>();
+        while let Some(pid) = parents.pop() {
+            for child in snapshot.children(pid) {
+                if found.insert(child.pid) {
+                    parents.push(child.pid);
+                }
+            }
+        }
+        // Discovery order is immaterial. Persistence follows the original ps order.
+        let discovered = snapshot.rows().iter().filter(|p| found.contains(&p.pid));
+        self.extend_members(
+            discovered.map(|p| (p.pid, p.start.clone(), p.pgid)),
+            &previous,
+        )
+    }
+
+    fn extend_members(
+        &mut self,
+        discovered: impl Iterator<Item = Member>,
+        previous: &HashSet<u32>,
+    ) -> Result<()> {
+        for (pid, start, group) in discovered {
+            ensure!(
+                !start.is_empty() && pid > 1,
+                "Missing chat process identity."
+            );
+            if !previous.contains(&pid) {
+                ensure!(
+                    self.committed.len() + self.pending.len() < 8192,
+                    "Chat process inventory is full."
+                );
+                self.pending.push((pid, start, group));
+            }
+        }
+        Ok(())
+    }
+
     fn hold_interrupted(&mut self, store: &Store, id: &str, epoch: &str, root: u32) -> Result<()> {
         let mut db = store.lock()?;
         ensure!(db.is_autocommit(), STOPPED);
@@ -365,12 +591,12 @@ impl Members {
     }
 }
 
-fn extend_members(members: &mut Members, inventory: &[ProcessInfo], group: i32) -> Result<()> {
-    let known = members
-        .committed
-        .iter()
-        .map(|(pid, marker, _)| (*pid, marker))
-        .collect::<HashMap<_, _>>();
+fn extend_members(
+    members: &mut Members,
+    inventory: &[ProcessInfo],
+    anchor: &ProcessGenerationAnchor,
+) -> Result<()> {
+    let known = members.known();
     let retained = inventory
         .iter()
         .filter(|p| {
@@ -381,20 +607,13 @@ fn extend_members(members: &mut Members, inventory: &[ProcessInfo], group: i32) 
         .cloned()
         .collect::<Vec<_>>();
     let previous = retained.iter().map(|p| p.pid).collect::<HashSet<_>>();
-    for p in supervisor::discover_processes(None, Some(group), inventory, &retained) {
-        ensure!(
-            !p.start.is_empty() && p.pid > 1,
-            "Missing chat process identity."
-        );
-        if !previous.contains(&p.pid) {
-            ensure!(
-                members.committed.len() + members.pending.len() < 8192,
-                "Chat process inventory is full."
-            );
-            members.pending.push((p.pid, p.start, p.pgid));
-        }
-    }
-    Ok(())
+    let leader = inventory.iter().find(|p| p.pid == anchor.pid);
+    let group = (!group_replaced(anchor, leader)).then_some(anchor.process_group_id);
+    let discovered = supervisor::discover_processes(None, group, inventory, &retained);
+    members.extend_members(
+        discovered.into_iter().map(|p| (p.pid, p.start, p.pgid)),
+        &previous,
+    )
 }
 
 pub(crate) fn owns_peer(
@@ -443,28 +662,54 @@ pub(crate) fn owns_peer(
     supervisor::peer_matches_managed_identity_or_descendant(peer, inventory, &managed)
 }
 
+// A Close can commit, and so signal, only under this Store guard. Keep it
+// from the last checks through the write.
+fn send_initialize(
+    id: &str,
+    live: &Live,
+    pipe: &impl AsRawFd,
+    request: &str,
+    observer: &mut Observer<'_>,
+    subscription: Option<&mut Subscription<'_>>,
+) -> Result<()> {
+    let db = observer.worker_db(subscription)?;
+    ensure!(observer.read_state(&db)?.0 == Tick::Opening, STOPPED);
+    live.plan.check_lease(&db, id)?;
+    live.current_process()?;
+    ensure!(
+        live.foreground()
+            && !observer.child_exited()?
+            && !observer.should_yield(Tick::Opening, Instant::now()),
+        STOPPED
+    );
+    launch::write_once(pipe, request.as_bytes())
+}
+
 fn initialize(
     app: &Application,
     id: &str,
     live: &Live,
-    child: &mut Child,
+    stdin: Option<ChildStdin>,
     observer: &mut Observer<'_>,
+    subscription: &mut Subscription<'_>,
 ) -> Result<()> {
-    let pipe = child.stdin.take().context(STOPPED)?;
+    let pipe = stdin.context(STOPPED)?;
+    ensure!(
+        !observer.should_yield(Tick::Opening, Instant::now()),
+        STOPPED
+    );
     live.plan.revalidate(app)?;
-    live.current_process()?;
-    ensure!(live.foreground(), STOPPED);
-    live.plan.check_lease(&*observer.worker_db(child)?, id)?;
     launch::nonblocking(&pipe)?;
     let (conversation, request) =
         Conversation::new(live.plan.session_id, live.plan.profile.clone());
-    launch::write_once(&pipe, request.as_bytes())?;
+    send_initialize(id, live, &pipe, &request, observer, Some(subscription))?;
     let mut screen = live.terminal.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
     screen.conversation = conversation;
     screen.input = Some(Arc::new(pipe));
     Ok(())
 }
 
+// Returns whether the commit changed rows that other owners may be caching.
 fn publish(
     app: &Application,
     db: &mut Connection,
@@ -472,7 +717,7 @@ fn publish(
     live: &Live,
     offset: i64,
     text: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if offset == 0 {
         live.plan.check_lease(&tx, id)?;
@@ -491,29 +736,60 @@ fn publish(
             recording::pause_full(&tx)?;
         }
     }
+    // Close can commit while this output waits. The epoch still owns its tail.
+    ensure!(
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chats
+             WHERE id=?1 AND epoch=?2 AND state IN ('open','closing'))",
+            params![id, live.epoch],
+            |row| row.get::<_, bool>(0),
+        )?,
+        STOPPED
+    );
+    let recording_chats = || {
+        tx.query_row(
+            "SELECT count(*) FROM chats WHERE state='open' AND paused=0",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    let before = recording_chats()?;
     recording::append_text(&tx, id, offset, text)?;
+    let quota_paused = recording_chats()? != before;
     tx.commit()?;
-    Ok(())
+    Ok(offset == 0 || quota_paused)
 }
 
-fn hang_up(live: &Live, child: &mut Child) -> Result<()> {
-    if child.id() == live.anchor.pid
-        && child.try_wait()?.is_none()
-        && live.current_process().is_ok()
-    {
-        // This worker alone owns and reaps the child. Its PID cannot be reused before wait.
-        unsafe {
-            libc::kill(live.anchor.pid as i32, libc::SIGHUP);
+// Never wait here for the Store, the screen, a policy check or the worker.
+fn supervise_child(live: &Live, child: &mut Child) -> Result<()> {
+    let _end = EndSupervision(&live.close);
+    ensure!(child.id() == live.anchor.pid, STOPPED);
+    loop {
+        let next_check = Instant::now() + CHILD_CHECK;
+        if child.try_wait()?.is_some() {
+            return live.close.record_exit();
+        }
+        if let Some(close) = live.close.fresh_hangup()? {
+            // A mismatch spends the attempt, as an error or expiry does.
+            let current = live.current_process().is_ok();
+            if live.close.claim_hangup(close)? && current {
+                // This thread alone reaps the child. Its PID cannot be reused before wait.
+                unsafe {
+                    libc::kill(live.anchor.pid as i32, libc::SIGHUP);
+                }
+            }
+        }
+        if !live.close.await_hangup(next_check)? {
+            return Ok(());
         }
     }
-    Ok(())
 }
 
 fn observe(
     app: &Application,
     id: &str,
     epoch: String,
-    close: Arc<CloseSignal>,
+    (close, wakes): (Arc<CloseSignal>, Receiver),
     plan: Launch,
     master: std::fs::File,
     child: &mut Child,
@@ -538,27 +814,63 @@ fn observe(
         plan,
         epoch,
         close,
+        wakes,
         anchor,
         birth,
         master,
         terminal: Default::default(),
     });
     let mut observer = Observer::new(&app.store, id, &live, members)?;
+    let reader = observer.subscribe(&app.chats)?;
+    let stdin = child.stdin.take();
+    let supervised = &live;
+    std::thread::scope(|scope| {
+        let stop = StopSupervision(&live.close);
+        let supervisor = std::thread::Builder::new()
+            .name("chat-child".into())
+            .spawn_scoped(scope, move || supervise_child(supervised, child))?;
+        let outcome = own_terminal(app, id, &live, stdin, &mut observer, reader);
+        drop(stop);
+        // An unjoined panic would leave the scope as a panic, not an error.
+        let supervision = supervisor
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!(STOPPED)));
+        outcome.and(supervision)
+    })
+}
+
+fn own_terminal(
+    app: &Application,
+    id: &str,
+    live: &Arc<Live>,
+    stdin: Option<ChildStdin>,
+    observer: &mut Observer<'_>,
+    mut reader: Subscription<'_>,
+) -> Result<()> {
     {
-        let mut db = observer.worker_db(child)?;
+        let mut db = observer.worker_db(Some(&mut reader))?;
         observer.publish(&mut db)?;
     }
     let launched = Instant::now();
-    while live.current_process().is_err()
-        && launched.elapsed() < Duration::from_secs(5)
-        && child.try_wait()?.is_none()
-    {
-        std::thread::sleep(Duration::from_millis(20));
+    let ready_by = launched + Duration::from_secs(5);
+    loop {
+        live.wakes.drain()?;
+        if live.current_process().is_ok()
+            || Instant::now() >= ready_by
+            || observer.child_exited()?
+            || observer.should_yield(Tick::Opening, Instant::now())
+        {
+            break;
+        }
+        let now = Instant::now();
+        let limit = observer.wait_limit(Tick::Busy, now);
+        live.wakes
+            .wait(None, limit.min(ready_by.saturating_duration_since(now)))?;
     }
     let mut outcome = "Claude exited. The recording contains output only.";
-    if initialize(app, id, &live, child, &mut observer).is_err() {
+    if initialize(app, id, live, stdin, observer, &mut reader).is_err() {
         outcome = STOPPED;
-        close_active(&mut *observer.worker_db(child)?, id, &live, outcome)?;
+        observer.close_active(Some(&mut reader), outcome)?;
     }
     let mut foreground = live.foreground();
     app.chats
@@ -570,26 +882,42 @@ fn observe(
     let mut offset = 0;
     let mut reaped = false;
     let mut eof = false;
+    let mut subscription = Some(reader);
     let mut sample = Instant::now();
     let mut verified = Instant::now();
     loop {
-        if !reaped && child.try_wait()?.is_some() {
+        live.wakes.drain()?;
+        if observer.child_exited()? && !reaped {
             reaped = true;
+            if eof {
+                subscription.as_ref().context(STOPPED)?.fence()?;
+            }
         }
         let state = observer.tick(Instant::now())?;
-        if state == Tick::Busy {
-            std::thread::sleep(Duration::from_millis(20));
+        if state == Tick::HangUp {
             continue;
         }
-        if state == Tick::HangUp {
-            if !reaped {
-                hang_up(&live, child)?;
+        if state == Tick::Held {
+            // A WAIT hold retains observation even if the previous Close
+            // reached its deadline during the fence or a direct check.
+            match subscription.as_ref() {
+                Some(reader) => reader.resume()?,
+                None => subscription = Some(observer.subscribe(&app.chats)?),
             }
+        }
+        if state == Tick::Busy {
+            if let Some(reader) = subscription.as_mut() {
+                observer.consume(reader, state)?;
+            }
+            // Unread output would end this wait at once, so leave it out.
+            let limit = observer.wait_limit(state, Instant::now());
+            live.wakes.wait(None, limit)?;
             continue;
         }
         let active = matches!(state, Tick::Opening | Tick::Open);
         let mut failed = state == Tick::Opening && launched.elapsed() > Duration::from_secs(30);
         let mut display = None;
+        let mut unreadable = false;
         if !eof {
             let mut reader = &live.master;
             let mut screen = live.terminal.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
@@ -605,11 +933,17 @@ fn observe(
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => eof = true,
-                Err(_) => failed = true,
+                Err(_) => {
+                    failed = true;
+                    unreadable = true;
+                }
             }
             if active && (failed || reaped || eof) {
                 failed |= !screen.conversation.ready();
                 screen.retire();
+            }
+            if reaped && eof && state != Tick::Held {
+                subscription.as_ref().context(STOPPED)?.fence()?;
             }
         }
         if let Some(text) = display {
@@ -619,71 +953,86 @@ fn observe(
                     || !live.foreground()
                     || live.current_process().is_err()
                     || live.plan.revalidate(app).is_err());
-            if invalid_open
-                || publish(
-                    app,
-                    &mut *observer.worker_db(child)?,
-                    id,
-                    &live,
-                    offset,
-                    &text,
-                )
-                .is_err()
-            {
-                failed = true;
+            let published = if invalid_open {
+                None
             } else {
+                let mut db = observer.worker_db(subscription.as_mut())?;
+                // The checks and the Store wait above can outlast the child.
+                if offset == 0 && observer.child_exited()? {
+                    None
+                } else {
+                    publish(app, &mut db, id, live, offset, &text).ok()
+                }
+            };
+            if let Some(shared_change) = published {
                 offset += text.len() as i64;
+                if shared_change {
+                    // Our own transition stays current even if the broadcast fails.
+                    live.close.notify();
+                    notify_workers(app, None);
+                }
+            } else {
+                failed = true;
             }
         }
         if active && (failed || reaped || eof) {
             if failed {
                 outcome = STOPPED;
             }
-            close_active(
-                &mut *observer.worker_db(child)?,
-                id,
-                &live,
-                if failed {
-                    STOPPED
-                } else {
-                    "Checking remaining processes and output."
-                },
-            )?;
+            let reason = if failed {
+                STOPPED
+            } else {
+                "Checking remaining processes and output."
+            };
+            observer.close_active(subscription.as_mut(), reason)?;
             continue;
         }
-        if sample <= Instant::now() {
-            sample = Instant::now() + Duration::from_millis(350);
+        let now = Instant::now();
+        let mut due = sample <= now;
+        if due {
             let current = live.foreground();
             observer.check_binding(foreground && !current)?;
             foreground = current;
             if !reaped && state == Tick::Open && verified.elapsed() > Duration::from_secs(5) {
                 verified = Instant::now();
                 if live.current_process().is_err() || live.plan.revalidate(app).is_err() {
+                    if observer.child_exited()? {
+                        // An ordinary exit also fails the identity check.
+                        continue;
+                    }
                     outcome = "Chat protection changed. Claude was stopped.";
-                    close_active(
-                        &mut *observer.worker_db(child)?,
-                        id,
-                        &live,
+                    observer.close_active(
+                        subscription.as_mut(),
                         "Chat protection changed. Stopping Claude.",
                     )?;
                     continue;
                 }
             }
-            let exit_before_scan = (reaped && eof).then_some(outcome);
-            let mut next_check = Instant::now();
-            let inventory = supervisor::process_inventory_until(|| {
-                let now = Instant::now();
-                if now < next_check {
-                    return false;
-                }
-                next_check = now + Duration::from_millis(20);
-                observer.should_yield(state, now)
-            });
-            if observer.sample(state, exit_before_scan, inventory)? {
+        }
+        let mut settled = false;
+        if let Some(reader) = subscription.as_mut() {
+            settled = observer.consume(reader, state)?;
+            if state == Tick::Closing && reaped && eof && observer.settle_exit(reader)? {
+                subscription = None;
+                due = true;
+            }
+        }
+        if due {
+            sample = now + Duration::from_millis(350);
+            if subscription.is_none() && state == Tick::Closing && observer.check_exit(outcome)? {
                 return Ok(());
             }
             continue;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        // Another capture can already be waiting behind the settled one.
+        if settled || live.close.is_notified()? {
+            continue;
+        }
+        let now = Instant::now();
+        let limit = observer.wait_limit(state, now);
+        live.wakes.wait(
+            (!eof && !unreadable).then_some(&live.master),
+            limit.min(sample.saturating_duration_since(now)),
+        )?;
     }
 }

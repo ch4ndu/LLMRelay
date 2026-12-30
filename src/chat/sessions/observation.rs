@@ -1,8 +1,17 @@
-use super::{extend_members, hold_for_exit, Close, Live, Members, LOST, STOPPED};
-use crate::{store::Store, supervisor::ProcessInfo};
+use super::{close_active, extend_members, hold_for_exit, Close, Live, Members, LOST, STOPPED};
+use crate::{
+    store::Store,
+    supervisor::{
+        chat_observation::{
+            Durable, Fence, Sampler, Subscription, Time as CaptureTime, GRACE, RETRY,
+        },
+        ProcessInfo,
+    },
+};
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection};
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, MutexGuard, TryLockError,
@@ -10,8 +19,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-const GRACE: Duration = Duration::from_secs(5);
-const CLOSE_WAIT: Duration = Duration::from_secs(5);
+pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(5);
+// Bounds a lost Close or child exit wake without reading the Store.
+const REAP_WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tick {
@@ -23,6 +33,19 @@ pub(super) enum Tick {
     Held,
 }
 
+enum Publication {
+    Busy,
+    Deferred,
+    Current,
+}
+
+// Valid for one Close attempt, and only while the direct scan stays fresh.
+#[derive(Clone, Copy)]
+pub(super) struct ExitProof<'a> {
+    reason: &'a str,
+    started: CaptureTime,
+}
+
 pub(super) struct Observer<'a> {
     store: &'a Store,
     id: &'a str,
@@ -32,6 +55,9 @@ pub(super) struct Observer<'a> {
     lost_since: Option<Instant>,
     revision_pending: bool,
     closing: Option<Close>,
+    // Valid only until a notice, a local transition or a deadline.
+    state: Option<Tick>,
+    next_check: Instant,
 }
 
 fn try_db(store: &Store) -> Result<Option<MutexGuard<'_, Connection>>> {
@@ -42,12 +68,12 @@ fn try_db(store: &Store) -> Result<Option<MutexGuard<'_, Connection>>> {
     }
 }
 
-// Only these conditional updates can be deferred. A failed member transaction
-// must instead hand its pending identities to interrupted shutdown.
-fn conditional_update(result: rusqlite::Result<usize>) -> Result<Option<usize>> {
+// Only conditional updates and the host pass can be deferred. A failed member
+// transaction must instead hand its pending identities to interrupted shutdown.
+fn unless_busy<T>(result: rusqlite::Result<T>) -> Result<Option<T>> {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     match result {
-        Ok(count) => Ok(Some(count)),
+        Ok(value) => Ok(Some(value)),
         Err(error)
             if matches!(
                 error.sqlite_error_code(),
@@ -58,6 +84,30 @@ fn conditional_update(result: rusqlite::Result<usize>) -> Result<Option<usize>> 
         }
         Err(error) => Err(error.into()),
     }
+}
+
+fn read_rows(store: &Store, ids: &[String]) -> Result<Option<HashMap<String, Durable>>> {
+    let Some(db) = try_db(store)? else {
+        return Ok(None);
+    };
+    let ids = serde_json::to_string(ids)?;
+    let rows = (|| {
+        let mut query = db.prepare_cached(
+            "SELECT id,epoch,state,version,attachment_revision FROM chats
+             WHERE id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = query.query_map([ids], |row| {
+            let durable = Durable {
+                epoch: row.get(1)?,
+                state: row.get(2)?,
+                version: row.get(3)?,
+                attachment_revision: row.get(4)?,
+            };
+            Ok((row.get(0)?, durable))
+        })?;
+        rows.collect::<rusqlite::Result<HashMap<_, _>>>()
+    })();
+    unless_busy(rows)
 }
 
 impl<'a> Observer<'a> {
@@ -82,10 +132,12 @@ impl<'a> Observer<'a> {
             lost_since: None,
             revision_pending: false,
             closing: None,
+            state: None,
+            next_check: Instant::now(),
         })
     }
 
-    fn state(&self, db: &Connection) -> Result<(Tick, i64)> {
+    pub(super) fn read_state(&self, db: &Connection) -> Result<(Tick, i64)> {
         let (state, version): (String, i64) = db.query_row(
             "SELECT state,version FROM chats WHERE id=?1 AND epoch=?2",
             params![self.id, self.live.epoch],
@@ -120,17 +172,12 @@ impl<'a> Observer<'a> {
     }
 
     fn begin_close(&mut self) -> Result<bool> {
-        let pending = self
-            .live
-            .close
-            .pending
-            .lock()
-            .map_err(|_| anyhow::anyhow!(STOPPED))?
-            .take();
+        let pending = self.live.close.lock()?.worker.take();
         let Some(close) = pending else {
             return Ok(false);
         };
         self.closing = Some(close);
+        self.state = None;
         self.monitored.store(false, Ordering::Release);
         self.live
             .terminal
@@ -141,26 +188,82 @@ impl<'a> Observer<'a> {
     }
 
     // Startup and output capture can also be waiting for the store when
-    // Close commits. Keep the pending write, but handle hangup first.
+    // Close commits. Keep the pending write, but retire the screen first.
     pub(super) fn worker_db(
         &mut self,
-        child: &mut std::process::Child,
+        mut subscription: Option<&mut Subscription<'_>>,
     ) -> Result<MutexGuard<'a, Connection>> {
         loop {
-            if self.begin_close()? {
-                super::hang_up(self.live, child)?;
-            }
+            self.live.wakes.drain()?;
+            self.begin_close()?;
             if let Some(db) = try_db(self.store)? {
-                return Ok(db);
+                if self.live.close.is_pending()? {
+                    continue;
+                }
+                if self.closing.is_some() || !self.expired(Tick::Open, Instant::now()) {
+                    return Ok(db);
+                }
+                if self.interrupt_if_active(&db)? != Tick::Busy {
+                    return Ok(db);
+                }
             }
-            std::thread::sleep(Duration::from_millis(20));
+            // The caller retains at most one decoded frame. A lost child
+            // supervisor must end this wait too.
+            self.child_exited()?;
+            if let Some(reader) = subscription.as_deref_mut() {
+                self.consume(reader, Tick::Busy)?;
+            }
+            let limit = self.wait_limit(Tick::Busy, Instant::now());
+            self.live.wakes.wait(None, limit)?;
         }
+    }
+
+    // Call before every wait. The deadline starts at the check itself, so
+    // work done before the wait cannot extend it.
+    pub(super) fn child_exited(&mut self) -> Result<bool> {
+        self.next_check = Instant::now() + REAP_WAIT;
+        self.live.close.child_exited()
+    }
+
+    pub(super) fn close_active(
+        &mut self,
+        subscription: Option<&mut Subscription<'_>>,
+        reason: &str,
+    ) -> Result<()> {
+        // Another transition can win, so read back whichever one committed.
+        self.state = None;
+        let mut db = self.worker_db(subscription)?;
+        close_active(&mut db, self.id, self.live, reason)?;
+        drop(db);
+        self.live.close.notify();
+        Ok(())
+    }
+
+    fn writes_pending(&self) -> bool {
+        self.revision_pending || !self.members.pending.is_empty()
+    }
+
+    pub(super) fn wait_limit(&self, state: Tick, now: Instant) -> Duration {
+        let mut limit = self.next_check.saturating_duration_since(now);
+        if state == Tick::Busy || self.writes_pending() {
+            limit = limit.min(RETRY);
+        }
+        let grace = self.lost_since.map(|at| at + GRACE);
+        let close = self.closing.map(|close| close.started + CLOSE_WAIT);
+        let deadline = match state {
+            Tick::Opening | Tick::Open => grace,
+            Tick::Closing => close,
+            // An expired deadline still needs the Store. Retry without spinning.
+            Tick::Busy => close.or(grace).filter(|at| *at > now),
+            Tick::Held | Tick::HangUp => None,
+        };
+        deadline.map_or(limit, |at| limit.min(at.saturating_duration_since(now)))
     }
 
     pub(super) fn publish(&mut self, db: &mut Connection) -> Result<()> {
         self.members.commit(db, self.id, self.live.anchor.pid)?;
         if self.revision_pending {
-            if let Some(changed) = conditional_update(db.execute(
+            if let Some(changed) = unless_busy(db.execute(
                 "UPDATE chats SET attachment_revision=attachment_revision+1
                  WHERE id=?1 AND epoch=?2 AND state!='closed'",
                 params![self.id, self.live.epoch],
@@ -176,6 +279,14 @@ impl<'a> Observer<'a> {
         if self.begin_close()? {
             return Ok(Tick::HangUp);
         }
+        let live = self.live;
+        let wake = &live.close.wake;
+        if let Some(state) = self.state {
+            if !wake.is_stale() && !self.writes_pending() && !self.expired(state, now) {
+                return Ok(state);
+            }
+        }
+        let changes = wake.changes();
         let Some(mut db) = try_db(self.store)? else {
             return Ok(Tick::Busy);
         };
@@ -183,11 +294,11 @@ impl<'a> Observer<'a> {
         if self.live.close.is_pending()? {
             return Ok(Tick::Busy);
         }
-        let (mut state, version) = self.state(&db)?;
+        let (mut state, version) = self.read_state(&db)?;
         if self.expired(state, now) {
             if state == Tick::Closing {
                 let held = hold_for_exit(&db, self.id, &self.live.epoch, version);
-                if conditional_update(held)? != Some(1) {
+                if unless_busy(held)? != Some(1) {
                     return Ok(Tick::Busy);
                 }
                 state = Tick::Held;
@@ -202,6 +313,8 @@ impl<'a> Observer<'a> {
             self.closing = None;
         }
         self.publish(&mut db)?;
+        self.state = Some(state);
+        wake.acknowledge(changes);
         if self.expired(state, Instant::now()) {
             return Ok(Tick::Busy);
         }
@@ -210,7 +323,7 @@ impl<'a> Observer<'a> {
 
     fn interrupt_if_active(&self, db: &Connection) -> Result<Tick> {
         // A Close committed at the grace boundary owns a separate deadline.
-        let Some(changed) = conditional_update(db.execute(
+        let Some(changed) = unless_busy(db.execute(
             "UPDATE chats SET state='held',reason=?3,version=version+1,
              attachment_revision=attachment_revision+1,gaps=gaps+1
              WHERE id=?1 AND epoch=?2 AND state IN ('opening','open')",
@@ -220,7 +333,7 @@ impl<'a> Observer<'a> {
             return Ok(Tick::Busy);
         };
         ensure!(changed == 0, LOST);
-        Ok(self.state(db)?.0)
+        Ok(self.read_state(db)?.0)
     }
 
     pub(super) fn check_binding(&mut self, lost_foreground: bool) -> Result<()> {
@@ -246,12 +359,150 @@ impl<'a> Observer<'a> {
         }
     }
 
+    pub(super) fn subscribe<'r>(
+        &self,
+        runtime: &'r crate::chat::Runtime,
+    ) -> Result<Subscription<'r>> {
+        let boot = &self.live.plan.boot;
+        ensure!(self.live.anchor.boot_identity == *boot, STOPPED);
+        let sampler = match runtime.sampler.get() {
+            Some(sampler) => sampler,
+            None => {
+                let current = crate::supervisor::system_boot_identity()?;
+                let store = self.store.clone();
+                runtime.sampler.get_or_init(|| {
+                    Box::new(Sampler::new(current, move |ids| read_rows(&store, ids)))
+                })
+            }
+        };
+        sampler.subscribe(
+            boot,
+            self.id,
+            &self.live.epoch,
+            self.monitored.clone(),
+            self.live.close.wake.clone(),
+        )
+    }
+
+    // Returns whether this call settled a capture.
+    pub(super) fn consume(
+        &mut self,
+        subscription: &mut Subscription<'_>,
+        state: Tick,
+    ) -> Result<bool> {
+        let live = self.live;
+        let closing =
+            self.closing.is_some() || matches!(state, Tick::HangUp | Tick::Closing | Tick::Held);
+        let loss = subscription.check(
+            &live.plan.boot,
+            self.id,
+            &live.epoch,
+            &self.monitored,
+            closing,
+        )?;
+        if let Some(since) = loss {
+            self.lose(since);
+        }
+        if !self.members.pending.is_empty() {
+            return Ok(false);
+        }
+        if !subscription.in_progress() {
+            let Some(snapshot) = subscription.next()? else {
+                return Ok(false);
+            };
+            self.members
+                .extend_snapshot(snapshot, &live.anchor)
+                .inspect_err(|_| self.lose(Instant::now()))?;
+        }
+        // Keep this delivery in use across Store contention. tick retries
+        // pending writes before we can derive the next generation.
+        if state == Tick::Busy {
+            if loss.is_none() && !self.members.pending.is_empty() {
+                subscription.suspend()?;
+            }
+            return Ok(false);
+        }
+        if !self.members.pending.is_empty() || self.revision_pending {
+            match self.publish_sample(state)? {
+                Publication::Busy => {
+                    subscription.suspend()?;
+                    return Ok(false);
+                }
+                Publication::Deferred => return Ok(false),
+                Publication::Current => {}
+            }
+        }
+        if closing || self.should_yield(state, Instant::now()) {
+            subscription.settle(loss, |_| false)?;
+            return Ok(true);
+        }
+        let mut screen = live.terminal.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
+        if self.should_yield(state, Instant::now()) || screen.conversation.stopped() {
+            subscription.settle(loss, |_| false)?;
+            return Ok(true);
+        }
+        if loss.is_some() && (!live.foreground() || live.current_process().is_err()) {
+            subscription.suspend()?;
+            subscription.settle(loss, |_| false)?;
+            return Ok(true);
+        }
+        if subscription.settle(loss, |at| {
+            if self.expired(state, Instant::now()) {
+                return false;
+            }
+            screen.observe_shared(at);
+            true
+        })? {
+            self.lost_since = None;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn settle_exit(&mut self, subscription: &Subscription<'_>) -> Result<bool> {
+        match subscription.fence()? {
+            Fence::Pending => return Ok(false),
+            Fence::NeedsRecovery => self.lose(Instant::now()),
+            Fence::Settled => {}
+        }
+        Ok(self.members.pending.is_empty() && !self.revision_pending)
+    }
+
+    pub(super) fn check_exit(&mut self, reason: &str) -> Result<bool> {
+        if self.revision_pending
+            || !self.members.pending.is_empty()
+            || self.should_yield(Tick::Closing, Instant::now())
+        {
+            return Ok(false);
+        }
+        // A successful post-loss inventory restores continuity. Only a
+        // subsequent direct scan may prove absence for this Close.
+        let continuous = self.lost_since.is_none();
+        let mut next_check = Instant::now();
+        let started = CaptureTime::now();
+        let inventory = crate::supervisor::process_inventory_until(|| {
+            let now = Instant::now();
+            if now < next_check {
+                return false;
+            }
+            next_check = now + Duration::from_millis(20);
+            self.should_yield(Tick::Closing, now)
+        });
+        if matches!(inventory, Ok(Some(_))) && !started.fresh() {
+            // Even a stale capture can contain new positive evidence.
+            self.sample(Tick::Closing, None, inventory)?;
+            self.lose(Instant::now());
+            return Ok(false);
+        }
+        let proof = continuous.then_some(ExitProof { reason, started });
+        self.sample(Tick::Closing, proof, inventory)
+    }
+
     // Only a durable release lets the PTY owner finish. An absence proof is
     // local to this call, including when the final write needs another try.
     pub(super) fn sample(
         &mut self,
         state: Tick,
-        exit_before_scan: Option<&str>,
+        exit_before_scan: Option<ExitProof<'_>>,
         result: Result<Option<Vec<ProcessInfo>>>,
     ) -> Result<bool> {
         let inventory = match result {
@@ -266,32 +517,57 @@ impl<'a> Observer<'a> {
             .inspect_err(|_| self.lose(Instant::now()))
     }
 
+    fn publish_sample(&mut self, state: Tick) -> Result<Publication> {
+        if self.live.close.is_pending()? {
+            return Ok(Publication::Deferred);
+        }
+        let db = try_db(self.store)?;
+        // The holder can be the Close itself. That is not a lost observation.
+        if self.live.close.is_pending()? {
+            return Ok(Publication::Deferred);
+        }
+        let Some(mut db) = db else {
+            return Ok(Publication::Busy);
+        };
+        if let Err(error) = self.publish(&mut db) {
+            self.lose(Instant::now());
+            drop(db);
+            self.live
+                .terminal
+                .lock()
+                .map_err(|_| anyhow::anyhow!(STOPPED))?
+                .retire();
+            return Err(error);
+        }
+        if self.revision_pending {
+            return Ok(Publication::Deferred);
+        }
+        if self.read_state(&db)?.0 != state {
+            self.state = None;
+            return Ok(Publication::Deferred);
+        }
+        Ok(Publication::Current)
+    }
+
     fn apply_inventory(
         &mut self,
         state: Tick,
-        exit_before_scan: Option<&str>,
+        exit_before_scan: Option<ExitProof<'_>>,
         inventory: &[ProcessInfo],
     ) -> Result<bool> {
         let live = self.live;
         let observed_at = SystemTime::now();
         let anchor = &live.anchor;
-        extend_members(self.members, inventory, anchor.process_group_id)?;
-        if self.revision_pending || !self.members.pending.is_empty() || exit_before_scan.is_some() {
-            let Some(mut db) = try_db(self.store)? else {
-                self.lose(Instant::now());
-                return Ok(false);
-            };
-            if let Err(error) = self.publish(&mut db) {
-                self.lose(Instant::now());
-                drop(db);
-                live.terminal
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!(STOPPED))?
-                    .retire();
-                return Err(error);
-            }
-            if self.revision_pending || self.state(&db)?.0 != state {
-                return Ok(false);
+        extend_members(self.members, inventory, anchor)?;
+        let discovered = !self.members.pending.is_empty();
+        if self.revision_pending || discovered || exit_before_scan.is_some() {
+            match self.publish_sample(state)? {
+                Publication::Busy => {
+                    self.lose(Instant::now());
+                    return Ok(false);
+                }
+                Publication::Deferred => return Ok(false),
+                Publication::Current => {}
             }
         }
         if self.expired(state, Instant::now()) {
@@ -310,7 +586,10 @@ impl<'a> Observer<'a> {
             screen.observe(observed_at);
         }
         self.lost_since = None;
-        if let (Tick::Closing, Some(reason)) = (state, exit_before_scan) {
+        if let (Tick::Closing, Some(proof)) = (state, exit_before_scan) {
+            if discovered {
+                return Ok(false);
+            }
             let observed = inventory
                 .iter()
                 .map(|p| (p.pid, p.pgid, p.start.clone()))
@@ -326,33 +605,38 @@ impl<'a> Observer<'a> {
                 &observed,
             );
             if absent.is_ok() && !self.expired(state, Instant::now()) {
-                return self.finish_close(reason);
+                let released = self.finish_close(proof)?;
+                if !released && !proof.started.fresh() {
+                    self.lose(Instant::now());
+                }
+                return Ok(released);
             }
         }
         Ok(false)
     }
 
-    fn finish_close(&self, reason: &str) -> Result<bool> {
+    fn finish_close(&self, proof: ExitProof<'_>) -> Result<bool> {
         let Some(close) = self.closing else {
             return Ok(false);
         };
         let Some(mut db) = try_db(self.store)? else {
             return Ok(false);
         };
-        // Writer admission can consume the remaining Close interval. Never
-        // carry the proof past this attempt or into a different Close.
+        // Writer admission can outlast the scan or the Close interval. Never
+        // carry the proof past either one or into a different Close.
+        let valid = || proof.started.fresh() && !self.expired(Tick::Closing, Instant::now());
         let write = (|| -> rusqlite::Result<bool> {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if self.expired(Tick::Closing, Instant::now()) {
+            if !valid() {
                 return Ok(false);
             }
             let changed = tx.execute(
                 "UPDATE chats SET state='closed',reason=?4,version=version+1,
                  attachment_revision=attachment_revision+1
                  WHERE id=?1 AND epoch=?2 AND state='closing' AND version=?3",
-                params![self.id, self.live.epoch, close.version, reason],
+                params![self.id, self.live.epoch, close.version, proof.reason],
             )?;
-            if changed != 1 || self.expired(Tick::Closing, Instant::now()) {
+            if changed != 1 || !valid() {
                 return Ok(false);
             }
             tx.commit()?;
@@ -379,7 +663,10 @@ mod tests {
             apply_observation_status,
             protection::{Launch, SessionMode},
             protocol::{Command, Read, Target, Terminal},
-            sessions::{accept_close, close_active, drain_active, Worker},
+            sessions::{
+                accept_close, drain_active, supervise_child, ChildState, CloseSignal,
+                StopSupervision, Worker,
+            },
             store::{close_receipt, command, projection, update},
             tests::{assert_incomplete_message, insert_chat, ready_screen, test_pipe, BOOT},
             Runtime,
@@ -406,6 +693,7 @@ mod tests {
             .pending
             .push((42, anchor.native_start_marker.clone(), 42));
         members.commit(&mut db, "c", 42)?;
+        let close = Arc::<CloseSignal>::default();
         let live = Live {
             plan: Launch {
                 mode: SessionMode::Terminal,
@@ -422,7 +710,8 @@ mod tests {
                 boot: BOOT.into(),
             },
             epoch: "c".into(),
-            close: Default::default(),
+            wakes: close.wake.listen()?,
+            close,
             anchor,
             birth: "fixture".into(),
             master: test_pipe()?.0,
@@ -442,6 +731,76 @@ mod tests {
     fn malformed() -> Result<Option<Vec<ProcessInfo>>> {
         parse_supervisor_process_inventory(b"80 1 80 Mon Jan 5 09:08:07 2026 other\n42 1\n")
             .map(Some)
+    }
+
+    fn exited() -> Option<ExitProof<'static>> {
+        Some(ExitProof {
+            reason: "exited",
+            started: CaptureTime::now(),
+        })
+    }
+
+    struct InertChild(std::process::Child);
+
+    impl Drop for InertChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // Gives the fixture a real foreground process on its own terminal.
+    #[cfg(target_os = "macos")]
+    fn foreground_child(live: &mut Live) -> Result<InertChild> {
+        use std::os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::process::CommandExt,
+        };
+        use std::process::Stdio;
+
+        let (mut primary, mut secondary) = (-1, -1);
+        let opened = unsafe {
+            libc::openpty(
+                &mut primary,
+                &mut secondary,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        ensure!(opened == 0, "Cannot reserve a test terminal.");
+        // A successful openpty transfers two fresh descriptors.
+        let master = unsafe { std::fs::File::from_raw_fd(primary) };
+        let slave = unsafe { std::fs::File::from_raw_fd(secondary) };
+        for file in [&master, &slave] {
+            let set = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+            ensure!(set == 0, "Cannot isolate the test terminal.");
+        }
+        let mut command = std::process::Command::new("/bin/sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(slave)
+            .stderr(Stdio::null());
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0
+                    || libc::ioctl(1, libc::TIOCSCTTY as _, 0) < 0
+                    || libc::tcsetpgrp(1, libc::getpgrp()) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = InertChild(command.spawn()?);
+        let pid = child.0.id();
+        live.anchor.pid = pid;
+        live.anchor.process_group_id = pid as i32;
+        live.birth = crate::supervisor::paired_generation_start(pid)?;
+        live.plan.image.canonical_path = "/bin/sleep".into();
+        live.master = master;
+        Ok(child)
     }
 
     fn close(store: &Store, live: &Live, version: i64, started: Instant) -> Result<()> {
@@ -663,9 +1022,9 @@ mod tests {
         );
         assert!(!owner.should_yield(Tick::Closing, stop + Duration::from_millis(4500)));
         assert!(!owner.sample(Tick::Closing, None, absent())?);
-        assert!(!owner.sample(Tick::Closing, Some("exited"), healthy())?);
-        assert!(!owner.sample(Tick::Closing, Some("exited"), malformed())?);
-        assert!(owner.sample(Tick::Closing, Some("exited"), absent())?);
+        assert!(!owner.sample(Tick::Closing, exited(), healthy())?);
+        assert!(!owner.sample(Tick::Closing, exited(), malformed())?);
+        assert!(owner.sample(Tick::Closing, exited(), absent())?);
         Ok(())
     }
 
@@ -684,15 +1043,15 @@ mod tests {
         assert!(owner.should_yield(Tick::Closing, now));
         assert_eq!(owner.tick(now)?, Tick::Busy);
         drop(busy);
-        assert!(!owner.sample(Tick::Closing, Some("exited"), absent())?);
+        assert!(!owner.sample(Tick::Closing, exited(), absent())?);
         assert_eq!(owner.tick(now)?, Tick::Held);
-        owner.sample(Tick::Held, Some("exited"), malformed())?;
+        owner.sample(Tick::Held, exited(), malformed())?;
         assert_eq!(owner.tick(now + GRACE + CLOSE_WAIT)?, Tick::Held);
-        assert!(!owner.sample(Tick::Held, Some("exited"), absent())?);
+        assert!(!owner.sample(Tick::Held, exited(), absent())?);
         close(&store, &live, 3, Instant::now())?;
         assert_eq!(owner.tick(Instant::now())?, Tick::HangUp);
         assert_eq!(owner.tick(Instant::now())?, Tick::Closing);
-        assert!(owner.sample(Tick::Closing, Some("exited"), absent())?);
+        assert!(owner.sample(Tick::Closing, exited(), absent())?);
         Ok(())
     }
 
@@ -758,6 +1117,61 @@ mod tests {
     }
 
     #[test]
+    fn chat_inventory_failure_quiet_owner_reads_the_store_only_after_a_notice() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let (live, mut members) = fixture(&store)?;
+        let mut owner = Observer::new(&store, "c", &live, &mut members)?;
+        assert_eq!(owner.tick(Instant::now())?, Tick::Open);
+        let db = store.lock()?;
+        assert_eq!(owner.tick(Instant::now())?, Tick::Open);
+
+        db.execute("UPDATE chats SET state='held',version=2 WHERE id='c'", [])?;
+        for _ in 0..10_000 {
+            live.close.notify();
+        }
+        assert!(live.close.is_notified()?);
+        assert_eq!(owner.tick(Instant::now())?, Tick::Busy);
+        assert!(live.close.is_notified()?, "a busy read keeps the notice");
+        drop(db);
+        live.wakes.drain()?;
+        assert_eq!(owner.tick(Instant::now())?, Tick::Held);
+        assert!(!live.close.is_notified()?);
+
+        // Work after the last child check spends the wait. It never renews it.
+        let checked = Instant::now();
+        owner.next_check = checked + REAP_WAIT;
+        let after = |ms| checked + Duration::from_millis(ms);
+        assert_eq!(
+            owner.wait_limit(Tick::Held, after(60)),
+            Duration::from_millis(40)
+        );
+        assert_eq!(owner.wait_limit(Tick::Held, after(150)), Duration::ZERO);
+        assert_eq!(owner.wait_limit(Tick::Busy, after(10)), RETRY);
+        assert_eq!(
+            owner.wait_limit(Tick::Busy, after(90)),
+            Duration::from_millis(10)
+        );
+
+        // The slot alone must deliver a Close whose wake was lost.
+        let started = Instant::now();
+        close(&store, &live, 2, started)?;
+        assert_eq!(owner.tick(Instant::now())?, Tick::HangUp);
+        assert_eq!(owner.tick(Instant::now())?, Tick::Closing);
+        let expired = started + CLOSE_WAIT;
+        owner.next_check = expired + REAP_WAIT;
+        assert_eq!(owner.wait_limit(Tick::Closing, expired), Duration::ZERO);
+        assert_eq!(owner.wait_limit(Tick::Busy, expired), RETRY);
+
+        let rows = read_rows(&store, &["c".into(), "missing".into()])?.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows["c"].state.as_str(), rows["c"].version),
+            ("closing", 3)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn chat_inventory_failure_absence_cannot_release_a_newer_version() -> Result<()> {
         let store = Store::open(Path::new(":memory:"))?;
         let (live, mut members) = fixture(&store)?;
@@ -769,7 +1183,7 @@ mod tests {
         store
             .lock()?
             .execute("UPDATE chats SET version=version+1 WHERE id='c'", [])?;
-        assert!(!owner.sample(Tick::Closing, Some("exited"), absent())?);
+        assert!(!owner.sample(Tick::Closing, exited(), absent())?);
         assert_eq!(owner.tick(started + CLOSE_WAIT)?, Tick::Held);
         Ok(())
     }
@@ -785,25 +1199,147 @@ mod tests {
             std::collections::HashMap::from([(("c".into(), "c".into()), live.close.clone())]);
         drain_active(&store, &workers)?;
         let busy = store.lock()?;
+        let inventory = parse_supervisor_process_inventory(
+            b"42 1 42 Mon Jan 5 09:08:07 2026 leader\n43 42 42 Mon Jan 5 09:08:08 2026 child\n",
+        )?;
+        // Close preempts this write. It is neither a loss nor a dropped member.
+        assert!(!owner.sample(Tick::Open, None, Ok(Some(inventory)))?);
+        assert!(owner.lost_since.is_none());
+        assert_eq!(owner.members.pending.len(), 1);
         assert_eq!(owner.tick(Instant::now())?, Tick::HangUp);
         drop(busy);
         drain_active(&store, &workers)?;
         assert_eq!(owner.tick(Instant::now())?, Tick::Closing);
+        assert_eq!(owner.members.committed.len(), 2);
         store.lock()?.execute_batch(
             "CREATE TRIGGER refuse_close BEFORE UPDATE OF state ON chats WHEN NEW.state='closed'
              BEGIN SELECT RAISE(ABORT,'close write failed'); END;",
         )?;
-        assert!(!owner.sample(Tick::Closing, Some("exited"), absent())?);
+        assert!(!owner.sample(Tick::Closing, exited(), absent())?);
         assert!(crate::chat::require_closed(&*store.lock()?).is_err());
         assert_eq!(owner.tick(Instant::now())?, Tick::Closing);
         store.lock()?.execute_batch("DROP TRIGGER refuse_close")?;
-        assert!(!owner.sample(Tick::Closing, Some("exited"), healthy())?);
-        assert!(owner.sample(Tick::Closing, Some("exited"), absent())?);
+        assert!(!owner.sample(Tick::Closing, exited(), healthy())?);
+        assert!(owner.sample(Tick::Closing, exited(), absent())?);
         drop(store);
         let reopened = Store::open(&root.join("state.sqlite"))?;
         crate::chat::require_closed(&*reopened.lock()?)?;
         drop(reopened);
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn chat_inventory_failure_replaced_leader_keeps_members_but_not_its_group() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let (live, mut members) = fixture(&store)?;
+        members
+            .committed
+            .push((43, "Mon Jan 5 09:08:08 2026".into(), 43));
+        let replaced = parse_supervisor_process_inventory(
+            b"42 1 42 Mon Jan 5 10:00:00 2026 other\n45 42 42 Mon Jan 5 10:00:01 2026 other\n43 1 43 Mon Jan 5 09:08:08 2026 child\n46 43 46 Mon Jan 5 10:00:02 2026 child\n",
+        )?;
+        extend_members(&mut members, &replaced, &live.anchor)?;
+        assert_eq!(
+            members.pending,
+            [(46, "Mon Jan 5 10:00:02 2026".into(), 46)]
+        );
+
+        // Without a new group leader, the original claim still stands.
+        members.pending.clear();
+        let uncertain = parse_supervisor_process_inventory(
+            b"42 1 90 Mon Jan 5 10:00:00 2026 other\n47 1 42 Mon Jan 5 10:00:01 2026 child\n",
+        )?;
+        extend_members(&mut members, &uncertain, &live.anchor)?;
+        assert_eq!(
+            members.pending,
+            [(47, "Mon Jan 5 10:00:01 2026".into(), 42)]
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn chat_inventory_failure_stalled_worker_cannot_delay_or_repeat_hangup() -> Result<()> {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        let store = Store::open(Path::new(":memory:"))?;
+        let run = |supervise: &dyn Fn(&Live, &mut std::process::Child) -> Result<()>| {
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()?;
+            let result = (|| {
+                store.lock()?.execute("DELETE FROM chats", [])?;
+                let (mut live, _) = fixture(&store)?;
+                let owned = Arc::get_mut(&mut live).expect("the fixture is not shared yet");
+                owned.anchor.pid = child.id();
+                owned.anchor.process_group_id = child.id() as i32;
+                owned.birth = crate::supervisor::paired_generation_start(child.id())?;
+                owned.plan.image.canonical_path = "/bin/sleep".into();
+                supervise(&live, &mut child)
+            })();
+            let _ = child.kill();
+            let status = child.wait()?;
+            result.map(|()| status)
+        };
+        let until = |ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < deadline, "the supervisor did not respond");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let status = run(&|live, child| {
+            std::thread::scope(|scope| {
+                let _stop = StopSupervision(&live.close);
+                let _store = store.lock()?;
+                let _screen = live.terminal.lock().unwrap();
+                live.close.committed(2, Instant::now() - CLOSE_WAIT)?;
+                let supervisor = scope.spawn(move || supervise_child(live, child));
+                until(&|| live.close.lock().unwrap().hangup.is_none());
+                assert!(!live.close.child_exited()?);
+                assert!(live.close.is_pending()?, "the worker still owes this Close");
+
+                live.close.committed(4, Instant::now())?;
+                live.close.notify();
+                until(&|| live.close.child_exited().unwrap());
+                supervisor.join().unwrap()?;
+                live.close.committed(6, Instant::now())?;
+                assert!(live.close.lock()?.hangup.is_none());
+                Ok(())
+            })
+        })?;
+        assert_eq!(status.signal(), Some(libc::SIGHUP));
+
+        // An older probe cannot spend a retry. A stopped supervisor cannot signal.
+        let status = run(&|live, child| {
+            live.close.committed(2, Instant::now())?;
+            let older = live.close.fresh_hangup()?.unwrap();
+            live.close.committed(4, Instant::now())?;
+            assert!(!live.close.claim_hangup(older)?);
+            let retry = live.close.fresh_hangup()?.unwrap();
+            assert_eq!(retry.version, 4);
+            drop(StopSupervision(&live.close));
+            assert!(!live.close.claim_hangup(retry)?);
+            supervise_child(live, child)?;
+            assert!(live.close.lock()?.child == ChildState::Unsupervised);
+            assert!(live.close.child_exited().is_err());
+            assert!(child.try_wait()?.is_none(), "the child must be handed back");
+
+            // A poisoned slot must return the child instead of blocking.
+            std::thread::scope(|scope| {
+                let poison = scope.spawn(|| {
+                    let _slot = live.close.lock().unwrap();
+                    panic!("poison the slot");
+                });
+                assert!(poison.join().is_err());
+            });
+            assert!(supervise_child(live, child).is_err());
+            Ok(())
+        })?;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
         Ok(())
     }
 
@@ -842,6 +1378,236 @@ mod tests {
         store.lock()?.execute_batch("DROP TRIGGER refuse_member")?;
         members.hold_interrupted(&store, "c", "c", 42)?;
         assert_eq!(count()?, 3);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn chat_startup_sends_nothing_after_close_commits_or_the_child_is_reaped() -> Result<()> {
+        use crate::chat::{launch, protocol::Conversation, sessions::send_initialize};
+        use std::io::Read as _;
+
+        let store = Store::open(Path::new(":memory:"))?;
+        let (_, request) = Conversation::new(Uuid::new_v4(), Default::default());
+        let deliver = |withdraw: &dyn Fn(&mut Connection, &Live) -> Result<()>| {
+            store.lock()?.execute("DELETE FROM chats", [])?;
+            let (mut live, mut members) = fixture(&store)?;
+            let owned = Arc::get_mut(&mut live).expect("the fixture is not shared yet");
+            let _child = foreground_child(owned)?;
+            store
+                .lock()?
+                .execute("UPDATE chats SET state='opening' WHERE id='c'", [])?;
+            let mut owner = Observer::new(&store, "c", &live, &mut members)?;
+            let (mut reader, writer) = test_pipe()?;
+            launch::nonblocking(&writer)?;
+            let sent = std::thread::scope(|scope| -> Result<bool> {
+                // Startup reaches its final checks only once this guard is released.
+                let mut db = store.lock()?;
+                let startup = scope.spawn(|| {
+                    send_initialize("c", &live, &writer, &request, &mut owner, None).is_ok()
+                });
+                withdraw(&mut db, &live)?;
+                drop(db);
+                Ok(startup.join().unwrap())
+            })?;
+            drop(writer);
+            let mut written = String::new();
+            reader.read_to_string(&mut written)?;
+            anyhow::Ok((sent, written))
+        };
+
+        let refused = (false, String::new());
+        let closed = deliver(&|db, live| close_active(db, "c", live, "Stopping."))?;
+        assert_eq!(closed, refused);
+        // The process is still alive, so only the recorded exit can refuse here.
+        assert_eq!(deliver(&|_, live| live.close.record_exit())?, refused);
+        assert_eq!(deliver(&|_, _| Ok(()))?, (true, request.clone()));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn chat_resize_finishes_before_an_automatic_close_or_is_refused() -> Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let (root, app, _, _) = crate::server::web_operation_tests::server_test_application();
+        let (mut live, mut members) = fixture(&app.store)?;
+        let owned = Arc::get_mut(&mut live).expect("the fixture is not shared yet");
+        let child = foreground_child(owned)?;
+        let mut owner = Observer::new(&app.store, "c", &live, &mut members)?;
+        let size = || -> Result<(u16, u16)> {
+            let mut size = std::mem::MaybeUninit::<libc::winsize>::zeroed();
+            let read = unsafe {
+                libc::ioctl(
+                    live.master.as_raw_fd(),
+                    libc::TIOCGWINSZ as _,
+                    size.as_mut_ptr(),
+                )
+            };
+            ensure!(read == 0, "Cannot read the test terminal size.");
+            let size = unsafe { size.assume_init() };
+            Ok((size.ws_row, size.ws_col))
+        };
+        let peer = PeerProcessIdentity::new(77, "peer".into()).unwrap();
+        let read: Read = serde_json::from_value(json!({
+            "chat_id":"c","epoch":"c","cursor":0,"mode":"live"
+        }))?;
+        let binding = Uuid::new_v4();
+        {
+            let mut screen = live.terminal.lock().unwrap();
+            screen.observe(SystemTime::now());
+            let end = screen.present(&peer, &read)?["next"].clone();
+            let attach = Terminal::parse(json!({"kind":"attach","chat_id":"c","epoch":"c",
+                "binding":binding,"sequence":0,"expected_attachment_revision":0,
+                "expected_output":end}))?;
+            screen.attach(&peer, &attach, 0)?;
+        }
+        app.store
+            .lock()?
+            .execute("UPDATE chats SET attachment_revision=1 WHERE id='c'", [])?;
+        let resize = |sequence, rows| {
+            Terminal::parse(json!({"kind":"resize","chat_id":"c","epoch":"c",
+                "binding":binding,"sequence":sequence,"columns":90,"rows":rows}))
+        };
+
+        let first = resize(1, 24)?;
+        assert_ne!(size()?, (24, 90));
+        std::thread::scope(|scope| -> Result<()> {
+            let (screen, db) = live.input_guards(&app.store)?;
+            let closing = scope.spawn(|| -> Result<(u16, u16)> {
+                owner.close_active(None, "Chat protection changed.")?;
+                size()
+            });
+            let revision = live.open_revision(&app, &db, &first)?;
+            assert!(!closing.is_finished());
+            assert!(live.close.lock()?.hangup.is_none());
+            live.resize(&app, screen, db, &peer, &first, revision)?;
+            assert_eq!(closing.join().unwrap()?, (24, 90));
+            Ok(())
+        })?;
+        assert!(live.close.lock()?.hangup.is_some());
+
+        let late = resize(2, 40)?;
+        let (screen, db) = live.input_guards(&app.store)?;
+        assert!(live.open_revision(&app, &db, &late).is_err());
+        drop((screen, db));
+        // Retirement refuses even a revision that was read before the Close.
+        assert_eq!(owner.tick(Instant::now())?, Tick::HangUp);
+        let (screen, db) = live.input_guards(&app.store)?;
+        assert!(live.resize(&app, screen, db, &peer, &late, 1).is_err());
+        assert_eq!(size()?, (24, 90));
+        drop(child);
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        drop(app);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn chat_inventory_failure_absence_expiring_during_admission_cannot_release() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("chat-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        let path = root.join("state.sqlite");
+        let store = Store::open(&path)?;
+        let (live, mut members) = fixture(&store)?;
+        let mut owner = Observer::new(&store, "c", &live, &mut members)?;
+        close(&store, &live, 1, Instant::now())?;
+        assert_eq!(owner.tick(Instant::now())?, Tick::HangUp);
+        assert_eq!(owner.tick(Instant::now())?, Tick::Closing);
+
+        let writer = Connection::open(&path)?;
+        writer.execute_batch("BEGIN IMMEDIATE")?;
+        let proof = ExitProof {
+            reason: "exited",
+            started: CaptureTime::now().earlier(Duration::from_millis(3500)),
+        };
+        assert!(proof.started.fresh());
+        std::thread::scope(|scope| -> Result<()> {
+            let delayed = scope.spawn(move || {
+                while proof.started.fresh() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                writer.execute_batch("ROLLBACK")
+            });
+            assert!(!owner.sample(Tick::Closing, Some(proof), absent())?);
+            delayed.join().unwrap()?;
+            Ok(())
+        })?;
+        assert!(
+            !owner.expired(Tick::Closing, Instant::now()),
+            "only the scan may have expired"
+        );
+        assert!(owner.lost_since.is_some());
+        assert!(store.lock()?.query_row(
+            "SELECT state='closing' AND version=2 FROM chats WHERE id='c'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?);
+
+        // The recovery scan restores continuity. Only the next one can release.
+        assert!(!owner.sample(Tick::Closing, None, absent())?);
+        assert!(owner.lost_since.is_none());
+        assert!(crate::chat::require_closed(&*store.lock()?).is_err());
+        assert!(owner.sample(Tick::Closing, exited(), absent())?);
+        crate::chat::require_closed(&*store.lock()?)?;
+        drop(store);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn chat_inventory_failure_stranded_scanner_cannot_delay_the_lost_hold() -> Result<()> {
+        let until = |ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < deadline, "the scanner was not collected");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let store = Store::open(Path::new(":memory:"))?;
+        let (mut live, mut members) = fixture(&store)?;
+        let mut child = InertChild(std::process::Command::new("/bin/sleep").arg("30").spawn()?);
+        let pid = child.0.id();
+        Arc::get_mut(&mut live)
+            .expect("the fixture is not shared yet")
+            .anchor
+            .pid = pid;
+        let runtime = Runtime::default();
+        let sampler = runtime
+            .sampler
+            .get_or_init(|| Box::new(Sampler::new(BOOT.into(), |_| Ok(None))));
+        sampler.postpone_scans_for_tests();
+
+        let scanner = std::thread::scope(|scope| -> Result<_> {
+            let mut owner = Observer::new(&store, "c", &live, &mut members)?;
+            let mut reader = owner.subscribe(&runtime)?;
+            let stop = StopSupervision(&live.close);
+            let supervisor = scope.spawn(|| supervise_child(&live, &mut child.0));
+            let scanner = sampler.strand_scanner_for_tests()?;
+            assert!(owner.consume(&mut reader, Tick::Open).is_err());
+            drop(reader);
+            drop(stop);
+            supervisor.join().unwrap()?;
+            Ok(scanner)
+        })?;
+        assert!(
+            child.0.try_wait()?.is_none(),
+            "the child must be handed back"
+        );
+        members.hold_interrupted(&store, "c", "c", pid)?;
+        let held = projection(&*store.lock()?, Some(Ok(())))?;
+        assert_eq!(held["rows"][0]["state"], "held");
+        assert_eq!(held["rows"][0]["reason"], LOST);
+        assert!(
+            sampler.scanner_pending_for_tests(),
+            "neither the drop nor the hold may wait for the scanner"
+        );
+
+        drop(scanner);
+        until(&|| !sampler.scanner_pending_for_tests());
+        assert_eq!(projection(&*store.lock()?, Some(Ok(())))?, held);
+        assert!(crate::chat::require_closed(&*store.lock()?).is_err());
+        until(&|| sampler.quiet());
         Ok(())
     }
 }

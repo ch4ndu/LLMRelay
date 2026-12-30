@@ -18,7 +18,7 @@ use std::{
     os::fd::AsRawFd,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
     },
     time::{Duration, SystemTime},
 };
@@ -32,6 +32,7 @@ pub(crate) struct Runtime {
     pub(super) pending_commands: Mutex<HashSet<uuid::Uuid>>,
     pub(super) live: Mutex<HashMap<String, Arc<Live>>>,
     pub(super) workers: Mutex<HashMap<String, super::sessions::Worker>>,
+    pub(super) sampler: OnceLock<Box<supervisor::chat_observation::Sampler>>,
     snapshots: Mutex<HashMap<(u32, String, String), RecordingCursor>>,
 }
 
@@ -47,6 +48,7 @@ pub(super) struct Live {
     pub plan: Launch,
     pub epoch: String,
     pub close: Arc<super::sessions::CloseSignal>,
+    pub wakes: supervisor::chat_observation::Receiver,
     pub anchor: ProcessGenerationAnchor,
     pub birth: String,
     pub master: File,
@@ -56,7 +58,7 @@ pub(super) struct Live {
 impl Live {
     // Keep the screen-before-store order, but leave the screen available to
     // the PTY owner while another operation holds the store.
-    fn input_guards<'a>(
+    pub(super) fn input_guards<'a>(
         &'a self,
         store: &'a crate::store::Store,
     ) -> Result<(MutexGuard<'a, Screen>, MutexGuard<'a, rusqlite::Connection>)> {
@@ -94,6 +96,61 @@ impl Live {
         );
         Ok(())
     }
+
+    pub(super) fn open_revision(
+        &self,
+        app: &Application,
+        db: &rusqlite::Connection,
+        request: &Terminal,
+    ) -> Result<i64> {
+        ensure!(
+            app.dispatch_enabled()
+                && !app.is_draining()
+                && !crate::workflow::start::restore_held(db)?,
+            "Chat input is paused."
+        );
+        if matches!(request.kind, Action::Attach | Action::Message) {
+            self.plan.check_lease(db, &request.chat_id)?;
+        }
+        db.query_row(
+            "SELECT attachment_revision FROM chats WHERE id=?1 AND epoch=?2 AND state='open' AND keyboard_requested=1",
+            params![request.chat_id, request.epoch],
+            |r| r.get(0),
+        )
+        .context("The chat is no longer open.")
+    }
+
+    // Owns the Store guard so that no Close can commit, and so signal,
+    // between these checks and the ioctl.
+    pub(super) fn resize(
+        &self,
+        app: &Application,
+        mut screen: MutexGuard<'_, Screen>,
+        _db: MutexGuard<'_, rusqlite::Connection>,
+        peer: &PeerProcessIdentity,
+        request: &Terminal,
+        revision: i64,
+    ) -> Result<()> {
+        ensure!(
+            request.expected_attachment_revision.is_none(),
+            "Unexpected attachment revision."
+        );
+        screen.advance(peer, request, revision)?;
+        if !self.foreground()
+            || self.current_process().is_err()
+            || !app.dispatch_enabled()
+            || app.is_draining()
+        {
+            screen.invalidate();
+            anyhow::bail!("Claude or the foreground terminal changed. No input was sent.");
+        }
+        ensure!(request.data.is_none(), "Unexpected input.");
+        launch::resize(
+            &self.master,
+            request.rows.context("Missing rows.")?,
+            request.columns.context("Missing columns.")?,
+        )
+    }
 }
 
 struct Owner {
@@ -101,6 +158,12 @@ struct Owner {
     binding: String,
     sequence: i64,
     revision: i64,
+}
+
+#[derive(Clone, Copy)]
+enum Observation {
+    Direct(SystemTime),
+    Shared(supervisor::chat_observation::Time),
 }
 
 #[derive(Default)]
@@ -111,13 +174,19 @@ pub(super) struct Screen {
     end: i64,
     owner: Option<Owner>,
     used: HashSet<String>,
-    observed: Option<SystemTime>,
+    observed: Option<Observation>,
     pub(super) monitored: Arc<AtomicBool>,
     presented: Option<(PeerProcessIdentity, i64)>,
 }
 
 impl Screen {
     pub(super) fn observe(&mut self, at: SystemTime) {
+        self.record_observation(Observation::Direct(at));
+    }
+    pub(super) fn observe_shared(&mut self, at: supervisor::chat_observation::Time) {
+        self.record_observation(Observation::Shared(at));
+    }
+    fn record_observation(&mut self, at: Observation) {
         if !self.monitored.load(Ordering::Acquire) {
             self.invalidate();
         }
@@ -133,9 +202,10 @@ impl Screen {
         self.observed.is_some() && !self.fresh()
     }
     fn fresh(&self) -> bool {
-        self.observed
-            .is_some_and(|at| at.elapsed().is_ok_and(|age| age < Duration::from_secs(4)))
-            && self.monitored.load(Ordering::Acquire)
+        self.observed.is_some_and(|observation| match observation {
+            Observation::Direct(at) => at.elapsed().is_ok_and(|age| age < Duration::from_secs(4)),
+            Observation::Shared(at) => at.fresh(),
+        }) && self.monitored.load(Ordering::Acquire)
     }
     pub fn invalidate(&mut self) {
         self.owner = None;
@@ -477,24 +547,7 @@ pub(super) fn send(
         screen.detach_peer(peer);
         anyhow::bail!("New terminal output is pending. Review it before attaching again.");
     }
-    let current_revision = |db: &rusqlite::Connection| -> Result<i64> {
-        ensure!(
-            app.dispatch_enabled()
-                && !app.is_draining()
-                && !crate::workflow::start::restore_held(db)?,
-            "Chat input is paused."
-        );
-        if matches!(request.kind, Action::Attach | Action::Message) {
-            handle.plan.check_lease(db, &request.chat_id)?;
-        }
-        db.query_row(
-            "SELECT attachment_revision FROM chats WHERE id=?1 AND epoch=?2 AND state='open' AND keyboard_requested=1",
-            params![request.chat_id, request.epoch],
-            |r| r.get(0),
-        )
-        .context("The chat is no longer open.")
-    };
-    let revision = current_revision(&db)?;
+    let revision = handle.open_revision(app, &db, &request)?;
     let kind = match request.kind {
         Action::Message => {
             let pipe = screen
@@ -520,7 +573,7 @@ pub(super) fn send(
                     .lock()
                     .map_err(|_| anyhow::anyhow!(STOPPED))?;
                 let (mut screen, db) = handle.input_guards(&app.store)?;
-                let revision = current_revision(&db)?;
+                let revision = handle.open_revision(app, &db, &request)?;
                 ensure!(handle.foreground() && !handle.output_pending(), STOPPED);
                 screen.commit(peer, &request, revision, &*pipe)
             })();
@@ -573,44 +626,22 @@ pub(super) fn send(
             }
             "attach"
         }
-        action => {
+        Action::Resize => {
+            handle.resize(app, screen, db, peer, &request, revision)?;
+            "resize"
+        }
+        Action::Detach => {
             ensure!(
                 request.expected_attachment_revision.is_none(),
                 "Unexpected attachment revision."
             );
             screen.advance(peer, &request, revision)?;
-            drop(db);
-            if !matches!(action, Action::Detach)
-                && (!handle.foreground()
-                    || handle.current_process().is_err()
-                    || !app.dispatch_enabled()
-                    || app.is_draining())
-            {
-                screen.invalidate();
-                anyhow::bail!("Claude or the foreground terminal changed. No input was sent.");
-            }
-            match action {
-                Action::Resize => {
-                    ensure!(request.data.is_none(), "Unexpected input.");
-                    launch::resize(
-                        &handle.master,
-                        request.rows.context("Missing rows.")?,
-                        request.columns.context("Missing columns.")?,
-                    )?;
-                    "resize"
-                }
-                Action::Detach => {
-                    ensure!(
-                        request.data.is_none()
-                            && request.rows.is_none()
-                            && request.columns.is_none(),
-                        "Unexpected detach fields."
-                    );
-                    screen.invalidate();
-                    "detach"
-                }
-                Action::Attach | Action::Message => anyhow::bail!("Invalid attachment."),
-            }
+            ensure!(
+                request.data.is_none() && request.rows.is_none() && request.columns.is_none(),
+                "Unexpected detach fields."
+            );
+            screen.invalidate();
+            "detach"
         }
     };
     Ok(
