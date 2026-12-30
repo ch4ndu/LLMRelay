@@ -143,6 +143,8 @@ pub(crate) struct FolderChecks {
     // recorded device/inode reserved across chat versions until it returns.
     probing: std::sync::Arc<std::sync::Mutex<HashMap<String, String>>>,
     pause: std::sync::Mutex<Option<ProbePause>>,
+    #[cfg(test)]
+    verified_pause: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 struct ProbePause {
@@ -164,6 +166,13 @@ impl FolderChecks {
             resume,
         });
         (ready, release)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_next_verified_after_scan(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, resume) = std::sync::mpsc::channel();
+        *self.verified_pause.lock().unwrap() = Some(resume);
+        release
     }
 
     pub(crate) fn stop(&self) {
@@ -203,7 +212,17 @@ impl FolderChecks {
     }
 
     pub(crate) fn verified(&self, store: &Store) -> Result<Vec<Folder>> {
-        self.scan(store).map(|(_, verified)| verified)
+        let (_, verified) = self.scan(store)?;
+        #[cfg(test)]
+        {
+            let pause = self.verified_pause.lock().unwrap().take();
+            if let Some(resume) = pause {
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .context("Waiting for the test to release the folder scan caller")?;
+            }
+        }
+        Ok(verified)
     }
 
     fn scan(&self, store: &Store) -> Result<(Vec<Folder>, Vec<Folder>)> {

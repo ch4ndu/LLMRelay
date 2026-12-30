@@ -825,6 +825,8 @@ fn chat_project_revision_is_exact_until_open_and_identity_stays_bound() -> Resul
     let (ready, release) = checks.pause_next("c");
     let desktop = || crate::server::desktop::desktop_state(&app, Ok(()));
     let snapshot = std::thread::scope(|scope| -> Result<_> {
+        // The scan can time out while its worker is still paused.
+        let release_reader = checks.pause_next_verified_after_scan();
         let response = scope.spawn(desktop);
         ready.recv_timeout(std::time::Duration::from_secs(5))?;
         let write = store.admission_connection().and_then(|db| {
@@ -841,6 +843,7 @@ fn chat_project_revision_is_exact_until_open_and_identity_stays_bound() -> Resul
         });
         release.send(())?;
         write?;
+        release_reader.send(())?;
         response.join().unwrap()
     })?;
     let row = &snapshot["chat"]["rows"][0];
