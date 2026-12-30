@@ -1,14 +1,15 @@
 use super::access::Feature;
 use super::companion::{Call, Target};
-use super::summary::{self, EFFECTIVE, TASKS};
+use super::summary::{self, Current, Reason as Wait, EFFECTIVE, TASKS};
 use super::transport::Failure;
+use crate::operations::Application;
 use crate::store::json_hash;
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[cfg(test)]
 #[path = "inbox_tests.rs"]
@@ -42,24 +43,24 @@ pub(super) fn handle(call: &Call<'_>, request: Request) -> Result<Value> {
         Failure::Invalid
     );
     call.read(|db, _, _| {
+        let start = Instant::now();
         let project = json!([call.project]).to_string();
-        let boot = call.app.service_boot_id();
-        match request {
+        let data = match request {
             Request::Count {} => {
-                let tasks = tasks(db, &project, None, boot, false)?;
+                let tasks = tasks(call.app, db, &project, None, false, start)?;
                 let episodes: Vec<_> = tasks.iter().filter_map(|t| t.episode.as_ref()).collect();
-                Ok(json!({"count":episodes.len(),"episodes":episodes}))
+                json!({"count":episodes.len(),"episodes":episodes})
             }
             Request::Tasks { offset, boundary } => {
-                let mut tasks = tasks(db, &project, None, boot, true)?;
+                let mut tasks = tasks(call.app, db, &project, None, true, start)?;
                 // Stable sorting keeps the query's task ID order for exact ties.
                 tasks.sort_by_key(|t| (t.wait, Reverse(t.priority), Reverse(t.updated)));
-                page(&tasks, offset, &boundary, false)
+                page(&tasks, offset, &boundary, false)?
             }
             Request::Check { task } => {
                 ensure!(summary::id(&task), Failure::Invalid);
-                let current = tasks(db, &project, Some(&task), boot, false)?.pop();
-                Ok(json!({"visible":current.is_some(),"episode":current.and_then(|t| t.episode)}))
+                let current = tasks(call.app, db, &project, Some(&task), false, start)?.pop();
+                json!({"visible":current.is_some(),"episode":current.and_then(|t| t.episode)})
             }
             Request::Journal {
                 filter,
@@ -73,9 +74,11 @@ pub(super) fn handle(call: &Call<'_>, request: Request) -> Result<Value> {
                         Failure::Replaced
                     );
                 }
-                journal(db, &project, filter.task(), offset, &boundary)
+                return journal(db, &project, filter.task(), offset, &boundary);
             }
-        }
+        };
+        summary::check_deadline(start)?;
+        Ok(data)
     })
 }
 
@@ -89,21 +92,6 @@ fn page<T: Serialize>(rows: &[T], offset: usize, boundary: &str, gap: bool) -> R
     let end = (offset + PAGE).min(rows.len());
     Ok(json!({"boundary":digest,"total":rows.len(),"offset":offset,
         "gap":gap,"rows":&rows[offset..end]}))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum Wait {
-    Permission,
-    Question,
-    Plan,
-    Changes,
-    Review,
-    Recovery,
-    Watch,
-    Paused,
-    Blocked,
-    Clear,
 }
 
 #[derive(Serialize)]
@@ -128,127 +116,27 @@ const REAL_ATTEMPT: &str = "x.setup_operation_id IS NULL AND x.status!='capabili
     AND NOT EXISTS(SELECT 1 FROM trip_runtime_probes probe WHERE probe.attempt_id=x.id)";
 
 fn tasks(
+    app: &Application,
     db: &Connection,
     project: &str,
     selected: Option<&str>,
-    boot: &str,
     compare: bool,
+    start: Instant,
 ) -> Result<Vec<Fact>> {
-    let start = Instant::now();
     let mut statement = db.prepare(&format!(
-        "SELECT t.id,t.title,t.lifecycle,t.attention,t.version,t.updated_at,a.id,a.phase,
-            a.status,a.updated_at,ending.phase,
-            (SELECT pr.id FROM permission_requests pr JOIN sessions s ON s.id=pr.session_id
-             JOIN role_generations g ON g.id=s.role_generation_id AND g.id=pr.role_generation_id
-             WHERE pr.project_id=t.project_id AND pr.task_id=t.id AND pr.attempt_id=a.id
-               AND g.attempt_id=a.id AND pr.service_boot_id=?3 AND {EFFECTIVE}
-               AND {} AND julianday(pr.deadline_at)>julianday('now')
-             ORDER BY pr.created_at,pr.id LIMIT 1),
-            (SELECT r.id FROM recovery_records r WHERE r.attempt_id=a.id AND r.state='attention_required'
-             ORDER BY r.created_at,r.id LIMIT 1),t.priority
-         {TASKS} ORDER BY t.id LIMIT {}",
-        crate::permissions::ACTIONABLE_REQUEST_SQL,
+        "{} ORDER BY t.id LIMIT {}",
+        summary::selection(",t.title"),
         TASK_LIMIT + 1
     ))?;
-    let mut rows = statement.query(params![project, selected, boot])?;
+    let mut rows = statement.query(params![project, selected, app.service_boot_id()])?;
     let mut facts = Vec::new();
     while let Some(row) = rows.next()? {
-        ensure!(
-            facts.len() < TASK_LIMIT && start.elapsed() < Duration::from_secs(3),
-            Failure::Busy
-        );
-        let task: String = row.get(0)?;
-        let lifecycle: String = row.get(2)?;
-        let attention: String = row.get(3)?;
-        let version: i64 = row.get(4)?;
-        let changed: String = row.get(5)?;
-        let current = summary::current_attempt(db, &task, row, 6)?;
-        let attempt = current.id;
-        let phase = current.phase.unwrap_or_default();
-        let status = current.status.unwrap_or_default();
-        let ending: Option<String> = row.get(10)?;
-        let permission: Option<String> = row.get(11)?;
-        let recovery = row
-            .get::<_, Option<String>>(12)?
-            .filter(|_| attempt.is_some());
-        ensure!(
-            summary::id(&task) && attempt.as_deref().is_none_or(summary::id),
-            Failure::Blocked
-        );
-        let mut updated = summary::millis(&changed)?;
-        if let Some(at) = row
-            .get::<_, Option<String>>(9)?
-            .filter(|_| attempt.is_some())
-        {
-            updated = updated.max(summary::millis(&at)?);
-        }
-        let completed = lifecycle == "done";
-        let ended = completed
-            || matches!(lifecycle.as_str(), "cancelled" | "ended")
-            || ending.as_deref() == Some("ended");
-        let active = lifecycle == "in_progress"
-            && ending.is_none()
-            && matches!(status.as_str(), "running" | "needs_input");
-        let mut source = None;
-        let mut since = None;
-        let wait = if ended {
-            Wait::Clear
-        } else if let Some(id) = permission.filter(|_| active) {
-            since = Some(db.query_row(
-                "SELECT created_at FROM permission_requests WHERE id=?1",
-                [&id],
-                |r| r.get::<_, String>(0),
-            )?);
-            source = Some(id);
-            Wait::Permission
-        } else if let Some(id) = recovery {
-            since = Some(db.query_row(
-                "SELECT created_at FROM recovery_records WHERE id=?1",
-                [&id],
-                |r| r.get::<_, String>(0),
-            )?);
-            source = Some(id);
-            Wait::Recovery
-        } else if let Some(id) = attempt
-            .as_deref()
-            .filter(|_| lifecycle == "in_progress" && ending.is_none())
-        {
-            let hold = db.query_row(
-                "SELECT id,created_at,json_extract(detail_json,'$.attention') FROM audit_events
-                 WHERE entity_kind='attempt' AND entity_id=?1 AND event_code='attempt.attention.changed'
-                 ORDER BY created_at DESC,rowid DESC LIMIT 1", [id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
-            ).optional()?;
-            if let Some((event, at, _)) =
-                hold.filter(|h| attention != "none" && h.2.as_ref() == Some(&attention))
-            {
-                source = Some(event);
-                since = Some(at);
-            }
-            if let Some(session) = watch(db, id)? {
-                source = Some(session);
-                since = None;
-                Wait::Watch
-            } else if active && attention == "needs_input" {
-                match crate::coordinator::current_input_hold(db, id)? {
-                    Some(hold)
-                        if hold.source.is_ok()
-                            && hold.role.as_deref() == Some("manager")
-                            && matches!(hold.kind, crate::domain::CurrentInputKind::Question) =>
-                    {
-                        source = hold.result_id.or(source);
-                        Wait::Question
-                    }
-                    _ => Wait::Blocked,
-                }
-            } else {
-                reason(&phase, &attention, &status)
-            }
-        } else if ending.is_some() {
-            Wait::Blocked
-        } else {
-            reason(&phase, &attention, &status)
-        };
+        ensure!(facts.len() < TASK_LIMIT, Failure::Busy);
+        summary::check_deadline(start)?;
+        let task: String = row.get(1)?;
+        let current = Current::read(app, db, &task, row, start)?;
+        let (wait, mut source, since) = waiting(db, &current)?;
+        let attempt = &current.attempt.id;
         let episode =
             if wait == Wait::Clear {
                 None
@@ -258,27 +146,34 @@ fn tasks(
                     "SELECT id FROM audit_events WHERE entity_kind='attempt' AND entity_id=?1
                      AND event_code IN ('attempt.phase.changed','attempt.attention.changed')
                      ORDER BY created_at DESC,rowid DESC LIMIT 1",
-                    [&attempt], |r| r.get(0),
+                    [attempt], |r| r.get(0),
                 ).optional()?;
                 }
-                Some(json_hash(&(&task, &attempt, wait, &source))?)
+                Some(json_hash(&(&task, attempt, wait, &source))?)
             };
         let (work, attempts) = if compare {
             attempt_facts(db, &task)?
         } else {
             (String::new(), 0)
         };
-        let revision = json_hash(&(version, changed, &lifecycle, attention, ending, &episode))?;
+        let revision = json_hash(&(
+            row.get::<_, i64>("version")?,
+            row.get::<_, String>(5)?,
+            &current.lifecycle,
+            current.attention,
+            current.ending,
+            &episode,
+        ))?;
         facts.push(Fact {
             key: json_hash(&task)?,
             task,
-            title: summary::title(row.get(1)?),
-            updated,
-            completed,
+            title: summary::title(row.get("title")?),
+            updated: current.updated_at,
+            completed: current.lifecycle == "done",
             attempts,
             wait,
             priority: if compare && wait != Wait::Clear {
-                Some(row.get(13)?)
+                Some(row.get("priority")?)
             } else {
                 None
             },
@@ -289,24 +184,63 @@ fn tasks(
             gap: attempts > 128,
         });
     }
+    summary::check_deadline(start)?;
     Ok(facts)
 }
 
-fn reason(phase: &str, attention: &str, status: &str) -> Wait {
-    if matches!(attention, "paused" | "pause_requested") {
-        return Wait::Paused;
+fn waiting(db: &Connection, current: &Current) -> Result<(Wait, Option<String>, Option<String>)> {
+    if current.ended() {
+        return Ok((Wait::Clear, None, None));
     }
-    match phase {
-        "awaiting_plan_approval" => Wait::Plan,
-        "awaiting_implementation_authorization" => Wait::Changes,
-        "awaiting_human_review" | "awaiting_human" => Wait::Review,
-        _ if !matches!(attention, "none" | "queued_capacity" | "run_next_requested")
-            || matches!(status, "held" | "blocked" | "needs_input" | "failed") =>
-        {
-            Wait::Blocked
+    if let Some(request) = current.permission.as_ref().filter(|_| current.active()) {
+        return Ok((
+            Wait::Permission,
+            Some(request.id.clone()),
+            Some(request.since.clone()),
+        ));
+    }
+    if let Some(recovery) = &current.recovery {
+        return Ok((
+            Wait::Recovery,
+            Some(recovery.id.clone()),
+            Some(recovery.since.clone()),
+        ));
+    }
+    let attempt = current
+        .attempt
+        .id
+        .as_deref()
+        .filter(|_| current.lifecycle == "in_progress" && current.ending.is_none());
+    if let Some(id) = attempt {
+        if let Some(session) = watch(db, id)? {
+            return Ok((Wait::Watch, Some(session), None));
         }
-        _ => Wait::Clear,
     }
+    let (wait, source) = current.hold(db)?;
+    if wait == Wait::Review && source.is_some() {
+        return Ok((wait, source, None));
+    }
+    if let Some(id) = attempt.filter(|_| current.attention != "none") {
+        let hold = db
+            .query_row(
+                "SELECT id,created_at,json_extract(detail_json,'$.attention') FROM audit_events
+             WHERE entity_kind='attempt' AND entity_id=?1 AND event_code='attempt.attention.changed'
+             ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((event, at, _)) = hold.filter(|h| h.2.as_ref() == Some(&current.attention)) {
+            return Ok((wait, source.or(Some(event)), Some(at)));
+        }
+    }
+    Ok((wait, source, None))
 }
 
 fn watch(db: &Connection, attempt: &str) -> Result<Option<String>> {
@@ -321,7 +255,7 @@ fn watch(db: &Connection, attempt: &str) -> Result<Option<String>> {
         count += 1;
         ensure!(count <= 64, Failure::Blocked);
         let session: String = row.get(0)?;
-        if crate::workflow::mobile::watch_wait(db, &session)? {
+        if crate::workflow::mobile::watch_since(db, &session)?.is_some() {
             return Ok(Some(json_hash(&(session, row.get::<_, String>(1)?))?));
         }
     }

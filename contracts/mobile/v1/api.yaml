@@ -33,7 +33,7 @@ types:
 routes:
   pair: "{offer:Secret, device:string, tailscale?:Tunnel} -> Pending"
   claim: "{exchange:Secret} -> Grant"
-  queue: "{offset:int, limit:1..50, needsOnly:boolean} -> Page"
+  queue: "{offset:int, limit:1..50, needsOnly:boolean, queueViewVersion?:1, group?:Group, priority?:signed64} -> Page"
   task: "{project:Id, task:Id} -> Detail"
   action: "Action -> Receipt"
   status: "Operation -> Receipt"
@@ -46,17 +46,54 @@ pairing: |
   invalidate enrollment. Device label max 64 bytes. Grant features are the
   intersection with supported capabilities. Require monitor for reads.
 reads:
-  Page: "{features:[Feature], projects:[Project], total:int, needsCount:int, offset:int, tasks:[Task]}"
+  Page: "{features:[Feature], projects:[Project], total:int, needsCount:int, offset:int, tasks:[Task], queueViewVersion?:1, scopedTotal?:int}"
   Project: "{project:Id, title:string, setup?:checking|mac}"
-  Task: "{project:Id, task:Id, title:string, phase:string, updatedAt:ms, attempt?:Id, progress?:string, wait?:Wait, slots:int}"
+  Task: "{project:Id, task:Id, title:string, phase:string, updatedAt:ms, attempt?:Id, progress?:string, wait?:Wait, slots:int, group?:Group, priority?:signed64, owner?:Owner, next?:Next, reviewReason?:ReviewReason, changeAt?:ms, change?:string}"
+  Group: "RUNNING | NEEDS | WAITING | DONE"
+  Owner: "USER | MAC | MANAGER | AGENT | NONE | UNKNOWN"
+  Next: "REVIEW_PERMISSION | CHECK_QUESTION | REPLY | WATCH | REVIEW_PLAN | REVIEW_RESULT | REVIEW_AGAIN | OPEN_MAC | WAIT | COMPLETE | UNKNOWN"
+  ReviewReason: "REVIEWER_EXITED | DELIVERY_FAILED"
+  signed64: "integer from -9223372036854775808 through 9223372036854775807"
   Wait: "QUESTION | PERMISSION | WATCH | BLOCKED | UNKNOWN"
-  Detail: "{summary:Task, team:[Member], manager?:Recipient, question?:Id, questionText?:string, guidance:[Message], permissions:[Permission]}"
+  Detail: "{summary:Task, team:[Member], watchRequired?:boolean, recoveryRequired?:boolean, manager?:Recipient, question?:Id, questionText?:string, guidance:[Message], permissions:[Permission]}"
   Member: "{role:string, provider:string, phase:string, updatedAt:ms}"
   Recipient: "{attempt:Id, generation:long, session:Id, taskVersion:long, binding?:64 lowercase hex digits}"
   Message: "{guidance:Id, revision:long, text:string, state:State, updatedAt:ms, editable:boolean, reason?:Reason}"
   Permission: "{target:Tool, provider:string, role:string, command:string, workspace:string, createdAt:ms}"
   Tool: "{attempt:Id, generation:long, session:Id, request:Id, requestBoot:Id, revision:long}"
   restrictions: |
+    Discover queueViewVersion 1 from an unextended queue request for the
+    current Mac, boot, connection and grant. Clear support on replacement,
+    reconnect or downgrade. Never infer support from features or Detail.
+    Only version 1 requests may include group or priority. Both filters are
+    exact and intersect. With needsOnly true, group must be absent or NEEDS.
+    Omit unused fields. Reject null, malformed and unsupported extensions.
+    Version 1 hosts always return queueViewVersion and scopedTotal together,
+    including on a legacy request. Both are absent on legacy responses.
+    scopedTotal counts visible tasks before filters. total counts matches.
+    needsCount counts unique NEEDS tasks before filters. Both counts are
+    in 0..scopedTotal. Without priority a NEEDS selection has total equal
+    to needsCount. An offset at or beyond total returns an empty task list.
+    Legacy pages require needsCount in 0..total. Reject inconsistent pages.
+    Every version 1 Queue and Detail Task includes group, priority, owner
+    and next together. A legacy Task omits all extensions. Only NEEDS has
+    a wait. reviewReason is optional on NEEDS and names a verified review
+    replacement on the Mac, including alongside another wait. next grants
+    no authority. Check current Detail targets before offering an action.
+    watchRequired is true for a current Mac Watch wait, even when a permission
+    has precedence. Absence means false. It identifies no session or command.
+    recoveryRequired is true for a current Mac recovery hold, including when
+    it is the primary wait or another wait has precedence. Absence means
+    false. It exposes no recovery content, adds no count and grants no action.
+    Show the recovery instruction once.
+    Queue uses CHECK_QUESTION for a question with Guidance. Treat any older
+    Queue REPLY the same way. Only current Detail with a verified Manager
+    and the exact actionable question may offer REPLY. An unavailable,
+    unsupported or already answered question confers no reply authority.
+    change and changeAt are both present or both absent for unknown.
+    change is a safe progress code or fixed public label. updatedAt remains
+    freshness only. Order by Group as listed, then newest changeAt first
+    with unknown last, higher priority, full project ID and full task ID.
     Optional project setup status covers the current team or work access
     check for this shared project. checking means in progress and mac means
     return to the Mac. Omit it when inactive. No setup task, role, permission,

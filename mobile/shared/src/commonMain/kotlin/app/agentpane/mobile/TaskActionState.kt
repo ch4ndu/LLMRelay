@@ -9,18 +9,22 @@ private fun Permission.matches(other: Permission) =
         provider == other.provider && role == other.role && createdAt == other.createdAt
 
 internal fun Detail.canGuide() = manager != null && when (summary.wait) {
-    Wait.QUESTION -> question != null
+    // Watch can belong to another worker while the Manager's verified question still accepts a reply.
+    Wait.QUESTION, Wait.WATCH -> question != null
     // A pending human approval can coexist with a running, eligible Manager.
     null, Wait.PERMISSION, Wait.BLOCKED -> true
-    Wait.WATCH, Wait.UNKNOWN -> false
+    Wait.UNKNOWN -> false
 }
 
 internal fun Message.canEdit() = editable && state == Delivery.QUEUED && reason == null
 
+internal fun Detail.canEdit(message: Message) =
+    canGuide() && summary.wait != Wait.WATCH && message.canEdit() && message in guidance
+
 private fun Snapshot.sameManager(current: Snapshot): Boolean {
     val before = detail ?: return false
     val after = current.detail ?: return false
-    return selection.task == current.selection.task && Feature.GUIDANCE in features &&
+    return selection == current.selection && Feature.GUIDANCE in features &&
         Feature.GUIDANCE in current.features && before.canGuide() && after.canGuide() &&
         before.manager == after.manager && before.question == after.question && before.questionText == after.questionText
 }
@@ -39,7 +43,8 @@ internal class Review(
     fun revalidate(current: Snapshot): Change? {
         val detail = current.detail ?: return null
         val task = detail.summary
-        if (original.selection.task != current.selection.task ||
+        if (original.selection != current.selection ||
+            current.selection.task != TaskInput(task.project, task.task) ||
             task.project != before.summary.project || task.task != before.summary.task ||
             task.attempt != before.summary.attempt || task.title != before.summary.title ||
             current.project(task) != original.project(before.summary) || task.wait == Wait.UNKNOWN ||
@@ -60,8 +65,7 @@ internal class Review(
             Kind.GUIDE -> if (detail.question == null) Change.Guide(manager, text) else null
             Kind.REPLY -> detail.question?.let { Change.Reply(manager, it, text) }
             Kind.EDIT, Kind.CANCEL -> {
-                if (message == null || !message.canEdit() || message !in before.guidance ||
-                    message !in detail.guidance) return null
+                if (message == null || !before.canEdit(message) || !detail.canEdit(message)) return null
                 if (kind == Kind.EDIT) Change.Edit(manager, message.guidance, message.revision, text)
                 else Change.Cancel(manager, message.guidance, message.revision)
             }
@@ -153,8 +157,8 @@ internal class TaskActionState(
             }
             is TaskIntent.Edit -> {
                 val message = intent.message
-                if (live != null && canAct() && snapshot.sameManager(live) && message.canEdit() &&
-                    message in snapshot.detail?.guidance.orEmpty() && message in live.detail?.guidance.orEmpty()) {
+                if (live != null && canAct() && snapshot.sameManager(live) &&
+                    snapshot.detail?.canEdit(message) == true && live.detail?.canEdit(message) == true) {
                     view = TaskActionView(message.text, message)
                 }
             }

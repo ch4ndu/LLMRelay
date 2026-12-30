@@ -234,6 +234,10 @@ pub(crate) enum Failure {
 pub(crate) struct Page {
     pub features: Vec<String>,
     pub projects: Vec<Project>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_view_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scoped_total: Option<u32>,
     pub total: u32,
     pub needs_count: u32,
     pub offset: u32,
@@ -263,9 +267,69 @@ pub(crate) struct Task {
     pub progress: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait: Option<Wait>,
+    #[serde(flatten)]
+    pub status: Option<TaskStatus>,
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskStatus {
+    pub group: Group,
+    pub priority: i64,
+    pub owner: Owner,
+    pub next: Next,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_reason: Option<ReviewReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum Group {
+    Running,
+    Needs,
+    Waiting,
+    Done,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum Owner {
+    User,
+    Mac,
+    Manager,
+    Agent,
+    None,
+    Unknown,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum Next {
+    ReviewPermission,
+    CheckQuestion,
+    Reply,
+    Watch,
+    ReviewPlan,
+    ReviewResult,
+    ReviewAgain,
+    OpenMac,
+    Wait,
+    Complete,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum ReviewReason {
+    ReviewerExited,
+    DeliveryFailed,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(crate) enum Wait {
     Question,
@@ -903,7 +967,9 @@ mod tests {
         assert_eq!(reply.grant.as_deref(), Some("phone"));
         assert!(reply.error.is_none());
         let page = reply.data.unwrap();
+        assert!(page.queue_view_version.is_none() && page.scoped_total.is_none());
         assert_eq!(page.tasks.len(), 1);
+        assert!(page.tasks[0].status.is_none());
         assert_eq!(page.projects[0].project, page.tasks[0].project);
         assert!(matches!(page.tasks[0].wait, Some(Wait::Unknown)));
         for (name, error) in [
@@ -916,6 +982,34 @@ mod tests {
             let reply: Reply<Page> = serde_json::from_value(samples[name].clone()).unwrap();
             assert!(reply.data.is_none());
             assert_eq!(reply.error, Some(error));
+        }
+    }
+
+    #[test]
+    fn queue_extensions_require_exact_non_null_types() {
+        use crate::mobile::summary::Queue;
+
+        let mut input = json!({"offset":0,"limit":1,"needsOnly":false});
+        let legacy: Queue = serde_json::from_value(input.clone()).unwrap();
+        assert!(legacy.queue_view_version.is_none());
+        input["queueViewVersion"] = json!(1);
+        input["group"] = json!("NEEDS");
+        input["priority"] = json!(i64::MIN);
+        let current: Queue = serde_json::from_value(input.clone()).unwrap();
+        assert!(current.group == Some(Group::Needs));
+        assert_eq!(current.priority, Some(i64::MIN));
+        for (field, value) in [
+            ("queueViewVersion", Value::Null),
+            ("queueViewVersion", json!(1.0)),
+            ("group", Value::Null),
+            ("group", json!("BLOCKED")),
+            ("group", json!({"NEEDS":null})),
+            ("priority", Value::Null),
+            ("priority", json!(u64::MAX)),
+        ] {
+            let mut invalid = input.clone();
+            invalid[field] = value;
+            assert!(serde_json::from_value::<Queue>(invalid).is_err());
         }
     }
 

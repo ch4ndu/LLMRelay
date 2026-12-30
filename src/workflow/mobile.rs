@@ -7,6 +7,7 @@ use crate::operations::Application;
 use crate::supervisor::ProcessSnapshot;
 use anyhow::{ensure, Context as _, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::Deserialize;
 use serde_json::json;
 use std::sync::RwLockReadGuard;
 
@@ -274,11 +275,15 @@ pub(crate) fn input_clear(db: &Connection, session: &str) -> Result<bool> {
     Ok(super::unaccepted_inputs(db, session)?.is_empty())
 }
 
-pub(crate) fn watch_wait(db: &Connection, session: &str) -> Result<bool> {
-    Ok(
-        super::native_prompt_presentation(db, session, None)?.is_some_and(|p| !p.dismissed)
-            || !input_clear(db, session)?,
-    )
+pub(crate) fn watch_since(db: &Connection, session: &str) -> Result<Option<i64>> {
+    let mut at = super::native_prompt_presentation(db, session, None)?
+        .filter(|prompt| !prompt.dismissed)
+        .map(|prompt| summary::millis(&prompt.observed_at))
+        .transpose()?;
+    for input in super::unaccepted_inputs(db, session)? {
+        at = at.max(Some(summary::millis(&input.since)?));
+    }
+    Ok(at)
 }
 
 pub(crate) fn progress(
@@ -286,13 +291,83 @@ pub(crate) fn progress(
     attempt: &str,
     task: &str,
 ) -> Result<Option<(String, String)>> {
-    let mut latest: Option<(String, String)> = db
+    let latest = db
         .query_row(
             super::MEANINGFUL_EVIDENCE_SQL,
             params![attempt, task],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
+    with_progress_reports(db, attempt, latest)
+}
+
+// The single-attempt progress read breaks time ties by evidence source.
+// Reduce each source before merging so the final ranking sees at most
+// one candidate per source and scoped attempt, regardless of history size.
+// SQLite may filter audit rows before joining them, so a corrupt row outside the scope must not fail.
+pub(crate) const RECORDED_PROGRESS: &str = "
+    decision_targets(attempt,kind,id) AS (
+      SELECT attempt,'task',task FROM scope
+      UNION ALL SELECT attempt,'attempt',attempt FROM scope
+    ), evidence(attempt,source,at,event,day) AS (
+      SELECT g.attempt_id,0,r.created_at,'report_'||r.outcome,MAX(julianday(r.created_at))
+        FROM role_results r JOIN role_generations g ON g.id=r.role_generation_id
+        JOIN scope c ON c.attempt=g.attempt_id
+        WHERE r.consumed_at IS NOT NULL AND r.id NOT IN (
+          SELECT entity_id FROM audit_events WHERE event_code='role_result.superseded')
+        GROUP BY g.attempt_id
+      UNION ALL
+      SELECT p.attempt_id,1,p.updated_at,'permission_'||p.state,MAX(julianday(p.updated_at))
+        FROM permission_requests p JOIN scope c ON c.attempt=p.attempt_id
+        WHERE p.state!='pending' GROUP BY p.attempt_id
+      UNION ALL
+      SELECT m.attempt_id,2,m.submitted_at,'guidance_submitted',MAX(julianday(m.submitted_at))
+        FROM guidance_messages m JOIN scope c ON c.attempt=m.attempt_id
+        WHERE m.submitted_at IS NOT NULL GROUP BY m.attempt_id
+      UNION ALL
+      SELECT m.attempt_id,3,m.acknowledged_at,'guidance_acknowledged',MAX(julianday(m.acknowledged_at))
+        FROM guidance_messages m JOIN scope c ON c.attempt=m.attempt_id
+        WHERE m.acknowledged_at IS NOT NULL GROUP BY m.attempt_id
+      UNION ALL
+      SELECT c.attempt,4,e.created_at,e.event_code,MAX(julianday(e.created_at))
+        FROM scope c JOIN audit_events e ON e.entity_kind='attempt' AND e.entity_id=c.attempt
+        WHERE e.event_code IN ('attempt.attention.changed','attempt.attention.superseded',
+          'attempt.phase.changed','task.profile.materialized_at_safe_boundary') GROUP BY c.attempt
+      UNION ALL
+      SELECT g.attempt_id,5,e.created_at,e.event_code,MAX(julianday(e.created_at))
+        FROM audit_events e JOIN sessions s ON e.entity_kind='session' AND e.entity_id=s.id
+        JOIN role_generations g ON g.id=s.role_generation_id JOIN scope c ON c.attempt=g.attempt_id
+        WHERE e.event_code IN ('provider.codex_stop_idle.reconciled','session.launch.proven_nondelivery')
+        GROUP BY g.attempt_id
+      UNION ALL
+      SELECT r.attempt_id,6,r.updated_at,'recovery_'||r.state,MAX(julianday(r.updated_at))
+        FROM recovery_records r JOIN scope c ON c.attempt=r.attempt_id
+        WHERE r.state!='attention_required' GROUP BY r.attempt_id
+      UNION ALL
+      SELECT r.attempt_id,7,r.updated_at,'review_finished',MAX(julianday(r.updated_at))
+        FROM review_requests r JOIN scope c ON c.attempt=r.attempt_id
+        WHERE r.delivery_state='finished' GROUP BY r.attempt_id
+      UNION ALL
+      SELECT s.attempt_id,8,s.created_at,'snapshot_'||s.kind,MAX(julianday(s.created_at))
+        FROM snapshots s JOIN scope c ON c.attempt=s.attempt_id GROUP BY s.attempt_id
+      UNION ALL
+      SELECT c.attempt,9,e.created_at,'your_decision',MAX(julianday(e.created_at))
+        FROM decision_targets c JOIN audit_events e ON e.entity_kind=c.kind AND e.entity_id=c.id
+        WHERE e.event_code='human.command.applied'
+          AND CASE WHEN json_valid(e.detail_json)
+            THEN COALESCE(json_extract(e.detail_json,'$.state'),'')!='guidance_queued' ELSE 0 END
+        GROUP BY c.attempt
+    ), latest AS (
+      SELECT attempt,at,event,
+        ROW_NUMBER() OVER (PARTITION BY attempt ORDER BY day DESC,source) AS position
+        FROM evidence
+    )";
+
+pub(crate) fn with_progress_reports(
+    db: &Connection,
+    attempt: &str,
+    mut latest: Option<(String, String)>,
+) -> Result<Option<(String, String)>> {
     for (at, outcome) in crate::coordinator::current_progress_reports(db, attempt)? {
         if let Some((previous, _)) = &latest {
             if summary::millis(previous)? >= summary::millis(&at)? {
@@ -302,6 +377,30 @@ pub(crate) fn progress(
         latest = Some((at, format!("report_{outcome}")));
     }
     Ok(latest)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ReviewReplacement {
+    pub failed_request_id: String,
+    pub reason: crate::domain::ReviewFailure,
+}
+
+pub(crate) fn review_replacement(
+    db: &Connection,
+    attempt: &str,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<Option<ReviewReplacement>> {
+    let view = super::progression::projection(db, attempt, bundles)?;
+    if view.is_null() {
+        return Ok(None);
+    }
+    let actions = view["actions"].as_array().context(Failure::Blocked)?;
+    actions
+        .iter()
+        .find(|item| item["action"] == "replace_reviewer")
+        .map(|item| ReviewReplacement::deserialize(&item["replacement"]))
+        .transpose()
+        .context(Failure::Blocked)
 }
 
 use crate::mobile::{access::Feature, companion::Call, receipts::Intent};

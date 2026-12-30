@@ -23,15 +23,27 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal enum class Screen(val title: String) {
-    QUEUE("Queue"), TEAM("Task and team"), NEEDS("Needs you"), MAC("Mac"),
+    QUEUE("Monitor"), TEAM("Task and team"), NEEDS("Needs you"), MAC("Mac"),
     GUIDE("Manager guidance"), TOOLS("Task permissions")
 }
 
-internal data class Selection(val needs: Boolean = false, val offset: Int = 0, val task: TaskInput? = null)
+internal data class Selection(
+    val needs: Boolean = false,
+    val offset: Int = 0,
+    val task: TaskInput? = null,
+    val filters: QueueFilters = QueueFilters(),
+)
 
-internal data class ReadTicket(val selection: Selection, val epoch: Long) {
+internal data class ReadTicket(val selection: Selection, val epoch: Long, val queueView: Boolean = false) {
     fun accepts(selection: Selection, epoch: Long, active: Boolean) =
         active && this.selection == selection && this.epoch == epoch
+
+    fun input(): QueueInput {
+        val filters = selection.filters
+        if (!filters.active) return QueueInput(selection.offset, QUEUE_LIMIT, selection.needs)
+        if (!queueView) return QueueInput(0, QUEUE_LIMIT, selection.needs)
+        return QueueInput(selection.offset, QUEUE_LIMIT, selection.needs, 1, filters.group, filters.priority)
+    }
 }
 
 private fun TimeMark.recent() = elapsedNow().inWholeSeconds < 10
@@ -78,6 +90,8 @@ internal fun PhoneState.reconciled(item: Unresolved, receipt: Receipt): PhoneSta
 }
 
 internal fun Receipt.statusLabel(confirmed: Boolean): String = when {
+    confirmed && key.kind == Kind.DECIDE && state == Delivery.DELIVERED ->
+        "Decision delivered · Command outcome unconfirmed"
     confirmed || state == Delivery.UNCERTAIN -> state.label(reason)
     key.kind == Kind.DECIDE && state == Delivery.RECORDED && guidance == null && reason == null -> state.label()
     else -> Delivery.UNKNOWN.label(reason)
@@ -131,6 +145,7 @@ internal class MobileState(private val platform: MobilePlatform) {
     private var last by mutableStateOf<Snapshot?>(null)
     private var pendingRead: ReadTicket? = null
     private var pendingWindow: AccessWindow? = null
+    private var queueViewWindow: AccessWindow? = null
     private var connected by mutableStateOf(false)
     private var route by mutableStateOf<CompanionRoute?>(null)
     private var companionIndex = 0
@@ -378,10 +393,12 @@ internal class MobileState(private val platform: MobilePlatform) {
     val epoch get() = revision
     val listScreen get() = if (selected.needs) Screen.NEEDS else Screen.QUEUE
     val offset get() = selected.offset
+    val filters get() = selected.filters
     val hasTask get() = selected.task != null
-    val canAct get() = ready && online && !busy && unresolved.none {
+    val taskActionPending get() = unresolved.any {
         it.belongsTo(phone?.pairing) && it.key.project == selected.task?.project && it.key.task == selected.task?.task
     }
+    val canAct get() = ready && online && !busy && !taskActionPending
 
     suspend fun observe() {
         // Cancel in-flight work and reload even when offline editing has paused polling.
@@ -416,6 +433,11 @@ internal class MobileState(private val platform: MobilePlatform) {
     }
 
     internal fun invalidate() {
+        queueViewWindow = null
+        invalidateView()
+    }
+
+    private fun invalidateView() {
         pendingRead = null
         response = null
         failedChecks.clear()
@@ -771,41 +793,60 @@ internal class MobileState(private val platform: MobilePlatform) {
         }
     }
 
-    internal fun beginRead() = ReadTicket(selected, revision).also {
-        pendingRead = it
+    internal fun beginRead(): ReadTicket {
+        if (connected && !online) queueViewWindow = null
         pendingWindow = platform.window
+        return ReadTicket(selected, revision, queueViewWindow == pendingWindow).also { pendingRead = it }
     }
 
     private suspend fun read(client: MobileClient, pair: Pairing) {
         if (!ready || !storageCurrent || pair !== stored.pairing) return
         val ticket = beginRead()
         val selection = ticket.selection
-        val page = client.queue(QueueInput(selection.offset, 25, selection.needs)).value()
-        currentCoroutineContext().ensureActive()
-        if (pendingRead !== ticket || !ticket.accepts(selected, revision, ready) ||
-            !storageCurrent || pair !== stored.pairing) return
-        val next = stored.withDraftProjects(page)
-        if (next != stored) {
-            save(next)
-            if (!ready || !storageCurrent || pair !== stored.pairing) return
+        fun current() = pendingRead === ticket && pendingWindow == platform.window &&
+            ticket.accepts(selected, revision, ready) && storageCurrent && pair === stored.pairing
+        suspend fun fetch(input: QueueInput): Snapshot? {
+            val page = client.queue(input).value()
+            currentCoroutineContext().ensureActive()
+            if (!current()) return null
+            val received = TimeSource.Monotonic.markNow()
+            val next = stored.withDraftProjects(page)
+            if (next != stored) {
+                save(next)
+                if (!current()) return null
+            }
+            for (project in ideaBuffers.keys - next.offlineProjects().toSet()) ideaBuffers.remove(project)
+            return Snapshot(selection, page, null, checkedFeatures(page, selection, pair), received)
         }
-        for (project in ideaBuffers.keys - next.offlineProjects().toSet()) ideaBuffers.remove(project)
-        val features = Feature.supported(page.features) intersect Feature.supported(pair.grant.features)
-        if (last?.features?.any { it !in features } == true ||
-            companionFeatures.any { it !in CompanionFeature.supported(page.features) } ||
-            selection.task != null && page.projects.none { it.project == selection.task.project }
-        ) {
+        val first = fetch(ticket.input()) ?: return
+        if (first.page.queueViewVersion == null && (ticket.queueView || selection.filters.active)) {
+            selected = selection.copy(offset = 0, filters = QueueFilters())
+            last = null
+            invalidate()
             throw Rejected(Failure.REPLACED)
         }
-        require(Feature.MONITOR in features)
+        // After reconnect the legacy read only discovers support. Never publish it under a filter.
+        val view = if (selection.filters.active && !ticket.queueView) {
+            fetch(ticket.copy(queueView = true).input()) ?: return
+        } else first
         val detail = selection.task?.let { task ->
             client.task(task).value().also {
-                require(Feature.PERMISSION in features || it.permissions.isEmpty())
-                require(Feature.GUIDANCE in features || (it.manager == null && it.guidance.isEmpty()))
+                require((it.summary.group != null) == (view.page.queueViewVersion != null))
+                require(Feature.PERMISSION in view.features || it.permissions.isEmpty())
+                require(Feature.GUIDANCE in view.features || (it.manager == null && it.guidance.isEmpty()))
             }
         }
         currentCoroutineContext().ensureActive()
-        if (storageCurrent) acceptRead(ticket, Snapshot(selection, page, detail, features))
+        if (current()) acceptRead(ticket, view.copy(detail = detail))
+    }
+
+    private fun checkedFeatures(page: Page, selection: Selection, pair: Pairing): Set<Feature> {
+        val features = Feature.supported(page.features) intersect Feature.supported(pair.grant.features)
+        if (Feature.MONITOR !in features || last?.features?.any { it !in features } == true ||
+            companionFeatures.any { it !in CompanionFeature.supported(page.features) } ||
+            selection.task != null && page.projects.none { it.project == selection.task.project }
+        ) throw Rejected(Failure.REPLACED)
+        return features
     }
 
     internal fun acceptRead(ticket: ReadTicket, result: Snapshot) {
@@ -815,10 +856,39 @@ internal class MobileState(private val platform: MobilePlatform) {
         if (connected && last?.current(selected) == false && continuingBinding(result.page) == null) invalidate()
         if (!connected && route != null) revision++
         readWindow = pendingWindow
+        queueViewWindow = pendingWindow.takeIf { result.page.queueViewVersion == 1 }
         last = result
         connected = true
         if (failedChecks.values.any { it != binding }) failedChecks.clear()
         now = nowMillis()
+    }
+
+    fun monitor(shown: Snapshot, intent: MonitorIntent) {
+        if (snapshot !== shown || !ready || !online || !storageCurrent || busy || route != null || choosing != null ||
+            Feature.MONITOR !in shown.features) return
+        val list = !hasTask && (screen == listScreen || screen == Screen.TEAM)
+        val team = hasTask && screen == Screen.TEAM && shown.detail != null
+        val page = shown.page
+        when (intent) {
+            is MonitorIntent.Filter -> if (list && page.queueViewVersion == 1 &&
+                (!selected.needs || intent.filters.group == null)) {
+                select(selected.copy(offset = 0, filters = intent.filters))
+            }
+            is MonitorIntent.Open -> {
+                val input = intent.task
+                if (list && page.tasks.any { it.project == input.project && it.task == input.task }) {
+                    show(Screen.TEAM, input)
+                }
+            }
+            MonitorIntent.Next -> if (list) page.nextOffset?.let { show(listScreen, offset = it) }
+            MonitorIntent.Previous -> if (list) page.previousOffset?.let { show(listScreen, offset = it) }
+            MonitorIntent.Guidance -> if (team) show(Screen.GUIDE)
+            MonitorIntent.Permissions -> if (team) show(Screen.TOOLS)
+        }
+    }
+
+    fun clearFilters() {
+        if (ready && !busy && !hasTask && filters.active) select(selected.copy(offset = 0, filters = QueueFilters()))
     }
 
     fun show(target: Screen, task: TaskInput? = selected.task, offset: Int = selected.offset) {
@@ -831,18 +901,23 @@ internal class MobileState(private val platform: MobilePlatform) {
         parent = null
         closeCompanion()
         val next = when (target) {
-            Screen.QUEUE, Screen.NEEDS -> Selection(target == Screen.NEEDS, offset)
+            Screen.QUEUE, Screen.NEEDS -> if (target == listScreen) selected.copy(offset = offset, task = null)
+                else Selection(target == Screen.NEEDS, offset)
             Screen.MAC -> selected.copy(task = null)
-            Screen.TEAM -> if (task == null) Selection() else selected.copy(task = task)
-            Screen.GUIDE, Screen.TOOLS -> selected.copy(task = task)
+            Screen.TEAM, Screen.GUIDE, Screen.TOOLS -> selected.copy(task = task)
         }
         screen = target
         if (next.task != selected.task) {
             notice = null
         }
+        select(next)
+    }
+
+    private fun select(next: Selection) {
         if (next != selected || !online) {
+            if (!online) queueViewWindow = null
             selected = next
-            invalidate()
+            invalidateView()
             refresh()
         }
     }

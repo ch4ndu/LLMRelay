@@ -28,6 +28,210 @@ class MobileStateTest {
     private val key = Operation("bb34e32d-a710-4d51-8114-643ebc5806a3", task.project, task.task, Kind.GUIDE)
 
     @Test
+    fun monitorFiltersFollowPagingRefreshPermissionReviewAndBack() {
+        val platform = object : MobilePlatform() {}.apply { setForeground(true) }
+        val state = MobileState(platform)
+        state.restore(PhoneState(Pairing(endpoint, host, grant)))
+        val waiting = task.copy(
+            group = QueueGroup.NEEDS, waitName = "PERMISSION", priority = -7L, owner = TaskOwner.USER,
+            next = TaskNext.REVIEW_PERMISSION, reviewReason = ReviewReason.DELIVERY_FAILED,
+        )
+        val first = page.copy(
+            total = 26, needsCount = 26, scopedTotal = 26, queueViewVersion = 1,
+            tasks = List(25) { waiting.copy(task = TaskId("item-$it")) },
+        )
+        val second = first.copy(offset = 25, tasks = listOf(waiting))
+        fun receive(page: Page, detail: Detail? = null): Snapshot {
+            val ticket = state.beginRead()
+            page.validate(ticket.input())
+            val view = Snapshot(ticket.selection, page, detail, snapshot.features)
+            state.acceptRead(ticket, view)
+            return checkNotNull(state.snapshot)
+        }
+
+        val original = receive(first)
+        val late = state.beginRead()
+        val filters = QueueFilters(QueueGroup.NEEDS, -7)
+        state.monitor(original, MonitorIntent.Filter(filters))
+        state.acceptRead(late, original)
+        assertNull(state.snapshot)
+        assertEquals(QueueInput(0, 25, false, 1, QueueGroup.NEEDS, -7), state.beginRead().input())
+        val filtered = receive(first)
+        state.monitor(original, MonitorIntent.Next)
+        assertEquals(0, state.offset)
+        state.monitor(filtered, MonitorIntent.Next)
+        assertEquals(25, state.offset)
+        val refreshed = receive(second)
+        state.monitor(refreshed, MonitorIntent.Open(TaskInput(task.project, task.task)))
+        val tool = Tool(manager.attempt, 2, manager.session, RequestId("one"), host.boot, 1)
+        val permissions = listOf(tool, tool.copy(request = RequestId("two"))).map {
+            Permission(it, "provider", "worker", "git status", "Separate working copy · .", 100)
+        }
+        val current = receive(second, detail.copy(summary = waiting, permissions = permissions, watchRequired = true))
+        assertEquals(1, current.page.tasks.size)
+        assertEquals("26 of 26 tasks · 26 need you", current.queueSummary(state.online))
+        assertEquals(permissions, current.detail?.permissions)
+        assertEquals("Open Watch on the Mac", current.detail?.additionalWatch)
+        assertEquals("The review request could not be delivered.", current.detail?.summary?.reviewReason?.explanation())
+        state.monitor(current, MonitorIntent.Permissions)
+        assertEquals(Screen.TOOLS, state.screen)
+        val editor = taskActions(state, Screen.TOOLS)
+        editor.accept(editor.view, current, TaskIntent.Decide(permissions.last(), Decision.ALLOW_ONCE))
+        val review = checkNotNull(editor.view.confirming)
+        assertEquals("git status", review.permission?.command)
+        assertEquals("Separate working copy · .", review.permission?.workspace)
+        val change = assertIs<Change.Decide>(review.revalidate(current))
+        assertEquals(permissions.last().target, change.target)
+        assertEquals(key.copy(kind = Kind.DECIDE), review.action(change, key.operation).key)
+        assertNull(review.revalidate(current.copy(selection = selection)))
+        assertNull(review.revalidate(current.copy(features = setOf(Feature.MONITOR))))
+        state.back()
+        assertEquals(Screen.TEAM, state.screen)
+        assertEquals("Open Watch on the Mac", state.snapshot?.detail?.additionalWatch)
+        val macOnly = detail.copy(summary = waiting.copy(next = TaskNext.OPEN_MAC), manager = null, watchRequired = true)
+        val held = receive(second, macOnly.copy(recoveryRequired = true))
+        assertEquals("Recovery needed · Open the task on the Mac", held.detail?.additionalRecovery)
+        val beforeRecovery = state.beginRead()
+        val recovered = receive(second, macOnly)
+        state.acceptRead(beforeRecovery, held)
+        assertEquals(recovered, state.snapshot)
+        assertNull(state.snapshot?.detail?.additionalRecovery)
+        assertEquals("Open Watch on the Mac", state.snapshot?.detail?.additionalWatch)
+        state.back()
+        assertEquals(Screen.QUEUE, state.screen)
+        assertEquals(filters, state.filters)
+        assertEquals(25, state.offset)
+        state.monitor(receive(second), MonitorIntent.Filter(QueueFilters()))
+        assertEquals(QueueInput(0, 25, false), state.beginRead().input())
+    }
+
+    @Test
+    fun onlyCurrentQuestionDetailCanOfferAReplyAcrossBackAndReload() {
+        val state = MobileState(object : MobilePlatform() {}.apply { setForeground(true) })
+        val pair = Pairing(endpoint, host, grant)
+        state.restore(PhoneState(pair))
+        val row = task.copy(
+            waitName = "QUESTION", group = QueueGroup.NEEDS, priority = 0,
+            owner = TaskOwner.USER, next = TaskNext.CHECK_QUESTION,
+        )
+        val list = page.copy(tasks = listOf(row), needsCount = 1, scopedTotal = 1, queueViewVersion = 1)
+        val listed = Snapshot(Selection(), list, null, snapshot.features)
+        state.acceptRead(state.beginRead(), listed)
+        val check = "You · Check the question or answer status"
+        assertEquals(check, list.tasks.single().nextStep(listed.features))
+        state.monitor(listed, MonitorIntent.Open(TaskInput(task.project, task.task)))
+        val answerable = detail.copy(
+            summary = row.copy(next = TaskNext.REPLY), question = QuestionId("current"),
+            questionText = "Continue?", guidance = emptyList(),
+        )
+        val opened = listed.copy(selection = selection, detail = answerable)
+        state.acceptRead(state.beginRead(), opened)
+        fun label(): String? {
+            val current = state.taskSnapshot(Screen.TEAM, state.epoch) ?: return null
+            val shown = current.detail ?: return null
+            return shown.summary.nextStep(current.features, shown, state.taskActionPending)
+        }
+        assertEquals("You · Reply to Manager", label())
+        state.monitor(opened, MonitorIntent.Guidance)
+        val guide = checkNotNull(state.taskSnapshot(Screen.GUIDE, state.epoch))
+        val reply = Review(state.epoch, guide, Kind.REPLY, "Continue")
+        assertEquals(answerable.question, assertIs<Change.Reply>(reply.revalidate(guide)).question)
+        val monitorOnly = setOf(Feature.MONITOR)
+        assertEquals("You · Check the question on the Mac", answerable.summary.nextStep(monitorOnly, answerable))
+        assertNull(reply.revalidate(guide.copy(features = monitorOnly)))
+        val watching = answerable.copy(
+            summary = row.copy(waitName = "WATCH", next = TaskNext.WATCH), watchRequired = true, guidance = listOf(message),
+        )
+        val watched = guide.copy(detail = watching)
+        assertEquals("You · Open Watch on the Mac", watching.summary.nextStep(watched.features, watching))
+        assertEquals("Reply to Manager", watching.guidanceLabel(watched.features, pending = false))
+        assertEquals("View guidance status", watching.guidanceLabel(monitorOnly, pending = false))
+        val sent = mutableListOf<Change?>()
+        val editor = TaskActionState(state.epoch, { watched }, { true }) { review, _ -> sent.add(review.revalidate(watched)) }
+        editor.accept(editor.view, watched, TaskIntent.Edit(message))
+        assertNull(editor.view.editing)
+        editor.accept(editor.view, watched, TaskIntent.Type("Continue"))
+        editor.accept(editor.view, watched, TaskIntent.Send)
+        val answer = assertIs<Change.Reply>(sent.single())
+        assertEquals(manager, answer.recipient)
+        assertEquals(watching.question, answer.question)
+        for (kind in listOf(Kind.GUIDE, Kind.EDIT, Kind.CANCEL)) {
+            assertNull(Review(state.epoch, watched, kind, "Other", message).revalidate(watched))
+        }
+        val watchOnly = watching.copy(question = null, questionText = null)
+        val watchedReply = Review(state.epoch, watched, Kind.REPLY, "Continue")
+        for (changed in listOf(
+            watchOnly, watchOnly.copy(manager = null), watching.copy(manager = manager.copy(generation = 3)),
+            watching.copy(question = QuestionId("other")),
+        )) assertNull(watchedReply.revalidate(watched.copy(detail = changed)))
+        val watchOnlyView = watched.copy(detail = watchOnly)
+        assertNull(Review(state.epoch, watchOnlyView, Kind.GUIDE, "Other").revalidate(watchOnlyView))
+        state.back()
+        assertEquals("You · Reply to Manager", label())
+        val slow = state.beginRead()
+        val answered = opened.copy(detail = detail.copy(summary = answerable.summary))
+        state.acceptRead(state.beginRead(), answered)
+        state.acceptRead(slow, opened)
+        assertEquals("You · View guidance status", label())
+        assertNull(reply.revalidate(answered))
+        state.invalidate()
+        assertNull(label())
+        val pending = Unresolved(host, grant.grant, key.copy(kind = Kind.REPLY))
+        state.restore(PhoneState(pair, listOf(pending)))
+        state.acceptRead(state.beginRead(), opened)
+        assertFalse(state.canAct)
+        assertEquals("You · View guidance status", label())
+        state.back()
+        val oldList = listed.copy(page = list.copy(tasks = listOf(answerable.summary)))
+        state.acceptRead(state.beginRead(), oldList)
+        assertEquals(check, checkNotNull(state.snapshot).page.tasks.single().nextStep(oldList.features))
+    }
+
+    @Test
+    fun needsYouWorksWithMonitorAloneAndRediscoversSupportAfterDisconnect() {
+        val platform = object : MobilePlatform() {}.apply { setForeground(true) }
+        val state = MobileState(platform)
+        val features = listOf("monitor")
+        val pair = Pairing(endpoint, host, Grant(grant.grant, grant.credential, features))
+        state.restore(PhoneState(pair))
+        state.show(Screen.NEEDS, offset = 0)
+        val blocked = task.copy(
+            waitName = "BLOCKED", group = QueueGroup.NEEDS, priority = Long.MAX_VALUE,
+            owner = TaskOwner.USER, next = TaskNext.OPEN_MAC,
+        )
+        val tasks = page.copy(features = features, tasks = listOf(blocked), needsCount = 1, queueViewVersion = 1, scopedTotal = 4)
+        val ticket = state.beginRead()
+        assertEquals(QueueInput(0, 25, true), ticket.input())
+        val shown = Snapshot(ticket.selection, tasks, null, setOf(Feature.MONITOR))
+        state.acceptRead(ticket, shown)
+        assertEquals("You · Open the task on the Mac", blocked.nextStep(shown.features))
+        state.monitor(shown, MonitorIntent.Open(TaskInput(blocked.project, blocked.task)))
+        assertEquals(Screen.TEAM, state.screen)
+        val opened = state.beginRead()
+        val readOnly = Detail(blocked, emptyList(), emptyList(), emptyList())
+        state.acceptRead(opened, shown.copy(selection = opened.selection, detail = readOnly))
+        state.back()
+        assertEquals(Screen.NEEDS, state.screen)
+        state.acceptRead(state.beginRead(), shown)
+        state.monitor(shown, MonitorIntent.Filter(QueueFilters(priority = Long.MAX_VALUE)))
+        val pending = state.beginRead()
+        assertEquals(QueueInput(0, 25, true, 1, priority = Long.MAX_VALUE), pending.input())
+        state.invalidate()
+        state.acceptRead(pending, shown.copy(selection = pending.selection))
+        assertNull(state.snapshot)
+        assertEquals(QueueInput(0, 25, true), state.beginRead().input())
+        state.restore(PhoneState(Pairing(endpoint, host.copy(boot = "new"), grant)))
+        assertFalse(state.filters.active)
+        val empty = tasks.copy(total = 0, needsCount = 0, tasks = emptyList())
+        val clear = Snapshot(Selection(), empty.copy(scopedTotal = 0), null, shown.features)
+        state.acceptRead(state.beginRead(), clear)
+        assertEquals("0 tasks · 0 need you", clear.queueSummary(state.online))
+        state.invalidate()
+        assertEquals("Task counts unconfirmed", clear.queueSummary(state.online))
+        assertEquals("Task counts unconfirmed", clear.copy(features = emptySet()).queueSummary(true))
+    }
+
+    @Test
     fun interruptedIconChangeNeedsAnExplicitRequestFromAnIdleCurrentWindow() {
         assertEquals(Accent.JADE, Accent.restored(null))
         assertEquals(Accent.JADE, Accent.restored("unknown"))
@@ -222,6 +426,7 @@ class MobileStateTest {
         }
 
         val delivered = Receipt(decision.key, Delivery.DELIVERED)
+        assertEquals("Decision delivered · Command outcome unconfirmed", delivered.statusLabel(confirmed = true))
         val other = decision.key.copy(operation = "1212ed34-a710-4d51-8114-643ebc5806a3")
         assertNull(phone.reconciled(decision, delivered.copy(key = other)))
         assertNull(phone.reconciled(decision, delivered.copy(reasonName = "REPLACED")))

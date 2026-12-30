@@ -10,6 +10,12 @@ import io.ktor.utils.io.readBuffer
 import kotlin.time.Clock
 import kotlinx.io.readByteArray
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 internal val mobilePaths = setOf(
     "/mobile/v1/pair", "/mobile/v1/claim", "/mobile/v1/queue", "/mobile/v1/task",
@@ -24,6 +30,46 @@ internal fun parseOffer(raw: String, now: Long = Clock.System.now().toEpochMilli
 internal fun Reply<*>.matchesScope(expectedHost: Identity, expectedGrant: GrantId?): Boolean {
     val unscopedFailure = error != null && grant == null && error != Failure.REVOKED
     return host == expectedHost && (grant == expectedGrant || unscopedFailure)
+}
+
+// The general reply decoder coerces unknown enum values and accepts quoted integers.
+// Neither may turn a malformed queue extension into an apparently valid older reply.
+private fun JsonObject.checkIntegers(vararg names: String) {
+    for (name in names) {
+        val number = this[name]?.jsonPrimitive ?: continue
+        require(!number.isString && number.content.toLongOrNull() != null)
+    }
+}
+
+private fun JsonObject.checkBooleans(vararg names: String) {
+    for (name in names) {
+        val flag = this[name]?.jsonPrimitive ?: continue
+        require(!flag.isString && flag.booleanOrNull != null)
+    }
+}
+
+private fun JsonObject.checkSummary() {
+    checkIntegers("priority", "changeAt")
+    this["group"]?.let { QueueGroup.valueOf(it.jsonPrimitive.content) }
+    this["owner"]?.let { TaskOwner.valueOf(it.jsonPrimitive.content) }
+    this["next"]?.let { TaskNext.valueOf(it.jsonPrimitive.content) }
+    this["reviewReason"]?.let { ReviewReason.valueOf(it.jsonPrimitive.content) }
+    this["change"]?.let { require(it.jsonPrimitive.isString) }
+}
+
+internal inline fun <reified T> decodeMonitorReply(text: String): Reply<T> {
+    val root = replyJson.parseToJsonElement(text).jsonObject
+    val data = root["data"] as? JsonObject
+    if (data != null) {
+        if (T::class == Page::class) {
+            data.checkIntegers("queueViewVersion", "scopedTotal", "total", "needsCount", "offset")
+            for (task in data.getValue("tasks").jsonArray) task.jsonObject.checkSummary()
+        } else {
+            data.getValue("summary").jsonObject.checkSummary()
+            data.checkBooleans("watchRequired", "recoveryRequired")
+        }
+    }
+    return replyJson.decodeFromJsonElement(root)
 }
 
 internal class MobileClient(
@@ -50,11 +96,7 @@ internal class MobileClient(
     suspend fun queue(input: QueueInput): Reply<Page> {
         requireFeature(Feature.MONITOR)
         return post<QueueInput, Page>("queue", input).also {
-            val page = it.data ?: return@also
-            require(page.offset == input.offset && page.tasks.size <= input.limit)
-            require(page.projects.distinctBy { p -> p.project }.size == page.projects.size)
-            require(page.tasks.distinctBy { task -> task.project to task.task }.size == page.tasks.size)
-            require(!input.needsOnly || page.tasks.all { task -> task.wait != null })
+            it.data?.validate(input)
         }
     }
 
@@ -65,6 +107,7 @@ internal class MobileClient(
             val task = detail.summary
             require(task.project == input.project && task.task == input.task)
             require(detail.guidance.distinctBy { message -> message.guidance }.size == detail.guidance.size)
+            require(detail.permissions.all { p -> p.target.requestBoot == host.boot })
             require(detail.permissions.distinctBy { p -> p.target.request }.size == detail.permissions.size)
         }
     }
@@ -109,7 +152,9 @@ internal class MobileClient(
             val limit = 256 * 1024
             val bytes = response.bodyAsChannel().readBuffer(limit.toLong() + 1).readByteArray()
             require(bytes.size <= limit)
-            val reply = replyJson.decodeFromString<Reply<O>>(bytes.decodeToString(throwOnInvalidSequence = true))
+            val text = bytes.decodeToString(throwOnInvalidSequence = true)
+            val reply = if (path == "queue" || path == "task") decodeMonitorReply<O>(text)
+                else replyJson.decodeFromString<Reply<O>>(text)
             require(reply.matchesScope(host, grant?.grant))
             require(if (reply.data != null) response.status.value == 200 else response.status.value in 400..599)
             reply

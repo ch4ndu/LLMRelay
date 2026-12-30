@@ -39,6 +39,7 @@ fn fresh_plan_hides_only_the_returned_attempt_from_current_waits() -> Result<()>
                     offset: 0,
                     limit: 1,
                     needs_only,
+                    ..Default::default()
                 },
             )
         };
@@ -76,6 +77,8 @@ fn fresh_plan_hides_only_the_returned_attempt_from_current_waits() -> Result<()>
             let page = queue(false)?;
             let task = &page["tasks"][0];
             assert_eq!(task["phase"], lifecycle);
+            assert_eq!(task["group"], "WAITING");
+            assert!(task.get("changeAt").is_none());
             assert!(task["attempt"].is_null() && task["progress"].is_null());
             assert_eq!(task["updatedAt"], summary::millis("2026-01-01T00:00:00Z")?);
             assert_eq!(queue(true)?["total"], 0);
@@ -156,6 +159,38 @@ fn scoped_waits_require_history_and_recheck_the_episode() -> Result<()> {
     let status = read(&app, &scope, check())?;
     assert_eq!(current["episodes"][0], status["episode"]);
     assert!(status["episode"].as_str().is_some_and(|s| s.len() == 64));
+    let monitor = |needs_only| {
+        summary::queue(
+            &app,
+            &scope,
+            summary::Queue {
+                limit: 5,
+                needs_only,
+                ..Default::default()
+            },
+        )
+    };
+    let page = monitor(true)?;
+    assert_eq!(page["total"], current["count"]);
+    assert_eq!(page["tasks"][0]["task"], "task");
+    let recover = |id, at| -> Result<Value> {
+        app.store.lock()?.execute(
+            "INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+             VALUES(?1,'attempt','attention_required','{}',?2,?2)",
+            params![id, at],
+        )?;
+        read(&app, &scope, count())
+    };
+    let first = recover("first", "2026-01-02T00:00:00Z")?;
+    assert_ne!(first["episodes"], current["episodes"]);
+    assert_eq!(recover("later", "2026-01-03T00:00:00Z")?, first);
+    assert_eq!(
+        monitor(true)?["tasks"][0]["changeAt"],
+        summary::millis("2026-01-03T00:00:00Z")?
+    );
+    app.store
+        .lock()?
+        .execute("UPDATE recovery_records SET state='resolved'", [])?;
     assert_eq!(
         read(&app, &scope, json!({"kind":"check","task":"other"}))?["visible"],
         false
@@ -168,6 +203,71 @@ fn scoped_waits_require_history_and_recheck_the_episode() -> Result<()> {
         json!({"visible":true,"episode":null})
     );
     assert_eq!(read(&app, &scope, count())?["count"], 0);
+    app.store.lock()?.execute_batch(
+        "UPDATE tasks SET lifecycle='ending',attention='none' WHERE id='task';
+         INSERT INTO task_ends(task_id,end_id,version,choice,phase,reason,scope_hash,review_key,updated_at)
+           VALUES('task','end',1,'keep','stopping','private','scope','key','2026-01-05T00:00:00Z');
+         INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+           SELECT 'peer',project_id,'peer','in_progress',created_at,updated_at FROM tasks WHERE id='task';
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+           VALUES('peer','peer','peer','implementation','base',1,'running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+         INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+           VALUES('peer','peer','attention_required','{}','2026-01-06T00:00:00Z','2026-01-06T00:00:00Z');",
+    )?;
+    let transition = |code, end, at| -> Result<()> {
+        app.store.lock()?.execute(
+            "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+             VALUES(?1||?2,?2,'service',?1,'task','task',json_object('end_id',?2),?3)",
+            params![code, end, at],
+        )?;
+        Ok(())
+    };
+    transition("task.end_requested", "end", "2026-01-05T00:00:00Z")?;
+    transition("task.end_held", "unrelated", "2026-01-09T00:00:00Z")?;
+    let stopping = monitor(true)?;
+    assert_eq!(stopping["tasks"][0]["task"], "peer");
+    assert_eq!(stopping["tasks"][1]["change"], "Ending requested");
+    assert_eq!(
+        stopping["tasks"][1]["changeAt"],
+        summary::millis("2026-01-05T00:00:00Z")?
+    );
+    app.store.lock()?.execute(
+        "UPDATE task_ends SET stop_started_at='2026-01-05T00:00:01Z',updated_at='2026-01-08T00:00:00Z'",
+        [],
+    )?;
+    assert_eq!(monitor(true)?, stopping);
+    app.store
+        .lock()?
+        .execute("UPDATE task_ends SET phase='held'", [])?;
+    let unmatched = monitor(true)?;
+    assert_eq!(unmatched["tasks"][1]["task"], "task");
+    assert!(unmatched["tasks"][1].get("change").is_none());
+    assert!(unmatched["tasks"][1].get("changeAt").is_none());
+    transition("task.end_held", "end", "2026-01-07T00:00:00Z")?;
+    let held = monitor(true)?;
+    assert_eq!(held["needsCount"], 2);
+    assert_eq!(held["total"], read(&app, &scope, count())?["count"]);
+    assert_eq!(held["tasks"][0]["task"], "task");
+    assert_eq!(held["tasks"][0]["next"], "OPEN_MAC");
+    assert_eq!(held["tasks"][0]["change"], "Ending needs attention");
+    assert_eq!(
+        held["tasks"][0]["changeAt"],
+        summary::millis("2026-01-07T00:00:00Z")?
+    );
+    transition("task.ended", "end", "2026-01-08T00:00:00Z")?;
+    app.store.lock()?.execute(
+        "UPDATE task_ends SET phase='ended',version=2,updated_at='2026-01-10T00:00:00Z'",
+        [],
+    )?;
+    let ended = monitor(false)?;
+    assert_eq!(ended["tasks"][1]["group"], "DONE");
+    assert_eq!(ended["tasks"][1]["change"], "Task ended");
+    assert_eq!(
+        ended["tasks"][1]["changeAt"],
+        summary::millis("2026-01-08T00:00:00Z")?
+    );
+    assert_eq!(ended["needsCount"], 1);
+    assert!(read(&app, &scope, check())?["episode"].is_null());
     assert!(serde_json::from_value::<Request>(json!({"kind":"count","task":"other"})).is_err());
     std::fs::remove_dir_all(root)?;
     Ok(())

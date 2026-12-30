@@ -175,8 +175,19 @@ internal class Reply<T>(
 }
 
 @Serializable
-internal data class QueueInput(val offset: Int, val limit: Int, val needsOnly: Boolean) {
-    init { require(offset >= 0 && limit in 1..50) }
+internal data class QueueInput(
+    val offset: Int,
+    val limit: Int,
+    val needsOnly: Boolean,
+    val queueViewVersion: Int? = null,
+    val group: QueueGroup? = null,
+    val priority: Long? = null,
+) {
+    init {
+        require(offset >= 0 && limit in 1..50)
+        require(queueViewVersion == 1 || (queueViewVersion == null && group == null && priority == null))
+        require(!needsOnly || group == null || group == QueueGroup.NEEDS)
+    }
 }
 
 @Serializable internal data class TaskInput(val project: ProjectId, val task: TaskId)
@@ -188,6 +199,12 @@ internal data class QueueInput(val offset: Int, val limit: Int, val needsOnly: B
     }
 }
 @Serializable internal enum class Wait { QUESTION, PERMISSION, WATCH, BLOCKED, UNKNOWN }
+@Serializable internal enum class QueueGroup { RUNNING, NEEDS, WAITING, DONE }
+@Serializable internal enum class TaskOwner { USER, MAC, MANAGER, AGENT, NONE, UNKNOWN }
+@Serializable internal enum class TaskNext {
+    REVIEW_PERMISSION, CHECK_QUESTION, REPLY, WATCH, REVIEW_PLAN, REVIEW_RESULT, REVIEW_AGAIN, OPEN_MAC, WAIT, COMPLETE, UNKNOWN
+}
+@Serializable internal enum class ReviewReason { REVIEWER_EXITED, DELIVERY_FAILED }
 
 @Serializable
 internal data class Task(
@@ -200,9 +217,31 @@ internal data class Task(
     val attempt: AttemptId? = null,
     val progress: String? = null,
     @SerialName("wait") private val waitName: String? = null,
+    val group: QueueGroup? = null,
+    val priority: Long? = null,
+    val owner: TaskOwner? = null,
+    val next: TaskNext? = null,
+    val reviewReason: ReviewReason? = null,
+    val changeAt: Long? = null,
+    val change: String? = null,
 ) {
     val wait: Wait? get() = waitName?.let { name -> Wait.entries.find { it.name == name } ?: Wait.UNKNOWN }
-    init { require(slots >= 0 && updatedAt >= 0) }
+    init {
+        require(slots >= 0 && updatedAt >= 0)
+        if (group == null) {
+            require(priority == null && owner == null && next == null && reviewReason == null)
+            require(changeAt == null && change == null)
+        } else {
+            require(priority != null && owner != null && next != null)
+            require((group == QueueGroup.NEEDS) == (wait != null))
+            require(reviewReason == null || group == QueueGroup.NEEDS)
+            require((changeAt == null) == (change == null))
+            if (change != null) {
+                require(requireNotNull(changeAt) >= 0 && change.isNotBlank())
+                require(change.encodeToByteArray().size <= 128 && change.none { it.isISOControl() })
+            }
+        }
+    }
 }
 
 @Serializable
@@ -213,11 +252,40 @@ internal data class Page(
     val needsCount: Int,
     val offset: Int,
     val tasks: List<Task>,
+    val queueViewVersion: Int? = null,
+    val scopedTotal: Int? = null,
 ) {
     init {
-        require(total >= tasks.size && needsCount in 0..total && offset >= 0)
+        require(total >= tasks.size && offset >= 0)
         require(projects.size <= 64 && tasks.size <= 50)
         require(tasks.all { task -> projects.any { it.project == task.project } })
+        require(projects.distinctBy { it.project }.size == projects.size)
+        require(tasks.distinctBy { it.project to it.task }.size == tasks.size)
+        if (queueViewVersion == null) {
+            require(scopedTotal == null && needsCount in 0..total && tasks.all { it.group == null })
+        } else {
+            require(queueViewVersion == 1 && scopedTotal != null && total <= scopedTotal)
+            require(needsCount in 0..scopedTotal && (scopedTotal == 0 || projects.isNotEmpty()))
+            require(tasks.all { it.group != null })
+        }
+    }
+
+    fun validate(input: QueueInput) {
+        require(offset == input.offset && tasks.size == minOf(input.limit, (total - offset).coerceAtLeast(0)))
+        require(input.queueViewVersion == null || queueViewVersion == input.queueViewVersion)
+        val waits = tasks.count { it.wait != null }
+        require(waits <= needsCount && tasks.size - waits <= (scopedTotal ?: total) - needsCount)
+        if (scopedTotal == null) {
+            require(!input.needsOnly || total == needsCount)
+            return
+        }
+        val group = if (input.needsOnly) QueueGroup.NEEDS else input.group
+        require(tasks.all { (group == null || it.group == group) && (input.priority == null || it.priority == input.priority) })
+        when (group) {
+            null -> require(input.priority != null || total == scopedTotal)
+            QueueGroup.NEEDS -> require(total <= needsCount && (input.priority != null || total == needsCount))
+            QueueGroup.RUNNING, QueueGroup.WAITING, QueueGroup.DONE -> require(total <= scopedTotal - needsCount)
+        }
     }
 }
 
@@ -303,6 +371,8 @@ internal data class Detail(
     val manager: Recipient? = null,
     val question: QuestionId? = null,
     val questionText: String? = null,
+    val watchRequired: Boolean = false,
+    val recoveryRequired: Boolean = false,
 ) {
     init {
         require(team.size <= 64 && guidance.size <= 50 && permissions.size <= 32)
@@ -312,6 +382,9 @@ internal data class Detail(
         questionText?.let(::checkText)
         require(manager == null || manager.attempt == summary.attempt)
         require(permissions.all { it.target.attempt == summary.attempt })
+        if (summary.group != null && summary.group != QueueGroup.NEEDS) {
+            require(permissions.isEmpty() && question == null && !watchRequired && !recoveryRequired)
+        }
     }
 
     override fun toString() = "Detail([private])"

@@ -17,6 +17,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
@@ -65,7 +66,7 @@ internal fun Guidance(state: MobileState, snapshot: Snapshot, detail: Detail) {
     val busy = state.busy
     SideEffect { editor.reconcile(busy) }
     val view = editor.view
-    GuidanceContent(snapshot, detail, allowed, view, state.now, state.online, state.canAct) {
+    GuidanceContent(snapshot, detail, allowed, view, state.now, state.online, state.taskActionPending, state.canAct) {
         editor.accept(view, snapshot, it)
     }
 }
@@ -78,17 +79,20 @@ private fun GuidanceContent(
     view: TaskActionView,
     now: Long,
     online: Boolean,
+    pending: Boolean,
     canAct: Boolean,
     accept: (TaskIntent) -> Unit,
 ) {
     val manager = detail.manager
     val message = view.editing
-    val available = message == null || (!view.expired && message in detail.guidance && message.canEdit())
+    val available = message == null || (!view.expired && detail.canEdit(message))
     TaskHeading(snapshot, detail.summary)
-    detail.questionText?.let {
+    if (online) detail.questionText?.let {
         Panel("Manager asks") { Text(it, style = MaterialTheme.typography.titleMedium) }
     }
-    if (allowed && manager != null && available) {
+    if (detail.question != null && (!online || pending)) {
+        Text(if (online) "Check request status before replying again." else "Refresh to check the current question.")
+    } else if (allowed && manager != null && available) {
         val kind = view.kind(detail)
         val draft = view.draft
         val valid = view.valid
@@ -133,7 +137,7 @@ private fun GuidanceContent(
         Panel(entry.state.label(entry.reason)) {
             Text(entry.text)
             Caption("Revision ${entry.revision} · ${age(entry.updatedAt, now)}")
-            if (allowed && entry.canEdit()) {
+            if (allowed && detail.canEdit(entry)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         enabled = canAct && !view.sending,
@@ -171,7 +175,7 @@ internal fun Permissions(state: MobileState, snapshot: Snapshot, detail: Detail)
     SideEffect { editor.reconcile(busy) }
     val view = editor.view
     val valid = !view.expired && state.online && view.confirming?.revalidate(snapshot) != null
-    PermissionsContent(snapshot, detail, view, valid, state.now, state.canAct) {
+    PermissionsContent(snapshot, detail, view, valid, state.now, state.online, state.canAct) {
         editor.accept(view, snapshot, it)
     }
 }
@@ -183,24 +187,34 @@ private fun PermissionsContent(
     view: TaskActionView,
     valid: Boolean,
     now: Long,
+    online: Boolean,
     canAct: Boolean,
     accept: (TaskIntent) -> Unit,
 ) {
     TaskHeading(snapshot, detail.summary)
+    if (!online) {
+        Text("Refresh to check task permissions.")
+        return
+    }
     if (Feature.PERMISSION !in snapshot.features) {
         Text("Tool decisions are off. Check Mobile access on the Mac.")
-    } else if (detail.permissions.isEmpty()) {
+        return
+    }
+    if (detail.permissions.isEmpty()) {
         Text("No actionable requests here. Check Watch on the Mac for terminal requests.")
     }
-    for (permission in detail.permissions) {
-        Panel("One tool request") {
-            Command(permission, now)
-            for (decision in Decision.entries) {
-                OutlinedButton(
-                    onClick = { accept(TaskIntent.Decide(permission, decision)) },
-                    enabled = canAct && !view.sending && detail.summary.wait != Wait.UNKNOWN,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text(decision.title()) }
+    for ((index, permission) in detail.permissions.withIndex()) {
+        key(permission.target) {
+            Panel("Request ${index + 1} · ${permission.role}") {
+                Caption("${permission.provider} · ${age(permission.createdAt, now)}")
+                Text("Check the command and workspace before confirming.")
+                for (decision in Decision.entries) {
+                    OutlinedButton(
+                        onClick = { accept(TaskIntent.Decide(permission, decision)) },
+                        enabled = canAct && !view.sending && detail.summary.wait != Wait.UNKNOWN,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Review · ${decision.title()}") }
+                }
             }
         }
     }
@@ -218,6 +232,7 @@ private fun PermissionsContent(
                     TaskHeading(snapshot, detail.summary)
                     Command(requireNotNull(review.permission), now)
                     Text("This decision applies only to this request. No rule will be saved.")
+                    Text("Check the command outcome on the Mac.")
                 } else Text("This request changed or the Mac is unavailable.")
             }
         },

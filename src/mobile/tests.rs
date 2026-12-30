@@ -1,5 +1,5 @@
 use super::access::{failure, Config, Feature, Scope};
-use super::transport::{Action, Failure};
+use super::transport::{Action, Failure, Group};
 use super::{actions, summary};
 use crate::domain::{AttachmentBinding, SessionOwner};
 use crate::operations::Application;
@@ -49,6 +49,33 @@ pub(super) fn effective(app: &Application, binding: &AttachmentBinding) -> Resul
     app.store.lock()?.execute("INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at)
         SELECT id,'task',role,config_revision,'{}',id,created_at FROM role_generations WHERE id=?1",
         [&binding.role_generation_id])?;
+    Ok(())
+}
+
+pub(super) fn native_wait(app: &Application, member: &AttachmentBinding) -> Result<()> {
+    let db = app.store.lock()?;
+    db.execute(
+        "UPDATE sessions SET native_session_id='watch-native' WHERE id=?1",
+        [&member.session_id],
+    )?;
+    for (id, name, payload) in [
+        ("watch-start", "SessionStart", json!({})),
+        (
+            "watch-prompt",
+            "Notification",
+            json!({
+                "notification_type":"permission_prompt","message":"private prompt"
+            }),
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO hook_events(id,session_id,role_generation_id,provider,event_name,native_session_id,
+               payload_json,peer_pid,peer_process_group_id,peer_start_marker,provenance_state,received_at)
+             SELECT ?1,id,role_generation_id,provider,?2,native_session_id,?3,1,1,'fixture','trusted',
+               '2026-01-05T00:00:00Z' FROM sessions WHERE id=?4",
+            params![id, name, payload.to_string(), member.session_id],
+        )?;
+    }
     Ok(())
 }
 
@@ -253,6 +280,7 @@ fn setup_projects_only_current_owner_status_and_keeps_permissions_on_mac() -> Re
                 offset: 0,
                 limit: 1,
                 needs_only: true,
+                ..Default::default()
             },
         )
     };
@@ -268,6 +296,7 @@ fn setup_projects_only_current_owner_status_and_keeps_permissions_on_mac() -> Re
                 offset: 0,
                 limit: 1,
                 needs_only: false,
+                ..Default::default()
             }
         )?["total"],
         0
@@ -303,6 +332,7 @@ fn setup_projects_only_current_owner_status_and_keeps_permissions_on_mac() -> Re
                     offset: 0,
                     limit: 1,
                     needs_only: false,
+                    ..Default::default()
                 },
             )?;
             assert_eq!(hidden["projects"], json!([]));
@@ -317,6 +347,7 @@ fn setup_projects_only_current_owner_status_and_keeps_permissions_on_mac() -> Re
                     offset: 0,
                     limit: 1,
                     needs_only: false,
+                    ..Default::default()
                 },
             )
         };
@@ -387,19 +418,41 @@ fn queue_filters_before_counts_paging_and_waits() -> Result<()> {
                 offset: 0,
                 limit: 1,
                 needs_only,
+                ..Default::default()
             },
         )
     };
     let all = page(&device, false)?;
+    assert_eq!(all["queueViewVersion"], 1);
+    assert_eq!(all["scopedTotal"], 2);
     assert_eq!(all["total"], 2);
     assert_eq!(all["needsCount"], 1);
     assert_eq!(all["tasks"][0]["task"], "task");
     assert_eq!(all["tasks"][0]["slots"], 1);
     assert_eq!(all["tasks"][0]["phase"], "paused");
+    assert_eq!(all["tasks"][0]["group"], "NEEDS");
+    assert_eq!(all["tasks"][0]["next"], "OPEN_MAC");
     assert!(all["tasks"][0].get("progress").is_none());
     assert!(!all.to_string().contains("hidden"));
     assert!(!all.to_string().contains("Private chat"));
     assert_eq!(page(&device, true)?["total"], 1);
+    for (queue_view_version, group, priority, expected) in [
+        (None, Some(Group::Needs), None, Failure::Invalid),
+        (None, None, Some(1), Failure::Invalid),
+        (Some(1), Some(Group::Done), None, Failure::Invalid),
+        (Some(2), None, None, Failure::Unsupported),
+    ] {
+        let input = summary::Queue {
+            offset: 0,
+            limit: 1,
+            needs_only: true,
+            queue_view_version,
+            group,
+            priority,
+        };
+        let result = summary::queue(&app, &device, input);
+        assert_eq!(failure(result.unwrap_err()), expected);
+    }
     for phase in [
         "awaiting_plan_approval",
         "awaiting_implementation_authorization",
@@ -1393,8 +1446,9 @@ fn structured_phone_answer_needs_the_original_turn_and_explicit_ack() -> Result<
 
 #[test]
 fn reply_requires_the_exact_unsuperseded_manager_question() -> Result<()> {
-    let (root, app, manager, _) = server_test_application();
+    let (root, app, manager, worker) = server_test_application();
     effective(&app, &manager)?;
+    effective(&app, &worker)?;
     let device = scope();
     let snapshot = || live(&manager);
     let report = |id: &str| -> Result<()> {
@@ -1423,11 +1477,61 @@ fn reply_requires_the_exact_unsuperseded_manager_question() -> Result<()> {
             db.execute("UPDATE role_results SET summary=?1 WHERE id='q'", [mixed])?;
             assert!(actions::manager(&db, "project", "task", &snapshot()?)?.is_none());
         }
-        db.execute(
-            "UPDATE role_results SET summary='Continue?' WHERE id='q'",
-            [],
-        )?;
     }
+    let detail = |live| {
+        summary::detail_with_snapshot(
+            &app,
+            &device,
+            summary::Detail {
+                project: "project".into(),
+                task: "task".into(),
+            },
+            || Ok(live),
+        )
+    };
+    let needs = || {
+        summary::queue(
+            &app,
+            &device,
+            summary::Queue {
+                limit: 1,
+                needs_only: true,
+                ..Default::default()
+            },
+        )
+    };
+    let next = || -> Result<Value> { Ok(needs()?["tasks"][0]["next"].clone()) };
+    assert_eq!(next()?, "CHECK_QUESTION");
+    let mixed = detail(snapshot()?)?;
+    assert_eq!(mixed["summary"]["next"], "OPEN_MAC");
+    assert!(mixed.get("question").is_none());
+    app.store.lock()?.execute(
+        "UPDATE role_results SET summary='Continue?' WHERE id='q'",
+        [],
+    )?;
+    assert_eq!(next()?, "CHECK_QUESTION");
+    let available = detail(snapshot()?)?;
+    assert_eq!(available["summary"]["next"], "REPLY");
+    assert_eq!(available["question"], "q");
+    let unavailable = detail(ProcessSnapshot::Unavailable)?;
+    assert_eq!(unavailable["summary"]["next"], "OPEN_MAC");
+    assert!(unavailable.get("question").is_none());
+    native_wait(&app, &worker)?;
+    let page = needs()?;
+    assert_eq!(page["needsCount"], 1);
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["tasks"][0]["wait"], "WATCH");
+    assert_eq!(page["tasks"][0]["next"], "WATCH");
+    let watching = detail(snapshot()?)?;
+    assert_eq!(watching["summary"], page["tasks"][0]);
+    assert_eq!(watching["watchRequired"], true);
+    assert_eq!(watching["manager"], recipient(&manager, 1));
+    assert_eq!(watching["question"], "q");
+    assert_eq!(watching["questionText"], "Continue?");
+    let unverified = detail(ProcessSnapshot::Unavailable)?;
+    assert_eq!(unverified["summary"]["next"], "WATCH");
+    assert!(unverified.get("manager").is_none());
+    assert!(unverified.get("question").is_none());
     let reply = |question| {
         action(
             json!({"kind":"reply","recipient":recipient(&manager,1),"question":question,"text":"Continue"}),
@@ -1452,6 +1556,15 @@ fn reply_requires_the_exact_unsuperseded_manager_question() -> Result<()> {
         app.apply_mobile(&device, &reply("newer"), &snapshot)?["state"],
         "QUEUED"
     );
+    assert_eq!(next()?, "WATCH");
+    app.store.lock()?.execute(
+        "UPDATE sessions SET status='exited' WHERE id=?1",
+        [&worker.session_id],
+    )?;
+    assert_eq!(next()?, "CHECK_QUESTION");
+    let queued = detail(snapshot()?)?;
+    assert_eq!(queued["summary"]["next"], "OPEN_MAC");
+    assert!(queued.get("question").is_none());
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -1508,13 +1621,42 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
             offset: 0,
             limit: 1,
             needs_only: true,
+            ..Default::default()
         },
     )?;
     assert_eq!(page["tasks"][0]["wait"], "PERMISSION");
+    assert_eq!(page["tasks"][0]["group"], "NEEDS");
+    assert_eq!(page["tasks"][0]["next"], "REVIEW_PERMISSION");
+    assert_eq!(page["tasks"][0]["change"], "Tool permission requested");
+    assert!(page["tasks"][0].get("command").is_none());
     assert_eq!(page["projects"][0]["setup"], "mac");
     assert_eq!(page["needsCount"], 1);
     assert_eq!(page["tasks"][0]["task"], "task");
     assert!(!page.to_string().contains("fixture"));
+    if mac_first {
+        let mut monitor = scope();
+        monitor.config.features = vec![Feature::Monitor];
+        app.store
+            .lock()?
+            .execute("UPDATE tasks SET attention='paused' WHERE id='task'", [])?;
+        let open = summary::queue(
+            &app,
+            &monitor,
+            summary::Queue {
+                limit: 5,
+                needs_only: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(open["needsCount"], 1);
+        assert_eq!(open["total"], 1);
+        assert_eq!(open["tasks"][0]["wait"], "PERMISSION");
+        assert_eq!(open["tasks"][0]["next"], "OPEN_MAC");
+        assert!(!open.to_string().contains("git status"));
+        app.store
+            .lock()?
+            .execute("UPDATE tasks SET attention='none' WHERE id='task'", [])?;
+    }
     {
         let db = app.store.lock()?;
         db.execute(
@@ -1546,6 +1688,35 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
     );
     assert!(!request.to_string().contains("/worktree"));
     assert_eq!(request["command"], "git status");
+    if mac_first {
+        effective(&app, &manager)?;
+        native_wait(&app, &manager)?;
+        let page = summary::queue(
+            &app,
+            &device,
+            summary::Queue {
+                limit: 5,
+                needs_only: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(page["needsCount"], 1);
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["tasks"][0]["wait"], "PERMISSION");
+        let detail = summary::detail_with_snapshot(
+            &app,
+            &device,
+            summary::Detail {
+                project: "project".into(),
+                task: "task".into(),
+            },
+            snapshot,
+        )?;
+        assert_eq!(detail["watchRequired"], true);
+        assert_eq!(detail["summary"]["next"], "REVIEW_PERMISSION");
+        assert_eq!(detail["permissions"], json!([request]));
+        assert!(!detail.to_string().contains("private prompt"));
+    }
     if decision == "ALLOW_ONCE" && !mac_first {
         check_large_history(&app, &device, &manager, &writer, &request)?;
     }
@@ -1830,6 +2001,7 @@ fn check_large_history(
     };
     let mut data = detail()?;
     assert_eq!(data["summary"]["task"], "task");
+    assert_eq!(data["summary"]["next"], "REVIEW_PERMISSION");
     assert_eq!(&data["permissions"][0], permission);
     assert_eq!(data["manager"]["session"], manager.session_id);
     let messages = data["guidance"].as_array().unwrap();

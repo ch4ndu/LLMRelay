@@ -189,13 +189,18 @@ private fun Shell(
             onRefresh = state::refresh,
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
-            key(endpoint, state.screen, state.offset, snapshot?.selection?.task, picker) {
+            key(endpoint, state.screen, state.offset, state.filters, snapshot?.selection?.task, picker) {
                 Column(
                     Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     state.notice?.let { Text(it, color = MaterialTheme.colorScheme.tertiary) }
+                    if (!state.online && state.filters.active && !state.hasTask && picker == null && state.screen != Screen.MAC) {
+                        TextButton(enabled = !state.busy, onClick = {
+                            if (state.epoch == epoch) state.clearFilters()
+                        }) { Text("Clear filters") }
+                    }
                     if ((state.unresolved.isNotEmpty() || state.requests.isNotEmpty()) && endpoint != null && state.screen != Screen.MAC) {
                         TextButton(onClick = { state.show(Screen.MAC) }, enabled = !state.busy) {
                             Text("Check request status · ${state.unresolved.size + state.requests.size}")
@@ -227,15 +232,13 @@ private fun Shell(
                         }
                         !state.hasTask -> {
                             if (state.screen == Screen.TEAM) Section("Select a task to see its team")
-                            CompanionLinks(state, snapshot, null, appearance?.artwork)
-                            Queue(state, snapshot)
+                            Queue(state, snapshot) { CompanionLinks(state, snapshot, null, appearance?.artwork) }
                         }
-                        detail == null -> Text("Task unavailable. Return to the queue and refresh.")
+                        detail == null -> Text("Task unavailable. Go back and refresh the list.")
                         state.screen == Screen.GUIDE -> Guidance(state, snapshot, detail)
                         state.screen == Screen.TOOLS -> Permissions(state, snapshot, detail)
-                        else -> {
+                        else -> Team(state, snapshot, detail) {
                             CompanionLinks(state, snapshot, detail.summary, appearance?.artwork)
-                            Team(state, snapshot, detail)
                         }
                     }
                 }
@@ -257,8 +260,8 @@ private fun CompanionLinks(state: MobileState, snapshot: Snapshot, task: Task?, 
     val choices = Destination.entries.filter { it.permissionsFor(target, features, true).isNotEmpty() }
     val epoch = state.epoch
     if (snapshot.page.projects.isEmpty()) {
-        if (state.error == null) Lookout(artwork)
-        Caption("No shared projects. Check Mobile access on the Mac.")
+        if (online && state.error == null) Lookout(artwork)
+        Caption(if (online) "No shared projects. Check Mobile access on the Mac." else "Shared projects unconfirmed.")
         return
     }
     if (choices.isEmpty()) {

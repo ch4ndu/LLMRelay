@@ -1,19 +1,21 @@
 use super::access::{Feature, Scope};
 use super::actions;
-use super::transport::{Failure, Page, Project, Task, Wait};
+use super::transport::{
+    Failure, Group, Next, Owner, Project, ReviewReason, Task, TaskStatus, Wait,
+};
 use crate::{operations::Application, supervisor::ProcessSnapshot, workflow};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, Row};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Queue {
-    pub offset: u32,
-    pub limit: u32,
-    pub needs_only: bool,
-}
+mod progress;
+mod queue;
+#[cfg(test)]
+mod tests;
+
+pub(super) use queue::{queue, Queue};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,8 +148,7 @@ fn setup_status(db: &Connection, project: &str, boot: &str) -> Result<Option<Str
     Ok(level.map(|value| if value == 0 { "checking" } else { "mac" }.to_owned()))
 }
 
-// The latest attempt and task sort order match the native queue. Never
-// substitute an older real attempt for a newer excluded probe.
+// Never substitute an older real attempt for a newer excluded probe.
 pub(super) const TASKS: &str = "
     FROM tasks t JOIN projects p ON p.id=t.project_id
     LEFT JOIN attempts a ON a.id=(SELECT id FROM attempts WHERE task_id=t.id
@@ -180,18 +181,100 @@ pub(crate) fn task_exists(db: &Connection, project: &str, task: &str) -> Result<
     )?)
 }
 
-fn selection() -> String {
-    format!("SELECT t.project_id,t.id,t.title,t.lifecycle,t.attention,t.updated_at,
-        a.id,a.phase,a.status,a.updated_at,ending.phase,
-        EXISTS(SELECT 1 FROM task_start_requests WHERE task_id=t.id),
-        EXISTS(SELECT 1 FROM permission_requests pr JOIN sessions s ON s.id=pr.session_id
+pub(super) fn check_deadline(start: Instant) -> Result<()> {
+    ensure!(start.elapsed() < Duration::from_secs(3), Failure::Busy);
+    Ok(())
+}
+
+// The candidate check includes retired requests and dedicated final rechecks.
+// Only the workflow projection can establish that replacement is still offered.
+pub(super) fn selection(extra: &str) -> String {
+    format!("SELECT t.project_id,t.id AS task_id,t.rowid AS task_row,t.lifecycle,t.attention,t.updated_at,
+        a.id AS attempt_id,a.phase,a.status,a.updated_at AS attempt_updated_at,ending.phase AS end_phase,
+        EXISTS(SELECT 1 FROM task_start_requests WHERE task_id=t.id) AS starting,
+        (SELECT json_array(pr.id,pr.created_at,
+            FIRST_VALUE(pr.created_at) OVER (ORDER BY julianday(pr.created_at) DESC))
+          FROM permission_requests pr JOIN sessions s ON s.id=pr.session_id
           JOIN role_generations g ON g.id=s.role_generation_id AND g.id=pr.role_generation_id
           WHERE pr.project_id=t.project_id AND pr.task_id=t.id AND pr.attempt_id=a.id
             AND g.attempt_id=a.id AND pr.service_boot_id=?3 AND {EFFECTIVE}
-            AND {} AND julianday(pr.deadline_at)>julianday('now')),
-        EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=a.id AND r.state='attention_required')
-        {TASKS} ORDER BY t.priority DESC,t.manual_order,t.created_at,t.rowid",
+            AND {} AND julianday(pr.deadline_at)>julianday('now')
+          ORDER BY pr.created_at,pr.id LIMIT 1) AS permission,
+        (SELECT json_array(r.id,r.created_at,
+            FIRST_VALUE(r.created_at) OVER (ORDER BY julianday(r.created_at) DESC))
+          FROM recovery_records r
+          WHERE r.attempt_id=a.id AND r.state='attention_required'
+          ORDER BY r.created_at,r.id LIMIT 1) AS recovery,
+        t.priority,t.version,a.rowid AS attempt_row,
+        CASE WHEN t.lifecycle='in_progress' AND ending.phase IS NULL
+          AND a.status IN ('running','needs_input') AND a.phase IN ('code_review','final_review','needs_input')
+          THEN EXISTS(SELECT 1 FROM review_requests r
+            JOIN role_generations g ON g.id=r.role_generation_id AND g.attempt_id=a.id
+              AND g.status='exited' AND g.role=CASE r.review_kind WHEN 'code' THEN 'code_reviewer'
+                WHEN 'final' THEN 'final_verifier' END
+            JOIN sessions s ON s.id=r.session_id AND s.role_generation_id=g.id
+              AND s.status='exited' AND s.provider=g.provider AND s.validation_cell IS NULL
+            WHERE r.attempt_id=a.id AND r.review_kind IN ('code','final') AND r.verdict IS NULL
+              AND r.delivery_state IN ('delivered','abandoned','failed'))
+          ELSE 0 END AS possible_replacement
+        {extra} {TASKS}",
         crate::permissions::ACTIONABLE_REQUEST_SQL)
+}
+
+// Polling and cleanup rewrite task_ends.updated_at, so only a matching transition dates the phase.
+const END_AT: &str = "
+    (SELECT CASE WHEN e.event_code=CASE ending.phase WHEN 'stopping' THEN 'task.end_requested'
+          WHEN 'held' THEN 'task.end_held' WHEN 'ended' THEN 'task.ended' END THEN e.created_at END
+      FROM audit_events e WHERE e.entity_kind='task' AND e.entity_id=ending.task_id
+        AND e.event_code IN ('task.end_requested','task.end_held','task.ended')
+        AND CASE WHEN json_valid(e.detail_json)
+          THEN json_extract(e.detail_json,'$.end_id')=ending.end_id ELSE 0 END
+      ORDER BY e.created_at DESC,e.rowid DESC LIMIT 1) AS end_at";
+
+// Without a current attempt only task decisions count. After Fresh plan, they start with that decision.
+const DECISIONS_WITHOUT_ATTEMPT: &str = "
+    unattempted(task,since) AS MATERIALIZED (
+      SELECT task_id,0 FROM monitor WHERE attempt_id IS NULL
+      UNION ALL
+      SELECT m.task_id,MAX(julianday(p.created_at))
+        FROM monitor m CROSS JOIN trip_progression_decisions p
+          ON p.task_id=m.task_id AND p.attempt_id=m.attempt_id
+        WHERE m.status='cancelled' AND m.lifecycle IN ('backlog','ready')
+          AND p.action='fresh_plan' AND p.gate='planning'
+        GROUP BY m.task_id
+    ), decided(task,at,day) AS MATERIALIZED (
+      SELECT u.task,e.created_at,MAX(julianday(e.created_at))
+        FROM unattempted u CROSS JOIN audit_events e ON e.entity_kind='task' AND e.entity_id=u.task
+        WHERE e.actor_kind='human' AND e.event_code='human.command.applied'
+          AND CASE WHEN json_valid(e.detail_json)
+            THEN COALESCE(json_extract(e.detail_json,'$.state'),'')!='guidance_queued' ELSE 0 END
+          AND julianday(e.created_at)>=u.since
+        GROUP BY u.task
+    )";
+
+fn monitor_selection() -> String {
+    let monitor = selection(&format!(",a.human_acceptance_at,t.ready_at,{END_AT}"));
+    format!(
+        "WITH monitor AS MATERIALIZED ({monitor}),
+         scope(task,attempt) AS MATERIALIZED (
+           SELECT task_id,attempt_id FROM monitor WHERE attempt_id IS NOT NULL
+         ), {}, {DECISIONS_WITHOUT_ATTEMPT},
+         possible AS (
+           SELECT DISTINCT m.attempt_id
+           FROM role_results rr JOIN role_generations g ON g.id=rr.role_generation_id
+           JOIN monitor m ON m.attempt_id=g.attempt_id
+           JOIN role_settings rs ON rs.task_id=m.task_id AND rs.role=g.role AND rs.effective_generation_id=g.id
+           WHERE rr.consumed_at IS NULL AND
+             ((m.phase IN ('planning','awaiting_plan_approval') AND g.role='manager' AND rr.outcome='plan_ready') OR
+              (m.phase='implementation' AND g.role='implementer' AND rr.outcome='candidate_ready'))
+         )
+         SELECT m.*,l.at AS recorded_at,l.event AS recorded_event,d.at AS decided_at,
+           p.attempt_id IS NOT NULL AS possible_report,(SELECT COUNT(*) FROM monitor) AS scope_size
+         FROM monitor m LEFT JOIN latest l ON l.attempt=m.attempt_id AND l.position=1
+           LEFT JOIN possible p ON p.attempt_id=m.attempt_id
+           LEFT JOIN decided d ON d.task=m.task_id",
+        workflow::mobile::RECORDED_PROGRESS
+    )
 }
 
 // Filter after latest selection so an older attempt cannot become current.
@@ -221,59 +304,277 @@ pub(super) fn current_attempt(
     Ok(current)
 }
 
-struct View {
-    task: Task,
-    team: Vec<Value>,
-    active: bool,
+#[derive(Deserialize)]
+pub(super) struct OpenWait {
+    pub id: String,
+    pub since: String,
+    latest: String,
 }
 
-fn view(db: &Connection, row: &Row<'_>) -> Result<View> {
+pub(super) struct Current {
+    pub lifecycle: String,
+    pub attention: String,
+    pub attempt: CurrentAttempt,
+    pub ending: Option<String>,
+    pub permission: Option<OpenWait>,
+    pub recovery: Option<OpenWait>,
+    review: Option<workflow::mobile::ReviewReplacement>,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum Reason {
+    Permission,
+    Question,
+    Plan,
+    Changes,
+    Review,
+    Recovery,
+    Watch,
+    Paused,
+    Blocked,
+    Clear,
+}
+
+impl Current {
+    pub(super) fn read(
+        app: &Application,
+        db: &Connection,
+        task: &str,
+        row: &Row<'_>,
+        start: Instant,
+    ) -> Result<Self> {
+        let attempt = current_attempt(db, task, row, 6)?;
+        ensure!(
+            id(task) && attempt.id.as_deref().is_none_or(id),
+            Failure::Blocked
+        );
+        let mut updated_at = millis(&row.get::<_, String>(5)?)?;
+        let mut review = None;
+        if let Some(attempt) = &attempt.id {
+            updated_at = updated_at.max(millis(&row.get::<_, String>(9)?)?);
+            if row.get::<_, bool>("possible_replacement")? {
+                check_deadline(start)?;
+                review = workflow::mobile::review_replacement(
+                    db,
+                    attempt,
+                    &app.store.compatibility_bundles,
+                )?;
+                check_deadline(start)?;
+            }
+        }
+        Ok(Self {
+            lifecycle: row.get(3)?,
+            attention: row.get(4)?,
+            ending: row.get(10)?,
+            permission: row
+                .get::<_, Option<String>>("permission")?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
+            recovery: row
+                .get::<_, Option<String>>("recovery")?
+                .filter(|_| attempt.id.is_some())
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
+            attempt,
+            review,
+            updated_at,
+        })
+    }
+
+    pub(super) fn ended(&self) -> bool {
+        matches!(self.lifecycle.as_str(), "done" | "cancelled" | "ended")
+            || self.ending.as_deref() == Some("ended")
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.ending.is_none()
+            && self.lifecycle == "in_progress"
+            && matches!(
+                self.attempt.status.as_deref(),
+                Some("running" | "needs_input")
+            )
+    }
+
+    fn phase(&self, starting: bool) -> Result<&str> {
+        Ok(if let Some(end) = &self.ending {
+            end
+        } else if starting {
+            "start_requested"
+        } else if self.ended() || self.attempt.id.is_none() || self.lifecycle != "in_progress" {
+            &self.lifecycle
+        } else if matches!(self.attention.as_str(), "paused" | "pause_requested") {
+            &self.attention
+        } else {
+            self.attempt.phase.as_deref().context(Failure::Blocked)?
+        })
+    }
+
+    pub(super) fn hold(&self, db: &Connection) -> Result<(Reason, Option<String>)> {
+        if self.ending.is_some() || self.lifecycle == "ending" {
+            return Ok((Reason::Blocked, None));
+        }
+        if self.active() && self.attention == "needs_input" {
+            let attempt = self.attempt.id.as_deref().context(Failure::Blocked)?;
+            if let Some(hold) = crate::coordinator::current_input_hold(db, attempt)? {
+                if hold.source.is_ok()
+                    && hold.role.as_deref() == Some("manager")
+                    && matches!(hold.kind, crate::domain::CurrentInputKind::Question)
+                {
+                    return Ok((Reason::Question, hold.result_id));
+                }
+            }
+        }
+        if self.recovery.is_some() {
+            return Ok((Reason::Recovery, None));
+        }
+        if let Some(review) = &self.review {
+            return Ok((Reason::Review, Some(review.failed_request_id.clone())));
+        }
+        let reason = match self.attempt.phase.as_deref() {
+            _ if matches!(self.attention.as_str(), "paused" | "pause_requested") => Reason::Paused,
+            _ if self.active() && self.attention == "needs_input" => Reason::Blocked,
+            Some("awaiting_plan_approval") => Reason::Plan,
+            Some("awaiting_implementation_authorization") => Reason::Changes,
+            Some("awaiting_human_review" | "awaiting_human") => Reason::Review,
+            _ if !matches!(
+                self.attention.as_str(),
+                "none" | "queued_capacity" | "run_next_requested"
+            ) || matches!(
+                self.attempt.status.as_deref(),
+                Some("held" | "blocked" | "needs_input" | "failed")
+            ) =>
+            {
+                Reason::Blocked
+            }
+            _ => Reason::Clear,
+        };
+        Ok((reason, None))
+    }
+
+    fn decision(
+        &self,
+        reason: Reason,
+        starting: bool,
+        running_owner: Owner,
+        scope: &Scope,
+        project: &str,
+    ) -> (Group, Option<Wait>, Owner, Next) {
+        if self.ended() {
+            return (Group::Done, None, Owner::None, Next::Complete);
+        }
+        let (wait, next) = match reason {
+            Reason::Permission if scope.allows(project, Feature::Permission) => {
+                (Wait::Permission, Next::ReviewPermission)
+            }
+            Reason::Permission => (Wait::Permission, Next::OpenMac),
+            Reason::Watch => (Wait::Watch, Next::Watch),
+            Reason::Question if scope.allows(project, Feature::Guidance) => {
+                (Wait::Question, Next::CheckQuestion)
+            }
+            Reason::Question => (Wait::Question, Next::OpenMac),
+            Reason::Review if self.review.is_some() => (Wait::Blocked, Next::ReviewAgain),
+            Reason::Plan => (Wait::Blocked, Next::ReviewPlan),
+            Reason::Review => (Wait::Blocked, Next::ReviewResult),
+            Reason::Clear => {
+                if self.active() && !starting && self.attention == "none" {
+                    return (Group::Running, None, running_owner, Next::Wait);
+                }
+                if starting
+                    || matches!(self.lifecycle.as_str(), "backlog" | "ready")
+                    || matches!(
+                        self.attention.as_str(),
+                        "queued_capacity" | "run_next_requested"
+                    )
+                {
+                    return (Group::Waiting, None, Owner::Mac, Next::Wait);
+                }
+                return (Group::Waiting, None, Owner::Unknown, Next::Unknown);
+            }
+            Reason::Changes | Reason::Recovery | Reason::Paused | Reason::Blocked => {
+                (Wait::Blocked, Next::OpenMac)
+            }
+        };
+        (Group::Needs, Some(wait), Owner::User, next)
+    }
+
+    fn review_reason(&self) -> Option<ReviewReason> {
+        use crate::domain::ReviewFailure;
+        self.review.as_ref().map(|offer| match offer.reason {
+            ReviewFailure::ReviewerExitedWithoutResult => ReviewReason::ReviewerExited,
+            ReviewFailure::DeliveryFailed => ReviewReason::DeliveryFailed,
+        })
+    }
+}
+
+struct View {
+    summary: Summary,
+    active: bool,
+    watch_required: bool,
+    recovery_required: bool,
+}
+
+// Keep the decision made in this snapshot. Only rows on the returned page
+// need to retain their display text and external identifiers.
+struct Summary {
+    task_row: i64,
+    attempt_row: Option<i64>,
+    phase: String,
+    updated_at: i64,
+    slots: u32,
+    progress: Option<String>,
+    wait: Option<Wait>,
+    status: TaskStatus,
+}
+
+impl Summary {
+    fn task(self, db: &Connection) -> Result<Task> {
+        Ok(db
+            .prepare_cached(
+                "SELECT t.project_id,t.id,t.title,a.id FROM tasks t
+             LEFT JOIN attempts a ON a.rowid=?2 AND a.task_id=t.id WHERE t.rowid=?1",
+            )?
+            .query_row(params![self.task_row, self.attempt_row], |row| {
+                Ok(Task {
+                    project: row.get(0)?,
+                    task: row.get(1)?,
+                    title: title(row.get(2)?),
+                    attempt: row.get(3)?,
+                    phase: self.phase,
+                    updated_at: self.updated_at,
+                    slots: self.slots,
+                    progress: self.progress,
+                    wait: self.wait,
+                    status: Some(self.status),
+                })
+            })?)
+    }
+}
+
+fn view(
+    app: &Application,
+    db: &Connection,
+    row: &Row<'_>,
+    scope: &Scope,
+    start: Instant,
+    mut team: Option<&mut Vec<Value>>,
+) -> Result<View> {
     let project: String = row.get(0)?;
     let task: String = row.get(1)?;
-    let lifecycle: String = row.get(3)?;
-    let attention: String = row.get(4)?;
-    let CurrentAttempt {
-        id: attempt,
-        phase: attempt_phase,
-        status,
-    } = current_attempt(db, &task, row, 6)?;
-    let ending: Option<String> = row.get(10)?;
-    let starting: bool = row.get(11)?;
-    let permission: bool = row.get(12)?;
-    let recovery = attempt.is_some() && row.get::<_, bool>(13)?;
-    let ended = matches!(lifecycle.as_str(), "done" | "cancelled" | "ended")
-        || ending.as_deref() == Some("ended");
-    let active = !ended
-        && ending.is_none()
-        && lifecycle == "in_progress"
-        && matches!(status.as_deref(), Some("running" | "needs_input"));
-    let phase = if let Some(end) = ending.as_deref() {
-        end.to_owned()
-    } else if starting {
-        "start_requested".into()
-    } else if ended || attempt.is_none() || lifecycle != "in_progress" {
-        lifecycle.clone()
-    } else if attention == "paused" || attention == "pause_requested" {
-        attention.clone()
-    } else {
-        attempt_phase.clone().context(Failure::Blocked)?
-    };
-    ensure!(
-        id(&task) && id(&project) && id(&phase) && attempt.as_deref().is_none_or(id),
-        Failure::Blocked
-    );
-    let mut updated_at = millis(&row.get::<_, String>(5)?)?;
-    if let Some(at) = row
-        .get::<_, Option<String>>(9)?
-        .filter(|_| attempt.is_some())
-    {
-        updated_at = updated_at.max(millis(&at)?);
-    }
-    let mut team = Vec::new();
-    let mut watch = false;
-    if !ended && lifecycle == "in_progress" {
-        if let Some(attempt) = &attempt {
-            let mut members = db.prepare(&format!(
+    let current = Current::read(app, db, &task, row, start)?;
+    let starting = row.get("starting")?;
+    let phase = current.phase(starting)?.to_owned();
+    ensure!(id(&project) && id(&phase), Failure::Blocked);
+    let mut updated_at = current.updated_at;
+    let mut slots = 0;
+    let mut running_owner = Owner::Unknown;
+    let mut watch_at = None;
+    if !current.ended() && current.lifecycle == "in_progress" {
+        if let Some(attempt) = &current.attempt.id {
+            let mut members = db.prepare_cached(&format!(
                 "SELECT g.role,g.provider,s.status,s.updated_at,s.id
                 FROM role_generations g JOIN sessions s ON s.role_generation_id=g.id
                 JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
@@ -281,145 +582,74 @@ fn view(db: &Connection, row: &Row<'_>) -> Result<View> {
             ))?;
             let mut rows = members.query([attempt])?;
             while let Some(member) = rows.next()? {
+                check_deadline(start)?;
                 let role: String = member.get(0)?;
                 let provider: String = member.get(1)?;
-                ensure!(
-                    team.len() < 64 && id(&role) && id(&provider),
-                    Failure::Blocked
-                );
+                ensure!(slots < 64 && id(&role) && id(&provider), Failure::Blocked);
                 let at = millis(&member.get::<_, String>(3)?)?;
                 updated_at = updated_at.max(at);
-                watch |= workflow::mobile::watch_wait(db, &member.get::<_, String>(4)?)?;
-                team.push(
-                    json!({"role":role,"provider":provider,"phase":"running","updatedAt":at}),
-                );
+                running_owner = if slots == 0 && role == "manager" {
+                    Owner::Manager
+                } else {
+                    Owner::Agent
+                };
+                if current.ending.is_none() {
+                    watch_at = watch_at.max(workflow::mobile::watch_since(
+                        db,
+                        &member.get::<_, String>(4)?,
+                    )?);
+                }
+                slots += 1;
+                if let Some(team) = &mut team {
+                    team.push(
+                        json!({"role":role,"provider":provider,"phase":"running","updatedAt":at}),
+                    );
+                }
             }
         }
     }
-    let wait = if ended {
-        None
-    } else if permission && active {
-        Some(Wait::Permission)
-    } else if watch {
-        Some(Wait::Watch)
-    } else if active && attention == "needs_input" {
-        match crate::coordinator::current_input_hold(
-            db,
-            attempt.as_deref().context(Failure::Blocked)?,
-        )? {
-            Some(hold)
-                if hold.source.is_ok()
-                    && hold.role.as_deref() == Some("manager")
-                    && matches!(hold.kind, crate::domain::CurrentInputKind::Question) =>
-            {
-                Some(Wait::Question)
-            }
-            _ => Some(Wait::Blocked),
-        }
-    } else if matches!(
-        attempt_phase.as_deref(),
-        Some(
-            "awaiting_plan_approval"
-                | "awaiting_implementation_authorization"
-                | "awaiting_human_review"
-                | "awaiting_human"
-        )
-    ) || !matches!(
-        attention.as_str(),
-        "none" | "queued_capacity" | "run_next_requested"
-    ) || recovery
-        || ending.is_some()
-        || matches!(
-            status.as_deref(),
-            Some("held" | "blocked" | "needs_input" | "failed")
-        )
-    {
-        Some(Wait::Blocked)
+    let reason = if current.ended() {
+        Reason::Clear
+    } else if current.permission.is_some() && current.active() {
+        Reason::Permission
+    } else if watch_at.is_some() {
+        Reason::Watch
     } else {
-        None
+        current.hold(db)?.0
+    };
+    let (group, wait, owner, next) =
+        current.decision(reason, starting, running_owner, scope, &project);
+    let evidence = progress::read(db, row, &current, watch_at, start)?;
+    if let Some(at) = evidence.progress_at {
+        updated_at = updated_at.max(at);
+    }
+    let (change_at, change) = evidence.change.unzip();
+    let status = TaskStatus {
+        group,
+        priority: row.get("priority")?,
+        owner,
+        next,
+        review_reason: current.review_reason(),
+        change_at,
+        change,
     };
     Ok(View {
-        task: Task {
-            project,
-            task,
-            title: title(row.get(2)?),
+        active: current.active(),
+        watch_required: watch_at.is_some(),
+        recovery_required: !current.ended() && current.recovery.is_some(),
+        summary: Summary {
+            task_row: row.get("task_row")?,
+            attempt_row: row
+                .get::<_, Option<i64>>("attempt_row")?
+                .filter(|_| current.attempt.id.is_some()),
             phase,
             updated_at,
-            slots: team.len() as u32,
-            attempt,
-            progress: None,
+            slots,
+            progress: evidence.progress,
             wait,
+            status,
         },
-        team,
-        active,
     })
-}
-
-fn progress(db: &Connection, task: &mut Task) -> Result<()> {
-    if let Some(attempt) = &task.attempt {
-        if let Some((at, event)) = workflow::mobile::progress(db, attempt, &task.task)? {
-            task.updated_at = task.updated_at.max(millis(&at)?);
-            if id(&event)
-                && event
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
-            {
-                task.progress = Some(event);
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn queue(app: &Application, scope: &Scope, query: Queue) -> Result<Value> {
-    drop(scope.authorize()?);
-    ensure!((1..=50).contains(&query.limit), Failure::Invalid);
-    ensure!(
-        scope.config.features.contains(&Feature::Monitor),
-        Failure::Unauthorized
-    );
-    let mut connection = app.store.lock()?;
-    let db = connection.transaction()?;
-    let mut projects = projects(&db, Some(&scope.config.projects))?;
-    for project in &mut projects {
-        project.setup = setup_status(&db, &project.project, app.service_boot_id())?;
-    }
-    let mut statement = db.prepare(&selection())?;
-    let mut rows = statement.query(params![
-        serde_json::to_string(&scope.config.projects)?,
-        Option::<String>::None,
-        app.service_boot_id()
-    ])?;
-    let mut total = 0_u32;
-    let mut needs_count = 0_u32;
-    let started = std::time::Instant::now();
-    let mut tasks = Vec::new();
-    while let Some(row) = rows.next()? {
-        ensure!(
-            started.elapsed() < std::time::Duration::from_secs(3),
-            Failure::Busy
-        );
-        let mut item = view(&db, row)?.task;
-        if item.wait.is_some() {
-            needs_count = needs_count.checked_add(1).context(Failure::Blocked)?;
-        } else if query.needs_only {
-            continue;
-        }
-        if total >= query.offset && tasks.len() < query.limit as usize {
-            progress(&db, &mut item)?;
-            tasks.push(item);
-        }
-        total = total.checked_add(1).context(Failure::Blocked)?;
-    }
-    let features = serde_json::from_value(serde_json::to_value(&scope.config.features)?)?;
-    Ok(serde_json::to_value(Page {
-        features,
-        projects,
-        total,
-        needs_count,
-        offset: query.offset,
-        tasks,
-    })?)
 }
 
 pub(super) fn detail(app: &Application, scope: &Scope, query: Detail) -> Result<Value> {
@@ -455,19 +685,29 @@ fn read_detail(
     let mut connection = app.store.lock()?;
     let db = connection.transaction()?;
     crate::store::require_current_schema(&db)?;
-    let mut statement = db.prepare(&selection())?;
+    let start = Instant::now();
+    let mut statement = db.prepare(&monitor_selection())?;
     let mut rows = statement.query(params![
         json!([query.project]).to_string(),
         query.task,
         app.service_boot_id()
     ])?;
-    let mut item = view(&db, rows.next()?.context(Failure::Replaced)?)?;
-    progress(&db, &mut item.task)?;
-    let mut data = json!({"summary":item.task,"team":item.team,"guidance":[],"permissions":[]});
+    let row = rows.next()?.context(Failure::Replaced)?;
+    check_deadline(start)?;
+    let mut team = Vec::new();
+    let mut item = view(app, &db, row, scope, start, Some(&mut team))?;
+    let mut data = json!({"team":team,"guidance":[],"permissions":[]});
+    if item.watch_required {
+        data["watchRequired"] = json!(true);
+    }
+    if item.recovery_required {
+        data["recoveryRequired"] = json!(true);
+    }
     let writable = item.active
         && !workflow::start::restore_held(&db)?
         && matches!(live, ProcessSnapshot::Read(_));
     let mut messages = Vec::new();
+    let mut can_reply = false;
     if scope.allows(&query.project, Feature::Guidance) {
         let manager = if writable {
             actions::manager(&db, &query.project, &query.task, &live)?
@@ -477,23 +717,41 @@ fn read_detail(
         if let Some(target) = &manager {
             data["manager"] = json!(target.recipient);
             if let Some((question, body)) = &target.question {
+                can_reply = true;
                 data["question"] = json!(question);
                 data["questionText"] = json!(body);
             }
         }
-        if item.task.attempt.is_some() {
+        if item.summary.attempt_row.is_some() {
             messages =
                 actions::messages(&db, scope, &query.project, &query.task, manager.as_ref())?;
         }
     }
+    let mut can_decide = false;
     if writable && scope.allows(&query.project, Feature::Permission) {
-        data["permissions"] = json!(actions::permissions(
+        let permissions = actions::permissions(
             &db,
             &query.project,
             &query.task,
             app.service_boot_id(),
-            &live
-        )?);
+            &live,
+        )?;
+        can_decide = !permissions.is_empty();
+        data["permissions"] = json!(permissions);
     }
+    let status = &mut item.summary.status;
+    match status.next {
+        Next::CheckQuestion => {
+            status.next = if can_reply {
+                Next::Reply
+            } else {
+                Next::OpenMac
+            }
+        }
+        Next::ReviewPermission if !can_decide => status.next = Next::OpenMac,
+        _ => (),
+    }
+    data["summary"] = json!(item.summary.task(&db)?);
+    check_deadline(start)?;
     Ok((data, messages))
 }

@@ -53,7 +53,7 @@ internal enum class InboxWait(val label: String) {
     QUESTION("Manager question"),
     PLAN("Plan approval needed"),
     CHANGES("File changes need approval"),
-    REVIEW("Human review needed"),
+    REVIEW("Check the review on the Mac"),
     RECOVERY("Recovery needed"),
     WATCH("Open Watch on the Mac"),
     PAUSED("Pause requested or active"),

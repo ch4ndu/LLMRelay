@@ -104,10 +104,11 @@ private fun LazyListScope.taskList(
     val tasks = inbox.tasks
     val away = inbox.tab == InboxTab.AWAY
     item("summary") {
-        Panel(if (away) "While away" else "Current requests") {
+        Panel(if (away) "While away" else "Project requests") {
             if (tasks != null) {
                 val feed = tasks.feed
-                Caption("Last checked ${timestamp(tasks.checked)} · ${feed.rows.size} of ${feed.total} tasks")
+                Caption("Last checked ${timestamp(tasks.checked)}")
+                Caption("Checked ${feed.rows.size} of ${feed.total} project tasks")
                 if (away) {
                     when {
                         marker != null -> {
@@ -132,7 +133,10 @@ private fun LazyListScope.taskList(
                     if (tasks.reviewable) {
                         Button(enabled = ready, onClick = { send(InboxIntent.Review) }) { Text("Mark reviewed") }
                     } else Caption("Load all tasks before marking reviewed.")
-                } else Caption("Requests can change. Open a task to check it before deciding.")
+                } else {
+                    if (!tasks.reviewable) Caption("The check is incomplete. Other tasks may need you.")
+                    Caption("Open a task to check its current requests before deciding.")
+                }
             }
             OutlinedButton(enabled = ready, onClick = { send(InboxIntent.Refresh) }) { Text("Refresh inbox") }
             inbox.notice?.let { Text(it) }
@@ -141,8 +145,8 @@ private fun LazyListScope.taskList(
     if (tasks == null) return
     val feed = tasks.feed
     val rows = if (away) feed.rows else tasks.requests
-    if (rows.isEmpty() && feed.complete) item("empty") {
-        Caption(if (away) "No visible tasks in this project." else "No tasks need attention.")
+    if (rows.isEmpty() && tasks.reviewable) item("empty") {
+        Caption(if (away) "No visible tasks at last check." else "No requests at last check.")
     }
     items(rows, key = { "task-${it.key}" }, contentType = { "task" }) { fact ->
         Panel(fact.title) {
@@ -176,7 +180,7 @@ private fun LazyListScope.history(inbox: InboxView, ready: Boolean, send: (Inbox
     val feed = inbox.journal
     item("history") {
         Panel(inbox.filter?.title ?: "Project history") {
-            Caption("Newest first. Earlier events may lack a task link. Private details stay on the Mac.")
+            Caption("Past events, newest first. Open the current task to check what it needs now.")
             if (feed?.gap == true) Caption("Only the latest 2,000 events are available.")
             if (inbox.filter != null) {
                 TextButton(enabled = ready, onClick = { send(InboxIntent.Select(InboxTab.HISTORY)) }) { Text("All project history") }
