@@ -847,7 +847,6 @@ impl Application {
                     reserved_workspace.verify_isolated_checkout(&destination, &identity)?;
                 }
             }
-            let workspace_elapsed = workspace_started.elapsed();
             let workspace_changed = transaction.execute(
             "UPDATE workspaces SET state='ready',updated_at=?1 WHERE attempt_id=?2 AND id=?3 AND state='reserved'",
             params![finished, attempt_id, reserved_workspace.workspace],
@@ -911,6 +910,7 @@ impl Application {
                 "UPDATE tasks SET attention='none',updated_at=?1 WHERE id=?2",
                 params![finished, task],
             )?;
+            let workspace_elapsed = workspace_started.elapsed();
             crate::ledger::publish_workspace_lessons(
                 &transaction,
                 attempt_id,

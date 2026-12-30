@@ -594,7 +594,6 @@ impl Scheduler {
                 && !task_access::dispatch_allowed_in(&transaction, &plan.attempt_id)?)
             || start::workspace_held(&transaction, &plan.attempt_id, &plan.workspace_id)?;
         successor::publish(&transaction, &plan.attempt_id, &plan.workspace_id, replay)?;
-        let workspace_elapsed = workspace_started.elapsed();
         let workspace_changed = transaction.execute(
             "UPDATE workspaces SET state='ready',updated_at=?1 WHERE id=?2 AND attempt_id=?3 AND state='reserved'",
             params![now, plan.workspace_id, plan.attempt_id],
@@ -623,6 +622,7 @@ impl Scheduler {
                 bail!("held task changed before atomic workspace publication")
             }
         }
+        let workspace_elapsed = workspace_started.elapsed();
         crate::ledger::publish_workspace_lessons(
             &transaction,
             &plan.attempt_id,
@@ -2450,7 +2450,6 @@ fn promote_workspace_reservation_in(
         || !task_access::dispatch_allowed_in(transaction, attempt_id)?
         || start::workspace_held(transaction, attempt_id, workspace_id)?;
     successor::publish(transaction, attempt_id, workspace_id, prepared.replay)?;
-    let workspace_elapsed = workspace_started.elapsed();
     let workspace_changed = transaction.execute(
         "UPDATE workspaces SET state='ready',updated_at=?1 WHERE id=?2 AND attempt_id=?3
            AND (state IN ('reserved','unknown','recovery_required')
@@ -2490,6 +2489,7 @@ fn promote_workspace_reservation_in(
            AND json_extract(detail_json,'$.workspace_id')=?3",
         params![now, attempt_id, workspace_id],
     )?;
+    let workspace_elapsed = workspace_started.elapsed();
     crate::ledger::publish_workspace_lessons(
         transaction,
         attempt_id,

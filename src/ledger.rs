@@ -1694,7 +1694,7 @@ fn current_candidate(
     Ok((item.reference(reference.root_id)? == *reference).then_some(item))
 }
 
-// Charge preparation and publication to one budget, excluding workspace validation.
+// Optional lesson preparation and publication share 100 ms, excluding required workspace validation and transition writes.
 pub(crate) fn publish_workspace_lessons(
     tx: &rusqlite::Transaction<'_>,
     attempt: &str,
