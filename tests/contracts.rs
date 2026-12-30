@@ -32261,6 +32261,45 @@ fn manager_controls_refuse_unsettled_failed_main_verification() {
             payload: serde_json::json!({"settings_revision":1}),
         })
     };
+    let version_and_controls = || {
+        fixture.scalar::<String>(&format!(
+            "SELECT version||':'||(SELECT COUNT(*) FROM controls)||':'||
+               (SELECT state||':'||payload_json||':'||updated_at FROM controls WHERE id='failed-main-history')
+             FROM tasks WHERE id='{task}'"
+        ))
+    };
+    let before_stale_target = version_and_controls();
+    let stale_target_error =
+        control("refuse-stale-target", "change_manager_safe_boundary").unwrap_err();
+    for expected in [
+        "Review target changes before starting more work.",
+        "Check the registered project and both local branches.",
+    ] {
+        assert!(
+            format!("{stale_target_error:#}").contains(expected),
+            "{stale_target_error:#}"
+        );
+    }
+    assert_eq!(version_and_controls(), before_stale_target);
+    fixture.assert_scalar::<i64>(
+        "SELECT COUNT(*) FROM operation_receipts WHERE operation_id='refuse-stale-target'",
+        0,
+    );
+    // The target guard orders attempts by rowid, so history inserted late must
+    // also sort before the manager's attempt.
+    fixture.execute(
+        "UPDATE attempts SET rowid=(SELECT MIN(rowid)-1 FROM attempts) WHERE id='other-attempt'",
+        [],
+    );
+    fixture.assert_scalar::<bool>(
+        &format!(
+            "SELECT other.rowid<real.rowid AND other.created_at<real.created_at
+             FROM attempts other JOIN attempts real ON real.id='{}'
+             WHERE other.id='other-attempt'",
+            manager.attempt_id
+        ),
+        true,
+    );
     for manager_stopped in [false, true] {
         if manager_stopped {
             assert_eq!(
@@ -34342,28 +34381,27 @@ fn claude_idle_setup_first_turn_uses_provider_neutral_completion_gate() {
         "SELECT resume_count FROM sessions WHERE id=(SELECT id FROM sessions LIMIT 1)",
         0,
     );
-    let current_pid = std::process::id();
-    let current_pgid = unsafe { libc::getpgid(current_pid as libc::pid_t) };
-    let current_start = String::from_utf8(
-        Command::new("/bin/ps")
-            .args(["-o", "lstart=", "-p", &current_pid.to_string()])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_owned();
-    let live_process = serde_json::to_string(&ProcessIdentity {
-        pid: current_pid,
-        process_group_id: current_pgid,
-        native_start_marker: current_start.clone(),
-        observed_started_at: "2026-01-01T00:00:00Z".into(),
+    // Bound only after the Stop claim, so no stop request can reach the test's own group.
+    let current = current_test_process_identity();
+    let live_process = serde_json::to_string(&current).unwrap();
+    let anchor = serde_json::to_string(&ProcessGenerationAnchor {
+        pid: current.pid,
+        process_group_id: current.process_group_id,
+        native_start_marker: current.native_start_marker.clone(),
+        boot_identity: agentpane::supervisor::system_boot_identity().unwrap(),
     })
     .unwrap();
     fixture.execute(
-        "UPDATE sessions SET process_identity_json=?1 WHERE id=?2",
-        params![live_process, context.session_id],
+        "UPDATE sessions SET process_identity_json=?1,recovery_root_pid=?2,
+           recovery_process_group_id=?3,recovery_anchor_json=?4,
+           launch_boot_identity=json_extract(?4,'$.boot_identity') WHERE id=?5",
+        params![
+            live_process,
+            current.pid,
+            current.process_group_id,
+            anchor,
+            context.session_id
+        ],
     );
     fixture.execute(
         "UPDATE audit_events SET detail_json=json_set(detail_json,'$.process_identity_json',?1)
@@ -34375,9 +34413,9 @@ fn claude_idle_setup_first_turn_uses_provider_neutral_completion_gate() {
          VALUES(?1,?2,?3,?4,1,'2026-01-01T00:00:00Z')",
         params![
             context.session_id,
-            current_pid,
-            current_start,
-            current_pgid
+            current.pid,
+            current.native_start_marker,
+            current.process_group_id
         ],
     );
     fixture.execute_batch(
@@ -58909,8 +58947,21 @@ args = ["--unicode"]
         "UPDATE role_generations SET status='exited' WHERE id=?1",
         params![proof_generation],
     );
-    let refreshed_attempt_error = fixture.reserve_error(&implementer_context, &prepared.config);
-    assert!(refreshed_attempt_error.contains("runtime-scoped"));
+    let stale_permit_effects = || {
+        fixture.scalar::<String>(&format!(
+            "SELECT (SELECT COUNT(*) FROM sessions)||':'||(SELECT COUNT(*) FROM role_generations)
+                    ||':'||(SELECT COUNT(*) FROM role_credentials)
+                    ||':'||(SELECT state FROM launch_permits WHERE id='{}')",
+            implementer_context.permit_id
+        ))
+    };
+    let before_stale_permit = stale_permit_effects();
+    let stale_target_error = fixture.reserve_error(&implementer_context, &prepared.config);
+    assert!(
+        stale_target_error.contains("Review target changes before starting more work"),
+        "{stale_target_error}"
+    );
+    assert_eq!(stale_permit_effects(), before_stale_permit);
     assert_eq!(
         fixture
             .connection()
@@ -58921,6 +58972,95 @@ args = ["--unicode"]
             )
             .unwrap(),
         0
+    );
+
+    // The rejected resume above bars a new permit there, so the runtime-scope
+    // denial needs a task whose permit is current when its proof drifts.
+    let scoped = Fixture::new("c8-runtime-scope-admission");
+    let (scoped_project, _, scoped_plan) =
+        new_task(&scoped, "c8-runtime-scope", "c8-runtime-scope-task");
+    authorize_ordinary_implementation(&scoped, &scoped_plan);
+    let scoped_context = scoped
+        .store
+        .role_launch_context(&scoped_plan.attempt_id, RoleKind::Implementer)
+        .unwrap();
+    let scoped_launch = prepared_launch(
+        &scoped,
+        &scoped_context,
+        RoleKind::Implementer,
+        "runtime-scoped admission",
+    );
+    let scoped_key = providers::capability_key(&scoped_launch).unwrap();
+    let read_scoped_proof = || -> serde_json::Value {
+        serde_json::from_str(&scoped.scalar::<String>(&format!(
+            "SELECT proof_json FROM capabilities
+             WHERE provider='codex' AND role='implementer' AND config_hash='{scoped_key}'"
+        )))
+        .unwrap()
+    };
+    let write_scoped_proof = |proof: &serde_json::Value| {
+        scoped.execute(
+            "UPDATE capabilities SET proof_json=?1
+             WHERE provider='codex' AND role='implementer' AND config_hash=?2",
+            params![proof.to_string(), scoped_key],
+        );
+    };
+    let current_proof = read_scoped_proof();
+    // Admission reads the singular scope as well as the list, so both must drift.
+    let mut scope_paths = vec!["/runtime_scope".to_owned()];
+    let listed_scopes = current_proof["runtime_scopes"].as_array().unwrap().len();
+    assert!(listed_scopes > 0, "{current_proof}");
+    for index in 0..listed_scopes {
+        scope_paths.push(format!("/runtime_scopes/{index}"));
+    }
+    let mut drifted_proof = current_proof.clone();
+    for scope_path in &scope_paths {
+        let scope = drifted_proof.pointer_mut(scope_path).unwrap();
+        assert_eq!(scope["project_id"], scoped_project);
+        let profile = scope.pointer_mut("/profiles/0").unwrap();
+        assert_eq!(profile["role"], "implementer");
+        assert_eq!(profile["capability_key"], scoped_key);
+        let adapter_hash = profile.get_mut("adapter_hash").unwrap();
+        assert!(adapter_hash.is_string(), "{scope_path}");
+        assert_ne!(*adapter_hash, "drifted-adapter-hash");
+        *adapter_hash = "drifted-adapter-hash".into();
+    }
+    scoped
+        .store
+        .require_supported_capability(&scoped_launch)
+        .unwrap();
+    write_scoped_proof(&drifted_proof);
+    assert_eq!(read_scoped_proof(), drifted_proof);
+    scoped
+        .store
+        .require_supported_capability(&scoped_launch)
+        .unwrap();
+    let runtime_scope_error = scoped.reserve_error(&scoped_context, &scoped_launch);
+    assert!(
+        runtime_scope_error.contains("runtime-scoped"),
+        "{runtime_scope_error}"
+    );
+    scoped.assert_scalar::<i64>(
+        &format!(
+            "SELECT COUNT(*) FROM role_generations WHERE attempt_id='{}'",
+            scoped_plan.attempt_id
+        ),
+        0,
+    );
+    scoped.assert_scalar::<i64>(
+        &format!(
+            "SELECT COUNT(*) FROM sessions WHERE id='{}'",
+            scoped_context.session_id
+        ),
+        0,
+    );
+    scoped.assert_scalar::<i64>("SELECT COUNT(*) FROM role_credentials", 0);
+    scoped.assert_scalar::<String>(
+        &format!(
+            "SELECT state FROM launch_permits WHERE id='{}'",
+            scoped_context.permit_id
+        ),
+        "issued".into(),
     );
 
     seed_session(
@@ -59014,12 +59154,75 @@ args = ["--unicode"]
             .unwrap(),
         0
     );
-    let legacy_resume_error = fixture
+    let archived_resume_error = fixture
         .store
         .reserve_role_resume(
             "legacy-codex-session",
             "legacy-production-resume",
             &prepared.config,
+            "unused-resume-token",
+        )
+        .unwrap_err();
+    assert_eq!(
+        format!("{archived_resume_error:#}"),
+        "Review target changes before starting more work. Pause now to settle an active session.: \
+         Check the registered project and both local branches."
+    );
+    assert_eq!(
+        fixture.scalar::<i64>(
+            "SELECT COUNT(*) FROM resume_invocations WHERE session_id='legacy-codex-session'"
+        ),
+        0
+    );
+
+    // The archived task stops at its target, so the approval-ownership denial
+    // needs a retained session on the current scoped task.
+    write_scoped_proof(&current_proof);
+    let released = scoped
+        .store
+        .release_unconsumed_launch_permits(
+            Some(&scoped_context.permit_id),
+            "runtime-scoped admission refused",
+        )
+        .unwrap();
+    assert_eq!(released.len(), 1);
+    let mut frozen_approval_launch = scoped_launch.clone();
+    let frozen_policy = frozen_approval_launch
+        .security_policy
+        .as_object_mut()
+        .unwrap();
+    assert!(frozen_policy.remove("qualification_contract").is_some());
+    assert!(frozen_policy.remove("native_approval_ownership").is_some());
+    let frozen_identity = providers::capability_identity(&frozen_approval_launch).unwrap();
+    seed_session(
+        &scoped,
+        &scoped_plan.attempt_id,
+        "implementer",
+        "frozen-approval-generation",
+        "frozen-approval-session",
+        "exited",
+    );
+    scoped.execute(
+        "UPDATE role_generations SET status='exited' WHERE id='frozen-approval-generation'",
+        [],
+    );
+    scoped.execute(
+        "UPDATE sessions SET launch_config_json=?1,executable_version=?2,capability_key=?3,
+            capability_identity_json=?4,native_session_id='frozen-approval-native',
+            launch_state='finished' WHERE id='frozen-approval-session'",
+        params![
+            serde_json::to_string(&frozen_approval_launch).unwrap(),
+            frozen_approval_launch.executable_version,
+            providers::capability_identity_key(&frozen_identity).unwrap(),
+            serde_json::to_string(&frozen_identity).unwrap(),
+        ],
+    );
+    let legacy_resume_error = scoped
+        .store
+        .reserve_role_resume(
+            "frozen-approval-session",
+            "legacy-production-resume",
+            &scoped_launch,
             "unused-resume-token",
         )
         .unwrap_err();
@@ -59029,12 +59232,8 @@ args = ["--unicode"]
             .contains(providers::codex::LEGACY_APPROVAL_OWNERSHIP_GAP)),
         "{legacy_resume_error:#}"
     );
-    assert_eq!(
-        fixture.scalar::<i64>(
-            "SELECT COUNT(*) FROM resume_invocations WHERE session_id='legacy-codex-session'"
-        ),
-        0
-    );
+    scoped.assert_scalar::<i64>("SELECT COUNT(*) FROM resume_invocations", 0);
+    scoped.assert_scalar::<i64>("SELECT COUNT(*) FROM role_credentials", 0);
     let mut old_coverage_launch = legacy_diagnostic_launch.clone();
     old_coverage_launch.security_policy["local_mcp_coverage"]["revision"] =
         PREVIOUS_MCP_COVERAGE_REVISION.into();
@@ -59522,6 +59721,39 @@ args = ["--unicode"]
              WHERE event_code='session.resume.fresh_route.reserved'",
             1,
         );
+        let before_stale_permit = reservation_counts();
+        let stale_target_error = old_native.reserve_error(&current_context, &current_dispatch);
+        assert!(
+            stale_target_error.contains("Review target changes before starting more work"),
+            "{stale_target_error}"
+        );
+        assert_eq!(reservation_counts(), before_stale_permit);
+        // Continue is applied before newer unverified evidence withdraws its route.
+        let continued = old_application.coordinator_tick().unwrap();
+        assert_eq!(continued["action"], "continued", "{continued}");
+        let released = old_native
+            .store
+            .release_unconsumed_launch_permits(
+                Some(&current_context.permit_id),
+                "Continue changed the task version",
+            )
+            .unwrap();
+        assert_eq!(released.len(), 1);
+        let fresh_context = old_native
+            .store
+            .role_launch_context(&old_plan.attempt_id, RoleKind::Implementer)
+            .unwrap();
+        let fresh_dispatch = prepared_launch(
+            &old_native,
+            &fresh_context,
+            RoleKind::Implementer,
+            "fresh dispatch after applied Continue",
+        );
+        assert_eq!(
+            providers::capability_key(&fresh_dispatch).unwrap(),
+            current_key
+        );
+        assert_eq!(reservation_counts(), before_stale_permit);
         old_native.execute(
             "INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,
                status,evidence_reference,gaps_json,checked_at,proof_json)
@@ -59533,7 +59765,7 @@ args = ["--unicode"]
         let before_final_reservation = reservation_counts();
         old_native
             .store
-            .require_supported_capability(&current_dispatch)
+            .require_supported_capability(&fresh_dispatch)
             .unwrap();
         old_native.execute(
             "UPDATE capabilities SET status='unsupported' WHERE config_hash=?1",
@@ -59541,7 +59773,7 @@ args = ["--unicode"]
         );
         assert!(old_native
             .store
-            .reserve_role_invocation(&current_context, &current_dispatch)
+            .reserve_role_invocation(&fresh_context, &fresh_dispatch)
             .unwrap_err()
             .to_string()
             .contains("provider capability is not proven"));
@@ -63686,13 +63918,31 @@ fn a_held_launch_step_retries_only_after_every_effect_outcome_is_known() {
                 '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
         params![attempt, held_task],
     );
+    let held_disposition = || {
+        fixture.scalar::<String>(&format!(
+            "SELECT a.status||':'||t.attention FROM attempts a JOIN tasks t ON t.id=a.task_id
+             WHERE a.id='{attempt}'"
+        ))
+    };
+    let disposition_before = held_disposition();
+    assert!(
+        disposition_before.starts_with("running:"),
+        "{disposition_before}"
+    );
     let reconciled = recovery::reconcile_restart_candidates(&fixture.store).unwrap();
     assert_eq!(reconciled.len(), 1, "{reconciled:?}");
+    assert_eq!(reconciled[0]["session_id"], "s-held-prior");
+    fixture.assert_scalar::<String>(
+        "SELECT state FROM restart_candidates WHERE session_id='s-held-prior'",
+        "parked".into(),
+    );
     fixture.assert_scalar::<String>(
         "SELECT state FROM recovery_records WHERE id='prior-recovery'",
         "resolved_quiescent".into(),
     );
     assert_eq!(record_state(), "attention_required");
+    // The open failed-step hold keeps reconciliation from parking the attempt.
+    assert_eq!(held_disposition(), disposition_before);
 
     // Another failed step, recorded on its own, is an independent hold.
     fixture.execute(
@@ -63741,10 +63991,58 @@ fn a_held_launch_step_retries_only_after_every_effect_outcome_is_known() {
         ))
     };
     assert_eq!(independent_state(), "attention_required");
+    assert_eq!(held_disposition(), disposition_before);
 
-    // Machine reconciliation parked the attempt for restart, so the exact cancel
-    // is refused and changes nothing; the ordinary Cancel control applies to a
-    // parked task and disposes the remaining hold without touching another task.
+    // Reconciliation parks an attempt only while it has no open hold, so the
+    // parked subject is a separate task that gains its hold afterwards.
+    fixture.execute_batch(
+        "UPDATE task_capacity SET global_limit=4;
+         UPDATE provider_capacity SET session_limit=4,manager_limit=3 WHERE provider='codex';",
+    );
+    let parked_project = add_project(&fixture, fixture.repository("parked"), "parked");
+    let parked_task = create_task(&fixture, &parked_project, "parked-task", 1);
+    let parked = claim(&fixture, fixture.root.join("artifacts"));
+    assert_eq!(parked.task_id, parked_task);
+    let parked_attempt = parked.attempt_id;
+    seed_session(
+        &fixture,
+        &parked_attempt,
+        "implementer",
+        "g-parked-prior",
+        "s-parked-prior",
+        "exited",
+    );
+    fixture.execute(
+        "UPDATE sessions SET launch_boot_identity=?1 WHERE id='s-parked-prior'",
+        params![m4a_prior_boot_identity()],
+    );
+    fixture.execute(
+        "INSERT INTO restart_candidates(session_id,attempt_id,task_id,source,state,reason,result_json,created_at,updated_at)
+         VALUES('s-parked-prior',?1,?2,'unclean_shutdown','pending_reconciliation','awaiting verification','{}',
+                '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        params![parked_attempt, parked_task],
+    );
+    let reconciled = recovery::reconcile_restart_candidates(&fixture.store).unwrap();
+    assert_eq!(reconciled.len(), 1, "{reconciled:?}");
+    assert_eq!(reconciled[0]["session_id"], "s-parked-prior");
+    fixture.execute(
+        "INSERT INTO recovery_records(id,session_id,attempt_id,state,detail_json,created_at,updated_at)
+         VALUES('parked-hold',NULL,?1,'attention_required',
+                json_object('kind','coordinator_failure','task_id',?2,'operation','attempt_advance',
+                  'effect_certainty','none','failure_key','parked-step'),
+                '2099-01-01T00:00:00Z','2099-01-01T00:00:00Z')",
+        params![parked_attempt, parked_task],
+    );
+    let parked_hold_state =
+        || fixture.scalar::<String>("SELECT state FROM recovery_records WHERE id='parked-hold'");
+    let parked_task_version = || {
+        fixture.scalar::<i64>(&format!(
+            "SELECT version FROM tasks WHERE id='{parked_task}'"
+        ))
+    };
+
+    // The exact cancel is refused for a parked attempt and changes nothing; the
+    // ordinary Cancel control disposes its hold without touching another task.
     let later_attempt = claimed["attempt_id"].as_str().unwrap().to_owned();
     fixture.execute(
         "INSERT INTO recovery_records(id,session_id,attempt_id,state,detail_json,created_at,updated_at)
@@ -63755,16 +64053,16 @@ fn a_held_launch_step_retries_only_after_every_effect_outcome_is_known() {
         params![later_attempt],
     );
     fixture.assert_scalar::<String>(
-        &format!("SELECT status FROM attempts WHERE id='{attempt}'"),
+        &format!("SELECT status FROM attempts WHERE id='{parked_attempt}'"),
         "restart_parked".into(),
     );
-    let parked_version = version();
+    let parked_version = parked_task_version();
     let refused = app
         .execute_human_command(&HumanCommand::ResolveRecovery {
             operation_id: "cancel-parked".into(),
-            task_id: held_task.clone(),
-            attempt_id: attempt.clone(),
-            recovery_id: independent.clone(),
+            task_id: parked_task.clone(),
+            attempt_id: parked_attempt.clone(),
+            recovery_id: "parked-hold".into(),
             session_id: None,
             expected_version: parked_version,
             decision: "cancel".into(),
@@ -63776,13 +64074,13 @@ fn a_held_launch_step_retries_only_after_every_effect_outcome_is_known() {
         refused.contains("attempt is not awaiting recovery"),
         "{refused}"
     );
-    assert_eq!(version(), parked_version);
-    assert_eq!(independent_state(), "attention_required");
+    assert_eq!(parked_task_version(), parked_version);
+    assert_eq!(parked_hold_state(), "attention_required");
     workflow::execute(
         &fixture.store,
         &HumanCommand::Control {
             operation_id: "cancel-held".into(),
-            task_id: held_task.clone(),
+            task_id: parked_task.clone(),
             expected_version: parked_version,
             action: "cancel".into(),
             payload: serde_json::json!({}),
@@ -63792,19 +64090,19 @@ fn a_held_launch_step_retries_only_after_every_effect_outcome_is_known() {
     let cancelled = app.coordinator_tick().unwrap();
     assert_eq!(cancelled["action"], "cancel", "{cancelled}");
     fixture.assert_scalar::<String>(
-        &format!("SELECT lifecycle FROM tasks WHERE id='{held_task}'"),
+        &format!("SELECT lifecycle FROM tasks WHERE id='{parked_task}'"),
         "cancelled".into(),
     );
-    assert_eq!(independent_state(), "resolved_cancelled");
+    assert_eq!(parked_hold_state(), "resolved_cancelled");
     fixture.assert_scalar::<String>(
-        &format!(
-            "SELECT (json_extract(r.detail_json,'$.resolution.control_id')=c.id)
-                    || ':' || json_extract(r.detail_json,'$.resolution.decision')
-             FROM recovery_records r JOIN controls c ON c.requested_operation_id='cancel-held'
-             WHERE r.id='{independent}'"
-        ),
+        "SELECT (json_extract(r.detail_json,'$.resolution.control_id')=c.id)
+                || ':' || json_extract(r.detail_json,'$.resolution.decision')
+         FROM recovery_records r JOIN controls c ON c.requested_operation_id='cancel-held'
+         WHERE r.id='parked-hold'",
         "1:cancel".into(),
     );
+    assert_eq!(independent_state(), "attention_required");
+    assert_eq!(held_disposition(), disposition_before);
     fixture.assert_scalar::<String>(
         "SELECT state FROM recovery_records WHERE id='later-recovery'",
         "attention_required".into(),
@@ -69988,11 +70286,19 @@ fn code_review_rejection_retires_proposals_bound_to_the_cleared_candidate() {
            VALUES('reviewer-setting','t','code_reviewer',1,'{}','reviewer-generation','2026-01-01T00:00:00Z');
          INSERT INTO review_budgets(id,attempt_id,review_kind,initial_allowance,spent)
            VALUES('code-budget','a','code',2,1);
-         INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,prompt_hash,handoff_hash,delivery_state,session_id,created_at,updated_at)
-           VALUES('code-request','a','code','old-candidate','reviewer-generation','prompt','handoff','delivered','reviewer-session','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+         INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,prompt_hash,handoff_hash,delivery_state,session_id,budget_spent_at,created_at,updated_at)
+           VALUES('code-request','a','code','old-candidate','reviewer-generation','prompt','handoff','delivered','reviewer-session','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
          INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
            VALUES('code-result','code-report','reviewer-session','reviewer-generation','request_changes','fix the dialog','[]','{\"review_request_id\":\"code-request\",\"review_kind\":\"code\",\"candidate_hash\":\"old-candidate\"}','2026-01-01T00:00:00Z');",
     );
+    let assert_one_review_left = || {
+        fixture.assert_scalar::<String>(
+            "SELECT committed||':'||initial_left FROM trip_review_balances
+             WHERE attempt_id='a' AND review_kind='code'",
+            "1:1".into(),
+        )
+    };
+    assert_one_review_left();
     let findings = serde_json::json!([
         {"id":"repair-1","priority":1,"body":"Require both tool IDs to close.","code_location":{"path":"src/store.rs","start_line":100}},
         {"id":"repair-2","priority":1,"body":"Preserve the unrelated hard-link alias."},
@@ -70052,6 +70358,7 @@ fn code_review_rejection_retires_proposals_bound_to_the_cleared_candidate() {
         format!("superseded:{payload}"),
     );
     fixture.assert_scalar::<i64>("SELECT spent FROM review_budgets WHERE id='code-budget'", 1);
+    assert_one_review_left();
     seed_session(
         &fixture,
         "a",
