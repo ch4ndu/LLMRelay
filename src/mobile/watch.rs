@@ -166,42 +166,7 @@ pub(super) fn output_page(
     } else {
         after
     };
-    let cursor = if !recent && after > 0 {
-        transcript::watch_cursor(root, session, epoch, after)?
-    } else {
-        None
-    };
-    if let Some(gap) = cursor.as_ref().and_then(|current| current.gap) {
-        return Ok(json!({"text":"","gap":gap,"after":after,"more":false}));
-    }
-    let mut decoder = PlainTerminalText::default();
-    let mut line_start = true;
-    let mut prefix_gap = false;
-    let page = transcript::read_history_page_with_prefix(
-        root,
-        session,
-        epoch,
-        after,
-        16 * 1024,
-        |prefix| {
-            // A control string can start many frames before the cursor.
-            // Retain only decoder state and the last visible line boundary.
-            let mut previous = 0_u64;
-            for (frame, _) in prefix {
-                if !frame.gap && previous.checked_add(1) != Some(frame.sequence) {
-                    decoder = PlainTerminalText::after_gap();
-                    line_start = false;
-                    prefix_gap = true;
-                }
-                previous = frame.sequence;
-                if frame.gap || !decoder.push_frame(frame, &mut |c| line_start = c == '\n') {
-                    decoder = PlainTerminalText::after_gap();
-                    line_start = false;
-                    prefix_gap = true;
-                }
-            }
-        },
-    )?;
+    let (page, prefix) = transcript::read_watch_page(root, session, epoch, after)?;
     ensure!(
         page.next_epoch.as_deref() == Some(epoch)
             && page
@@ -212,14 +177,9 @@ pub(super) fn output_page(
     );
     // Pending formatting and UTF-8 state travel with the decoder. Only
     // visible text before the cursor can make the first line incomplete.
-    let unknown_start = decoder.take_pending_cr() || !line_start;
+    let (decoder, unknown_start, prefix_gap) = prefix.projection();
     let (text, omitted) = project_frames(decoder, &page.frames, after, unknown_start);
     let gap = omitted || (prefix_gap && unknown_start) || (recent && after > 0);
-    if text.is_empty() && !page.has_more && page.next_sequence == after {
-        if let Some(cursor) = cursor {
-            cursor.remember(gap);
-        }
-    }
     Ok(json!({"text":text,"gap":gap,"after":page.next_sequence,"more":page.has_more}))
 }
 

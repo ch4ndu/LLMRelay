@@ -17048,7 +17048,14 @@ impl Store {
         lease_secret: &str,
         write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        self.write_bound_submission(binding, lease_secret, None, write)
+        self.write_bound_submission(
+            binding,
+            lease_secret,
+            None,
+            |_| Ok(crate::transcript::Continuity::Current),
+            |_| write().map(|()| crate::supervisor::InputOutcome::Written),
+        )?;
+        Ok(())
     }
 
     pub(crate) fn write_bound_submission(
@@ -17056,61 +17063,96 @@ impl Store {
         binding: &AttachmentBinding,
         lease_secret: &str,
         control: Option<CmuxControl<'_>>,
-        write: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+        check: impl Fn(bool) -> Result<crate::transcript::Continuity>,
+        write: impl FnOnce(bool) -> Result<crate::supervisor::InputOutcome>,
+    ) -> Result<crate::supervisor::InputOutcome> {
+        use crate::supervisor::{InputOutcome, TerminalEffectUncertain};
+        use crate::transcript::Continuity;
+
         let process_json = serde_json::to_string(&binding.process)?;
         let operation = uuid::Uuid::new_v4().to_string();
-        let mut connection = self.admission_connection()?;
-        let tx = input_lease_transaction(&mut connection, &binding.session_id)?;
-        if let Some(control) = control {
-            control.recheck_input(&tx, &binding.session_id, &binding.transcript_epoch)?;
-        } else {
-            require_input_epoch(&tx, &binding.session_id, &binding.transcript_epoch)?;
-        }
-        verify_current_input_lease(
-            &tx,
-            &binding.session_id,
-            lease_secret,
-            &process_json,
-            &binding.role_generation_id,
-        )?;
-        // The hook can arrive during write_all. Reserve the preceding turn once, even
-        // if a partial write fails and a later write succeeds before the next hook.
-        let reserved = tx.execute(
-            &format!(
-                "WITH {}
-                 INSERT INTO audit_events(id,operation_id,actor_kind,actor_id,event_code,entity_kind,entity_id,detail_json,created_at)
-                 SELECT 'first-use-keyboard-reserved:'||accepted.id,?5,'service',g.id,'first_use.keyboard_reserved',
-                    'session',s.id,json_object('transcript_epoch',s.transcript_epoch,
-                      'accepted_hook_event_id',accepted.id,'first_use_binding',json_extract(receipt.detail_json,'$.first_use_binding')),?6
-                 FROM accepted JOIN sessions s ON s.id=?1
-                 JOIN role_generations g ON g.id=s.role_generation_id
-                 JOIN input_leases l ON l.session_id=s.id
-                 JOIN audit_events receipt ON receipt.entity_kind='session' AND receipt.entity_id=s.id
-                   AND receipt.actor_kind='hook' AND receipt.actor_id=g.id AND receipt.event_code='provider.hook.received'
-                   AND receipt.created_at=accepted.received_at AND json_extract(receipt.detail_json,'$.hook_event_id')=accepted.id
-                 WHERE s.provider='claude' AND s.first_use_id IS NOT NULL AND s.native_session_id=s.id
-                   AND s.transcript_epoch=?2 AND s.process_identity_json=?3 AND g.id=?4 AND g.status='running'
-                   AND l.owner_kind='human' AND TRIM(l.owner_id)!='' AND l.owner_id NOT LIKE 'guidance:%'
-                   AND json_type(receipt.detail_json,'$.first_use_binding')='text'
-                 ON CONFLICT(id) DO NOTHING",
-                crate::workflow::CURRENT_TURN_HOOKS_SQL
-            ),
-            params![
-                binding.session_id,
-                binding.transcript_epoch,
-                process_json,
-                binding.role_generation_id,
-                operation,
-                Utc::now().to_rfc3339()
-            ],
-        )?;
-        tx.commit()?;
-        drop(connection);
+        let mut retried = false;
+        let reserved = loop {
+            let mut connection = self.admission_connection()?;
+            let tx = input_lease_transaction(&mut connection, &binding.session_id)?;
+            if let Some(control) = control {
+                control.recheck_input(&tx, &binding.session_id, &binding.transcript_epoch)?;
+            } else {
+                require_input_epoch(&tx, &binding.session_id, &binding.transcript_epoch)?;
+            }
+            verify_current_input_lease(
+                &tx,
+                &binding.session_id,
+                lease_secret,
+                &process_json,
+                &binding.role_generation_id,
+            )?;
+            let mut status = check(false)?;
+            let mut reserved = false;
+            if status == Continuity::Current {
+                // The hook can arrive during write_all. Reserve the preceding turn once, even
+                // if a partial write fails and a later write succeeds before the next hook.
+                reserved = tx.execute(
+                    &format!(
+                        "WITH {}
+                         INSERT INTO audit_events(id,operation_id,actor_kind,actor_id,event_code,entity_kind,entity_id,detail_json,created_at)
+                         SELECT 'first-use-keyboard-reserved:'||accepted.id,?5,'service',g.id,'first_use.keyboard_reserved',
+                            'session',s.id,json_object('transcript_epoch',s.transcript_epoch,
+                              'accepted_hook_event_id',accepted.id,'first_use_binding',json_extract(receipt.detail_json,'$.first_use_binding')),?6
+                         FROM accepted JOIN sessions s ON s.id=?1
+                         JOIN role_generations g ON g.id=s.role_generation_id
+                         JOIN input_leases l ON l.session_id=s.id
+                         JOIN audit_events receipt ON receipt.entity_kind='session' AND receipt.entity_id=s.id
+                           AND receipt.actor_kind='hook' AND receipt.actor_id=g.id AND receipt.event_code='provider.hook.received'
+                           AND receipt.created_at=accepted.received_at AND json_extract(receipt.detail_json,'$.hook_event_id')=accepted.id
+                         WHERE s.provider='claude' AND s.first_use_id IS NOT NULL AND s.native_session_id=s.id
+                           AND s.transcript_epoch=?2 AND s.process_identity_json=?3 AND g.id=?4 AND g.status='running'
+                           AND l.owner_kind='human' AND TRIM(l.owner_id)!='' AND l.owner_id NOT LIKE 'guidance:%'
+                           AND json_type(receipt.detail_json,'$.first_use_binding')='text'
+                         ON CONFLICT(id) DO NOTHING",
+                        crate::workflow::CURRENT_TURN_HOOKS_SQL
+                    ),
+                    params![
+                        binding.session_id,
+                        binding.transcript_epoch,
+                        process_json,
+                        binding.role_generation_id,
+                        operation,
+                        Utc::now().to_rfc3339()
+                    ],
+                )? != 0;
+                status = check(false)?;
+            }
+            if status == Continuity::Current {
+                let commit = tx.commit();
+                if reserved && control.is_some() {
+                    commit.context(TerminalEffectUncertain)?;
+                } else {
+                    commit?;
+                }
+                break reserved;
+            }
+            tx.rollback()?;
+            drop(connection);
+            if retried || status != Continuity::Busy {
+                return Ok(InputOutcome::Held);
+            }
+            // Waiting can also change authority. Inspect it again even on loss.
+            check(true)?;
+            retried = true;
+        };
 
-        write()?;
-        if reserved == 0 {
-            return Ok(());
+        let result = write(reserved);
+        let outcome = if reserved && control.is_some() {
+            result.context(TerminalEffectUncertain)?
+        } else {
+            result?
+        };
+        if !reserved {
+            return Ok(outcome);
+        }
+        if outcome == InputOutcome::Held {
+            return Err(TerminalEffectUncertain.into());
         }
         // The accepted turn and lease may have advanced. Confirm only this write
         // against the original invocation, without storing any terminal content.
@@ -17135,7 +17177,7 @@ impl Store {
         if confirmed != 1 {
             bail!("keyboard input was written but the invocation changed before confirmation")
         }
-        Ok(())
+        Ok(InputOutcome::Written)
     }
 
     pub(crate) fn reminder_guidance_for_lease(

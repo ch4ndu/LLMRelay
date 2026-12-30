@@ -541,8 +541,11 @@ fn agy_turn(
 
 #[test]
 fn first_use_claude_reminder_keeps_the_initial_submission_for_delivery() -> Result<()> {
+    use crate::supervisor::{InputOutcome, TerminalEffectUncertain};
+    use crate::transcript::{self, TranscriptSink};
     use crate::trip::first_use;
     use serde_json::json;
+    use std::io::Write;
 
     for case in [
         "reminder",
@@ -551,6 +554,8 @@ fn first_use_claude_reminder_keeps_the_initial_submission_for_delivery() -> Resu
         "unknown",
         "duplicate",
         "keyboard",
+        "inspection_loss",
+        "reserved_loss",
         "racing_submit",
         "failed_submit",
         "released",
@@ -685,6 +690,98 @@ fn first_use_claude_reminder_keeps_the_initial_submission_for_delivery() -> Resu
             let db = store.lock()?;
             first_use::delivery_evidence(&db, CAPACITY_NATIVE, "e", "credential", "result")
         };
+        if matches!(case, "inspection_loss" | "reserved_loss") {
+            take_keyboard("operator")?;
+            let sink = TranscriptSink::create(&root, CAPACITY_NATIVE, "e")?;
+            sink.append(b"prompt")?;
+            let poll = |after| {
+                transcript::attachment_page(&root, CAPACITY_NATIVE, "e", Some("e"), after, 65536)
+            };
+            let stamp = poll(0)?.1.context("live prompt")?;
+            let check = |wait| Ok(stamp.check("e", false, wait));
+            let path = sink.path()?;
+            let lose = move || {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(b"{")
+                    .unwrap();
+            };
+            if case == "inspection_loss" {
+                AFTER_INPUT_INSPECTION.set(Some(Box::new(lose.clone())));
+            }
+            let mut bytes = Vec::new();
+            let result =
+                store.write_bound_submission(&terminal, "lease", None, check, |reserved| {
+                    assert!(reserved && store.connection.try_lock().unwrap().is_autocommit());
+                    lose();
+                    InputOutcome::admit(reserved, check(true)?, || {
+                        bytes.push(b'\r');
+                        Ok(())
+                    })
+                });
+            assert!(AFTER_INPUT_INSPECTION.take().is_none());
+            assert!(bytes.is_empty());
+            let reservations = || {
+                session.scalar::<i64>(
+                "SELECT COUNT(*) FROM audit_events WHERE event_code='first_use.keyboard_reserved'",
+            )
+            };
+            if case == "inspection_loss" {
+                assert_eq!(result?, InputOutcome::Held);
+                assert_eq!(reservations(), 0);
+            } else {
+                assert!(result.unwrap_err().is::<TerminalEffectUncertain>());
+                assert_eq!(reservations(), 1);
+                // ON CONFLICT leaves both later submissions without a new reservation.
+                for (after, prompt, lose_at_effect, expected) in [
+                    (1, "next", true, InputOutcome::Held),
+                    (2, "ready", false, InputOutcome::Written),
+                ] {
+                    sink.append(prompt.as_bytes())?;
+                    assert!(poll(after)?.0.frames[0].gap);
+                    let fresh = poll(after + 1)?
+                        .1
+                        .with_context(|| format!("live prompt after gap at {after}"))?;
+                    let check = |wait| Ok(fresh.check("e", false, wait));
+                    let outcome = store.write_bound_submission(
+                        &terminal,
+                        "lease",
+                        None,
+                        check,
+                        |reserved| {
+                            assert!(!reserved);
+                            if lose_at_effect {
+                                lose();
+                            }
+                            InputOutcome::admit(reserved, check(true)?, || {
+                                assert!(!lose_at_effect, "stale input");
+                                bytes.push(b'\r');
+                                Ok(())
+                            })
+                        },
+                    )?;
+                    assert_eq!(outcome, expected, "after gap at {after}");
+                }
+                assert_eq!(bytes, b"\r");
+                assert_eq!(reservations(), 1);
+            }
+            let confirmed: i64 = session.scalar(
+                "SELECT COUNT(*) FROM audit_events WHERE event_code='first_use.keyboard_submitted'",
+            );
+            assert_eq!(confirmed, 0);
+            let evidence: serde_json::Value = serde_json::from_str(&delivery()?.unwrap())?;
+            assert_eq!(evidence["start_event"], start["hook_event_id"]);
+            assert_eq!(evidence["submit_event"], initial["hook_event_id"]);
+            let followup = hook(
+                "UserPromptSubmit",
+                json!({"prompt_id":"answer","prompt":"go ahead"}),
+            )?;
+            assert_ne!(followup["hook_event_id"], initial["hook_event_id"]);
+            assert!(delivery()?.is_none());
+            continue;
+        }
         if matches!(case, "racing_submit" | "failed_submit") {
             take_keyboard("operator")?;
             assert!(store

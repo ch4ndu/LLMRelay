@@ -136,6 +136,11 @@ struct AgentSession: Identifiable {
             && (session["launch"]["actor"].isNull || session["launch"]["actor"] == session["role"])
     }
 
+    func permitsWatchInput(in state: J, identity: DesktopIdentity?) -> Bool {
+        session.acceptsTerminalInput && session["capture_state"] == "capturing"
+            && terminalFolder(identity) != nil && state.terminalPermission(for: session) == nil
+    }
+
     func terminalFolder(_ identity: DesktopIdentity?) -> String? {
         let process = session["process_identity"]
         guard live, session.promptMatchesCurrentRun,
@@ -904,7 +909,7 @@ private final class WatchConnections: ObservableObject {
                 next[run.sessionID] = terminal
             }
         }
-        for (id, terminal) in items where next[id] !== terminal { terminal.stop() }
+        for (id, terminal) in items where next[id] !== terminal { terminal.stop(removingView: true) }
         for (id, terminal) in next where items[id] !== terminal { terminal.start() }
         items = next
     }
@@ -1300,7 +1305,7 @@ private struct WatchPane: View {
                 .accessibilityLabel(Text(verbatim: role + (terminal.run.interactive ? " terminal" : " activity")))
                 .accessibilityHint("Click to scroll. Use Take keyboard to type in an interactive terminal.")
             HStack {
-                if terminal.screen.hasGap {
+                if terminal.hasGap {
                     Image(systemName: "exclamationmark.triangle").foregroundColor(studio.colors.warning).help("Some output is missing.")
                 }
                 Text(verbatim: footer).fixedSize(horizontal: false, vertical: true).help(footer)
@@ -1320,6 +1325,9 @@ private struct WatchPane: View {
         .background(studio.colors.paper)
         .clipShape(RoundedRectangle(cornerRadius: studio.radius))
         .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(owner ? studio.colors.good : studio.border))
+        .onChange(of: terminal.inputAvailable) { allowed in
+            if !allowed { terminal.inputRevoked() }
+        }
     }
 
     private var header: some View {
@@ -1376,6 +1384,9 @@ private struct WatchPane: View {
     private var footer: String {
         if terminal.mode == .failed { return "Disconnected" }
         if terminal.mode == .opening { return "Opening terminal…" }
+        if agent.session["capture_state"] == "failed" {
+            return "Terminal recording failed. Typing is paused. Check the session details."
+        }
         if owner && permission != nil { return "Choose Finish typing to review the permission request." }
         if owner && terminal.run.manager && agent.session["launch"]["argv"].items.first == "internal-codex-trip" {
             return "Return sends text · Use Argus Prime to stop or approve"

@@ -2306,7 +2306,7 @@ struct RawTerminal {
 }
 
 impl RawTerminal {
-    fn enter() -> Result<Self> {
+    fn open(require_display: bool) -> Result<OwnedFd> {
         if unsafe { libc::isatty(std::io::stdin().as_raw_fd()) } != 1 {
             bail!("agentpane attach requires a terminal on standard input")
         }
@@ -2343,6 +2343,14 @@ impl RawTerminal {
         if unsafe { libc::isatty(fd) } != 1 {
             bail!("controlling terminal for attach input is not a terminal")
         }
+        if require_display {
+            terminal_size(fd).context(PRESENTATION_REQUIRED)?;
+        }
+        Ok(input)
+    }
+
+    fn enter(input: OwnedFd) -> Result<Self> {
+        let fd = input.as_raw_fd();
         let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
         if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
             return Err(std::io::Error::last_os_error()).context("read terminal settings");
@@ -2442,27 +2450,42 @@ async fn read_terminal_input(
 ) -> Result<usize> {
     loop {
         let mut ready = input.readable().await?;
-        let read = unsafe {
-            libc::read(
-                input.get_ref().as_raw_fd(),
-                bytes.as_mut_ptr().cast(),
-                bytes.len(),
-            )
-        };
-        ready.clear_ready();
-        if read >= 0 {
-            return Ok(read as usize);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(error.into());
+        if let Ok(result) = ready.try_io(|fd| try_terminal_input(fd.get_ref(), bytes)) {
+            return Ok(result?);
         }
     }
 }
 
-fn terminal_size() -> Option<(u16, u16)> {
+fn try_terminal_input(input: &TerminalInput, bytes: &mut [u8]) -> std::io::Result<usize> {
+    // RawTerminal owns the nonblocking descriptor for the entire attachment.
+    // SAFETY: read can fill at most the length of this writable slice.
+    let count = unsafe { libc::read(input.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
+    if count < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(count as usize)
+}
+
+const PRESENTATION_REQUIRED: &str =
+    "Reconnect with input and output on the same terminal and a valid window size.";
+
+fn terminal_size(input: libc::c_int) -> Option<(u16, u16)> {
+    fn device(fd: libc::c_int) -> Option<(libc::dev_t, libc::ino_t, libc::dev_t)> {
+        // SAFETY: fstat initializes the local stat on success. No descriptor is transferred.
+        let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(fd, info.as_mut_ptr()) } != 0 || unsafe { libc::isatty(fd) } != 1 {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        Some((info.st_dev, info.st_ino, info.st_rdev))
+    }
+
+    let resolved = device(input)?;
+    if device(libc::STDIN_FILENO)? != resolved || device(libc::STDOUT_FILENO)? != resolved {
+        return None;
+    }
     let mut size = unsafe { std::mem::zeroed::<libc::winsize>() };
-    if unsafe { libc::ioctl(std::io::stdout().as_raw_fd(), libc::TIOCGWINSZ, &mut size) } != 0
+    if unsafe { libc::ioctl(input, libc::TIOCGWINSZ, &mut size) } != 0
         || size.ws_row == 0
         || size.ws_col == 0
     {
@@ -2558,52 +2581,294 @@ async fn attachment_input_request(
     connection: &mut control::ControlConnection,
     request: &ControlRequest,
     persistent: bool,
-) -> Result<bool> {
+) -> Result<Option<serde_json::Value>> {
     match attachment_request(connection, request).await {
-        Ok(_) => Ok(true),
+        Ok(response) => {
+            if let ControlRequest::AttachmentResize { rows, cols } = request {
+                if response.result["rows"] != *rows || response.result["cols"] != *cols {
+                    bail!("Terminal size was not confirmed. Reconnect before typing.")
+                }
+            }
+            Ok(Some(response.result))
+        }
+        Err(error) if error.is::<control::InputHeld>() => Err(error),
         Err(error) if persistent && !connection.is_poisoned() => {
             attachment_notice(&format!("Terminal operation failed ({error:#}). Input is paused until the next control sync."));
-            Ok(false)
+            if matches!(request, ControlRequest::AttachmentSendInput { .. }) {
+                attachment_notice(
+                    "Typing may have reached the agent. Check the prompt before typing again.",
+                );
+            }
+            Ok(None)
         }
+        Err(error) if matches!(request, ControlRequest::AttachmentSendInput { .. }) => Err(error
+            .context("Typing may have reached the agent. Check the prompt before typing again.")),
         Err(error) => Err(error),
+    }
+}
+
+#[derive(Default)]
+struct AttachmentOutput {
+    epoch: Option<String>,
+    sequence: u64,
+    recorded: bool,
+    recovery: Option<crate::transcript::PlainTerminalText>,
+    unpresented: bool,
+    ready: bool,
+    armed: bool,
+    saw_gap: bool,
+    idle_loss: Vec<(String, String)>,
+    private_id: Option<uuid::Uuid>,
+    revoked_id: Option<uuid::Uuid>,
+    private_shown: bool,
+    silent: bool,
+    discarded: bool,
+}
+
+impl AttachmentOutput {
+    fn display_size(
+        &mut self,
+        terminal: &RawTerminal,
+        required: bool,
+    ) -> Result<Option<(u16, u16)>> {
+        let size = terminal_size(terminal.fd());
+        // A routed viewer can become an owner later. A redirected replay
+        // cannot establish the contents of that owner's terminal.
+        self.unpresented |= size.is_none();
+        if required && self.unpresented {
+            bail!(PRESENTATION_REQUIRED)
+        }
+        Ok(size)
+    }
+
+    fn pause(&mut self) {
+        self.revoked_id = self.private_id;
+        self.invalidate_view();
+    }
+
+    fn invalidate_view(&mut self) {
+        self.ready = false;
+        self.armed = false;
+        self.idle_loss.clear();
+        self.private_shown = false;
+        self.discarded = false;
+    }
+
+    fn discard_input(&mut self) {
+        if !self.discarded {
+            attachment_notice(
+                "Input paused. These keys were discarded. Check the latest output before typing again.",
+            );
+            self.discarded = true;
+        }
+    }
+
+    fn needs_notice(&self, id: uuid::Uuid) -> Result<bool> {
+        if self.revoked_id == Some(id) {
+            bail!("Stale private setup notice. Reconnect with a matching client and service.")
+        }
+        Ok(!self.private_shown || self.private_id != Some(id))
+    }
+
+    fn private_notice(
+        &mut self,
+        id: Option<uuid::Uuid>,
+        page: &crate::domain::TranscriptPage,
+        output: &mut std::io::StdoutLock<'_>,
+    ) -> Result<()> {
+        if self.saw_gap
+            || self.sequence != 0
+            || page.next_sequence != 0
+            || page.has_more
+            || !page.frames.is_empty()
+        {
+            bail!("Conflicting private terminal output. Reconnect to verify this session.")
+        }
+        if let Some(id) = id {
+            if self.needs_notice(id)? {
+                output.write_all(b"\r\nPrivate setup hides terminal output. What you type is still sent to this session.\r\n")?;
+                output.flush()?;
+            }
+            if self.private_id != Some(id) {
+                self.revoked_id = self.private_id.replace(id);
+            }
+        } else {
+            self.revoked_id = self.private_id;
+        }
+        self.private_shown = id.is_some();
+        Ok(())
+    }
+
+    fn present(
+        &mut self,
+        result: serde_json::Value,
+        output: &mut std::io::StdoutLock<'_>,
+    ) -> Result<bool> {
+        let notice = result
+            .get("withheld_notice_id")
+            .map(|field| {
+                field.as_str()
+                    .filter(|id| id.len() == 36)
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .filter(|id| !id.is_nil())
+                    .context("Cannot verify private setup. Reconnect with a matching client and service.")
+            })
+            .transpose()?;
+        let fields = result.as_object().context("Missing terminal page")?;
+        let frames = result["frames"]
+            .as_array()
+            .context("Missing terminal frames")?;
+        if fields.len() != 4 + usize::from(notice.is_some())
+            || frames.len() > 512
+            || frames
+                .iter()
+                .any(|frame| !frame.as_object().is_some_and(|fields| fields.len() == 6))
+        {
+            bail!("Unexpected terminal page. Reconnect to verify this session.")
+        }
+        let page: crate::domain::TranscriptPage = serde_json::from_value(result)
+            .map_err(|_| anyhow!("Invalid terminal page. Reconnect to verify this session."))?;
+        let epoch = page
+            .next_epoch
+            .as_deref()
+            .context("Missing terminal epoch")?;
+        if epoch.len() != 36
+            || uuid::Uuid::parse_str(epoch).is_err()
+            || self.epoch.as_deref().is_some_and(|bound| bound != epoch)
+            || page.next_sequence < self.sequence
+            || (page.has_more && page.next_sequence == self.sequence)
+        {
+            bail!("Invalid terminal cursor. Reconnect to verify this session.")
+        }
+        if notice.is_some() || self.private_id.is_some() {
+            self.private_notice(notice, &page, output)?;
+        }
+
+        let only_gaps = !page.frames.is_empty() && page.frames.iter().all(|frame| frame.gap);
+        let mut loss = Vec::new();
+        let mut bytes = Vec::new();
+        let mut last = self.sequence;
+        let mut recorded = self.recorded;
+        let mut recovery = self.recovery.clone();
+        let mut after_gap = false;
+        let mut gap = false;
+        for frame in page.frames {
+            if frame.captured_at.trim().is_empty() {
+                bail!("Missing terminal capture time. Reconnect to watch.")
+            }
+            if frame.gap {
+                let valid = if only_gaps {
+                    !page.has_more && frame.epoch == epoch && frame.sequence == page.next_sequence
+                } else if frame.epoch == epoch {
+                    (last..=page.next_sequence).contains(&frame.sequence)
+                } else if frame.epoch == "retention-recovery" {
+                    frame.sequence == 0
+                } else {
+                    frame.sequence == 1
+                        && ["transcript-recovery-", "retention-"]
+                            .into_iter()
+                            .any(|prefix| {
+                                frame
+                                    .epoch
+                                    .strip_prefix(prefix)
+                                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                            })
+                };
+                if !valid || frame.encoding != "utf8" || frame.data.trim().is_empty() {
+                    bail!("Invalid terminal gap. Reconnect to watch.")
+                }
+                // Cancel a partial escape and terminate OSC/DCS before the
+                // warning or any resumed provider bytes reach the terminal.
+                if std::io::IsTerminal::is_terminal(output) {
+                    bytes.extend_from_slice(b"\x18\x1b\\\x1b[0m");
+                    recovery = Some(crate::transcript::PlainTerminalText::default());
+                }
+                let message = frame.data.replace(char::is_control, " ");
+                write!(bytes, "\r\n[AgentPane capture gap: {message}]\r\n")?;
+                if only_gaps && page.next_sequence == self.sequence {
+                    loss.push((frame.captured_at, frame.data));
+                }
+                recorded = false;
+                gap = true;
+                after_gap = true;
+            } else {
+                if frame.epoch != epoch
+                    || frame.encoding != "base64"
+                    || frame.sequence <= last
+                    || (!after_gap && frame.sequence - last != 1)
+                {
+                    bail!("Terminal output lost continuity. Reconnect to watch.")
+                }
+                let data = base64::engine::general_purpose::STANDARD.decode(frame.data)?;
+                if let Some(decoder) = &mut recovery {
+                    decoder.observe_recovery(&data);
+                }
+                recorded |= !data.is_empty();
+                bytes.extend(data);
+                last = frame.sequence;
+                after_gap = false;
+            }
+        }
+        if (!only_gaps && last != page.next_sequence) || (page.has_more && after_gap) {
+            bail!("Terminal page did not reach its cursor. Reconnect to watch.")
+        }
+        // A resumed redraw (including RIS) can erase the inline warning.
+        // Never insert a reminder inside a split control or UTF-8 character.
+        if let Some(decoder) = &mut recovery {
+            decoder.take_pending_cr();
+            if recorded && !page.has_more && decoder.at_text_boundary() {
+                if !bytes.is_empty() {
+                    bytes.extend_from_slice(
+                        b"\x1b[0m\r\n[AgentPane: output resumed after a capture gap. Check the prompt before typing.]\r\n",
+                    );
+                }
+                if !gap {
+                    recovery = None;
+                }
+            }
+        }
+        if !bytes.is_empty() && (loss.is_empty() || loss != self.idle_loss) {
+            output.write_all(&bytes)?;
+            output.flush()?;
+        }
+        let silent = page.next_sequence == 0 && !gap && !self.private_shown;
+        if silent && !self.silent {
+            attachment_notice("No terminal output is available. Private typing requires matching client and service versions.");
+        }
+        self.silent = silent;
+        self.epoch = page.next_epoch;
+        self.sequence = page.next_sequence;
+        self.saw_gap |= gap;
+        self.idle_loss = loss;
+        self.recorded = recorded;
+        self.recovery = recovery;
+        self.ready =
+            self.private_shown || (recorded && self.recovery.is_none() && !gap && !page.has_more);
+        self.armed &= self.ready;
+        Ok(page.has_more)
     }
 }
 
 async fn catch_up_attachment(
     connection: &mut control::ControlConnection,
-    cursor: &mut (Option<String>, u64),
+    cursor: &mut AttachmentOutput,
     output: &mut std::io::StdoutLock<'_>,
+    terminal: &RawTerminal,
+    owns_input: bool,
 ) -> Result<bool> {
-    // Exactly one bounded page per scheduling turn: a continuous producer
-    // cannot keep the control connection away from input, signals, or renewals.
+    // One page per turn leaves room for Ctrl-], signals, renewals and control sync.
     let response = attachment_request(
         connection,
         &ControlRequest::AttachmentTranscript {
-            after_epoch: cursor.0.clone(),
-            after_sequence: cursor.1,
+            after_epoch: cursor.epoch.clone(),
+            after_sequence: cursor.sequence,
             limit_bytes: 256 * 1024,
         },
     )
     .await?;
-    let page: crate::domain::TranscriptPage = serde_json::from_value(response.result)?;
-    if page.frames.is_empty() {
-        return Ok(false);
-    }
-    for frame in &page.frames {
-        if frame.gap {
-            output
-                .write_all(format!("\r\n[AgentPane capture gap: {}]\r\n", frame.data).as_bytes())?;
-        } else if frame.encoding == "base64" {
-            output.write_all(&base64::engine::general_purpose::STANDARD.decode(&frame.data)?)?;
-        } else {
-            bail!("unsupported transcript encoding {}", frame.encoding)
-        }
-    }
-    output.flush()?;
-    // A cursor is never advanced before the page has been emitted successfully.
-    cursor.0 = page.next_epoch;
-    cursor.1 = page.next_sequence;
-    Ok(page.has_more)
+    let required = owns_input || response.result.get("withheld_notice_id").is_some();
+    cursor.display_size(terminal, required)?;
+    cursor.present(response.result, output)
 }
 
 fn expected_attachment_binding(args: &AttachArgs) -> Result<Option<AttachmentBinding>> {
@@ -2667,26 +2932,45 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
     if persistent_cmux_surface && (!args.view_only || args.takeover) {
         bail!("a persistent cmux attachment must begin with --view-only and cannot use --takeover")
     }
-    let paths = InstancePaths::resolve(args.data_dir)?;
-    let mut connection = control::ControlConnection::connect_for_kind(
-        &paths.control_socket,
-        crate::protocol::ClientKind::Attachment,
-    )
-    .await?;
-    let owner_id = format!("terminal-{}", uuid::Uuid::new_v4());
-    let attach_request = ControlRequest::Attach {
-        session_id: args.session.clone(),
-        owner_id,
-        seconds: 30,
-        takeover: args.takeover,
-        view_only: args.view_only,
-        expected_binding: expected_binding.clone(),
-        cmux_route_id: args.cmux_route_id.clone(),
-        cmux_surface_route_id: args.cmux_surface_route_id.clone(),
-        cmux_binding_revision: args.cmux_binding_revision,
+    let preflight = match RawTerminal::open(!args.view_only) {
+        Err(error) if !persistent_cmux_surface && args.cmux_route_id.is_none() => {
+            return Err(error)
+        }
+        result => result,
     };
-    let attached = match attachment_request(&mut connection, &attach_request).await {
-        Ok(response) => response,
+    let connect = async {
+        let paths = InstancePaths::resolve(args.data_dir)?;
+        control::ControlConnection::connect_for_kind(
+            &paths.control_socket,
+            crate::protocol::ClientKind::Attachment,
+        )
+        .await
+    };
+    let mut connection = match connect.await {
+        Ok(connection) => connection,
+        Err(error) => return Err(preflight.err().unwrap_or(error)),
+    };
+    let attempt = match preflight {
+        Ok(input) => {
+            let attach_request = ControlRequest::Attach {
+                session_id: args.session.clone(),
+                owner_id: format!("terminal-{}", uuid::Uuid::new_v4()),
+                seconds: 30,
+                takeover: args.takeover,
+                view_only: args.view_only,
+                expected_binding: expected_binding.clone(),
+                cmux_route_id: args.cmux_route_id.clone(),
+                cmux_surface_route_id: args.cmux_surface_route_id.clone(),
+                cmux_binding_revision: args.cmux_binding_revision,
+            };
+            attachment_request(&mut connection, &attach_request)
+                .await
+                .map(|response| (input, response))
+        }
+        Err(error) => Err(error),
+    };
+    let (raw_input, attached) = match attempt {
+        Ok(pair) => pair,
         Err(error) => {
             // This is the only failure report a cmux-created client emits.
             // It records no provider action and lets a later retry in AgentPane
@@ -2746,13 +3030,17 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
         );
     }
 
-    let terminal = RawTerminal::enter()?;
+    let terminal = RawTerminal::enter(raw_input)?;
     let input = tokio::io::unix::AsyncFd::new(TerminalInput(terminal.fd()))?;
     let mut window_changed = signal(SignalKind::window_change())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut hangup = signal(SignalKind::hangup())?;
-    let mut cursor = (None, 0_u64);
+    let mut cursor = AttachmentOutput {
+        epoch: expected_binding.map(|binding| binding.transcript_epoch),
+        ..AttachmentOutput::default()
+    };
+    let mut control_revision = None;
     let mut ticker = tokio::time::interval(Duration::from_millis(50));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut immediate_catch_up = false;
@@ -2760,18 +3048,21 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
     let mut last_control_sync = Instant::now() - Duration::from_millis(250);
     let mut input_bytes = [0_u8; 16 * 1024];
     let mut output = std::io::stdout().lock();
+    let mut size = terminal_size(terminal.fd());
     if owns_input {
-        if let Some((rows, cols)) = terminal_size() {
-            owns_input = attachment_input_request(
-                &mut connection,
-                &ControlRequest::AttachmentResize { rows, cols },
-                persistent_cmux_surface,
-            )
-            .await?;
-        }
+        let (rows, cols) = size.context(PRESENTATION_REQUIRED)?;
+        owns_input = attachment_input_request(
+            &mut connection,
+            &ControlRequest::AttachmentResize { rows, cols },
+            persistent_cmux_surface,
+        )
+        .await?
+        .is_some();
     }
     loop {
         let mut poll_output = false;
+        let mut resized = false;
+        let mut received = None;
         tokio::select! {
             _ = ticker.tick(), if !immediate_catch_up => {
                 poll_output = true;
@@ -2783,36 +3074,12 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
             }
             read = read_terminal_input(&input, &mut input_bytes) => {
                 let count = read?;
-                match attachment_input_action(&input_bytes[..count], owns_input) {
-                    AttachmentInputAction::Detach => {
-                        let request = ControlRequest::AttachmentDetach {
-                            return_keyboard: owns_input && count == 1 && input_bytes[0] == 0x1d,
-                        };
-                        attachment_request(&mut connection, &request).await?;
-                        return Ok(());
-                    }
-                    AttachmentInputAction::Forward => {
-                        owns_input = attachment_input_request(
-                            &mut connection,
-                            &ControlRequest::AttachmentSendInput {
-                                data_base64: base64::engine::general_purpose::STANDARD.encode(&input_bytes[..count]),
-                            },
-                            persistent_cmux_surface,
-                        )
-                        .await?;
-                    }
-                    AttachmentInputAction::Ignore => {}
-                }
+                received = Some(count);
+                poll_output = immediate_catch_up
+                    && attachment_input_action(&input_bytes[..count], false) != AttachmentInputAction::Detach;
             }
-            _ = window_changed.recv(), if owns_input && persistent_authority != PersistentCmuxInputAuthority::Hold => {
-                if let Some((rows, cols)) = terminal_size() {
-                    owns_input = attachment_input_request(
-                        &mut connection,
-                        &ControlRequest::AttachmentResize { rows, cols },
-                        persistent_cmux_surface,
-                    )
-                    .await?;
-                }
+            _ = window_changed.recv() => {
+                resized = true;
             }
             _ = terminate.recv() => {
                 let _ = attachment_request(&mut connection, &ControlRequest::AttachmentDetach { return_keyboard: false }).await;
@@ -2854,6 +3121,13 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                             return Ok(());
                         }
                         let next_authority = persistent_cmux_input_authority(&response.result);
+                        let revision = response.result["control_revision"].as_i64();
+                        let changed =
+                            next_authority != persistent_authority || control_revision != revision;
+                        if changed {
+                            cursor.pause();
+                            control_revision = revision;
+                        }
                         let mut next_owns_input =
                             next_authority == PersistentCmuxInputAuthority::Control;
                         if next_authority == PersistentCmuxInputAuthority::Hold {
@@ -2862,18 +3136,17 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                                     "cmux presentation is uncertain; this attachment remains connected for output but holds all input authority until a later authenticated sync resolves the exact surface",
                                 ));
                             }
-                        } else if next_owns_input
-                            && persistent_authority != PersistentCmuxInputAuthority::Control
-                        {
+                        } else if next_owns_input && (changed || !owns_input) {
                             attachment_notice("Argus Prime keyboard-control intent is active on this authenticated attachment; Ctrl-] detaches and releases it without stopping the provider");
-                            if let Some((rows, cols)) = terminal_size() {
-                                next_owns_input = attachment_input_request(
-                                    &mut connection,
-                                    &ControlRequest::AttachmentResize { rows, cols },
-                                    true,
-                                )
-                                .await?;
-                            }
+                            size = cursor.display_size(&terminal, true)?;
+                            let (rows, cols) = size.context(PRESENTATION_REQUIRED)?;
+                            next_owns_input = attachment_input_request(
+                                &mut connection,
+                                &ControlRequest::AttachmentResize { rows, cols },
+                                true,
+                            )
+                            .await?
+                            .is_some();
                             last_renewal = Instant::now();
                         } else if !next_owns_input && owns_input {
                             attachment_notice(response.result["message"].as_str().unwrap_or(
@@ -2892,6 +3165,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                         ));
                         persistent_authority = PersistentCmuxInputAuthority::ViewOnly;
                         owns_input = false;
+                        cursor.pause();
                     }
                 }
             }
@@ -2908,6 +3182,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                     Ok(_) => last_renewal = Instant::now(),
                     Err(error) => {
                         owns_input = false;
+                        cursor.pause();
                         if connection.is_poisoned() {
                             return Err(error);
                         }
@@ -2915,8 +3190,98 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                     }
                 }
             }
-            immediate_catch_up =
-                catch_up_attachment(&mut connection, &mut cursor, &mut output).await?;
+            immediate_catch_up = catch_up_attachment(
+                &mut connection,
+                &mut cursor,
+                &mut output,
+                &terminal,
+                owns_input,
+            )
+            .await?;
+        }
+        if poll_output || resized {
+            let current = cursor.display_size(&terminal, owns_input)?;
+            if resized || current != size {
+                size = current;
+                if owns_input {
+                    let (rows, cols) = size.context(PRESENTATION_REQUIRED)?;
+                    cursor.pause();
+                    owns_input = attachment_input_request(
+                        &mut connection,
+                        &ControlRequest::AttachmentResize { rows, cols },
+                        persistent_cmux_surface,
+                    )
+                    .await?
+                    .is_some();
+                } else {
+                    // A local viewer resize has no corresponding server resize.
+                    cursor.invalidate_view();
+                }
+            }
+            // Readiness notifications cannot establish that the terminal is
+            // empty. Drain at most one nonblocking chunk per turn until EAGAIN.
+            if !cursor.armed && cursor.ready && owns_input && received.is_none() {
+                match try_terminal_input(input.get_ref(), &mut input_bytes) {
+                    Ok(count) => received = Some(count),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        cursor.armed = true;
+                        cursor.discarded = false;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        if let Some(count) = received {
+            let bytes = &input_bytes[..count];
+            match attachment_input_action(bytes, owns_input && cursor.armed) {
+                AttachmentInputAction::Detach => {
+                    let request = ControlRequest::AttachmentDetach {
+                        return_keyboard: owns_input && bytes == [0x1d],
+                    };
+                    attachment_request(&mut connection, &request).await?;
+                    return Ok(());
+                }
+                AttachmentInputAction::Forward => {
+                    // A ready read can win the same select turn as SIGWINCH.
+                    if cursor.display_size(&terminal, true)? != size {
+                        cursor.invalidate_view();
+                        cursor.discard_input();
+                        continue;
+                    }
+                    let request = ControlRequest::AttachmentSendInput {
+                        withheld_notice_ack: cursor.private_id.map(|id| id.to_string()),
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    };
+                    let reply = attachment_input_request(
+                        &mut connection,
+                        &request,
+                        persistent_cmux_surface,
+                    )
+                    .await;
+                    match reply {
+                        Err(error) if error.is::<control::InputHeld>() => {
+                            attachment_notice(&error.to_string());
+                            cursor.armed = false;
+                            cursor.ready = false;
+                            immediate_catch_up = true;
+                        }
+                        Err(error) => return Err(error),
+                        Ok(Some(result)) if result == serde_json::json!({"written": count}) => {}
+                        Ok(Some(_)) => bail!(
+                            "Typing may have reached the agent. Check the prompt before typing again."
+                        ),
+                        Ok(None) => {
+                            owns_input = false;
+                            cursor.pause();
+                        }
+                    }
+                }
+                AttachmentInputAction::Ignore => {
+                    if owns_input || persistent_authority == PersistentCmuxInputAuthority::Hold {
+                        cursor.discard_input();
+                    }
+                }
+            }
         }
     }
 }
@@ -4527,6 +4892,17 @@ mod attach_input_tests {
         });
         let authority = persistent_cmux_input_authority(&unknown_live);
         assert_eq!(authority, PersistentCmuxInputAuthority::Hold);
+        let notice = uuid::Uuid::new_v4();
+        let mut output = super::AttachmentOutput {
+            private_id: Some(notice),
+            private_shown: true,
+            ready: true,
+            armed: true,
+            ..Default::default()
+        };
+        output.pause();
+        assert_eq!(output.revoked_id, Some(notice));
+        assert!(!output.private_shown && !output.ready && !output.armed);
         assert_eq!(
             attachment_input_action(
                 b"ordinary keys",
@@ -4540,6 +4916,22 @@ mod attach_input_tests {
             PersistentCmuxInputAuthority::Hold,
             "a later unknown_live sync remains Hold rather than reacquiring from durable actual state"
         );
+        assert!(output.needs_notice(notice).is_err());
+        let opening = uuid::Uuid::new_v4();
+        assert!(output.needs_notice(opening).unwrap());
+        output.private_id = Some(opening);
+        output.private_shown = true;
+        assert!(!output.needs_notice(opening).unwrap());
+        let bound = serde_json::json!({
+            "state": "view_only", "actual_input_state": "view_only", "control_revision": 7
+        });
+        assert_eq!(
+            persistent_cmux_input_authority(&bound),
+            PersistentCmuxInputAuthority::ViewOnly
+        );
+        output.pause();
+        assert!(output.needs_notice(opening).is_err());
+        assert!(output.needs_notice(uuid::Uuid::new_v4()).unwrap());
         assert_eq!(
             persistent_cmux_input_authority(&serde_json::json!({
                 "state": "control",

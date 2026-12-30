@@ -13,8 +13,10 @@ struct MacFixtures {
                 try await OfflineFixture.run(fixtureURL: URL(fileURLWithPath: arguments[1]))
             } else if arguments == ["queue"] {
                 queue()
+            } else if arguments == ["watch"] {
+                try watch()
             } else {
-                let usage = "Usage: check-macos-fixtures background | trip-roles | slack <fixture.json> | queue\n"
+                let usage = "Usage: check-macos-fixtures background | trip-roles | slack <fixture.json> | queue | watch\n"
                 FileHandle.standardError.write(Data(usage.utf8))
                 exit(2)
             }
@@ -175,6 +177,229 @@ struct MacFixtures {
         precondition(original?.issue(in: inspection)?.contains("Separate workspace") == true)
         session["launch"]["role"] = "manager"
         precondition(TripSessionProbe(retrying: session, task: task) == nil)
+    }
+
+    @MainActor
+    private static func watch() throws {
+        let root = "/offline-watch"
+        let identity = DesktopIdentity(instanceKey: desktopDigest(root), incarnation: UUID().uuidString)
+        let session: J = [
+            "id": .string(UUID().uuidString), "role_generation_id": .string(UUID().uuidString),
+            "transcript_epoch": .string(UUID().uuidString), "task_id": "task", "attempt_id": "run",
+            "status": "running", "generation_status": "running", "has_newer_generation": false,
+            "terminal_input_supported": true, "capture_state": "capturing", "provider": "claude", "role": "plan_reviewer",
+            "launch": ["cwd": .string(root), "provider": "claude", "role": "plan_reviewer"],
+            "process_identity": ["pid": 42, "process_group_id": 42, "native_start_marker": "fixture", "observed_started_at": "now"]
+        ]
+        func permitted(_ changes: [String: J] = [:], requests: [J] = []) -> Bool {
+            var row = session
+            for (field, value) in changes { row[field] = value }
+            let state: J = ["active_sessions": [row], "permission_requests": .array(requests)]
+            let agent = AgentSession(session: row,
+                                     task: ["id": "task", "project_id": "p", "version": 1, "active_attempt": ["id": "run"]],
+                                     setup: .null, project: ["id": "p", "repository_path": .string(root)], currentSetup: false)
+            return agent.permitsWatchInput(in: state, identity: identity)
+        }
+        let request: J = ["session_id": session["id"], "task_id": "task", "attempt_id": "run",
+                          "role_generation_id": session["role_generation_id"], "actionable": true]
+        precondition(permitted() && !permitted(requests: [request]))
+        precondition(!permitted(["capture_state": "failed"]))
+        precondition(!permitted(["native_prompt": ["dismissal": ["transcript_epoch": "old"]]]))
+        precondition(!permitted(["generation_status": "launch_reserved"]))
+
+        guard let run = WatchBinding(identity: identity, directory: root, session: session) else { preconditionFailure() }
+        let view = WatchOutput.View(run: run, client: UUID(), display: UUID())
+        var display = WatchOutput.Presentation(view)
+        var input = WatchOutput.InputQueue()
+        func frame(_ n: Int64, _ value: String, gap: Bool = false) -> J {
+            ["epoch": .string(run.epoch), "sequence": .int(n), "gap": .bool(gap),
+             "captured_at": "2026-12-29T00:00:00Z", "encoding": gap ? "utf8" : "base64",
+             "data": .string(gap ? value : Data(value.utf8).base64EncodedString())]
+        }
+        func page(_ next: Int64, _ frames: [J] = [], more: Bool = false) -> J {
+            ["next_epoch": .string(run.epoch), "next_sequence": .int(next), "frames": .array(frames), "has_more": .bool(more)]
+        }
+        @MainActor @discardableResult
+        func poll(_ page: J) throws -> WatchOutput.Update {
+            let id = try display.beginPoll()
+            return try display.receive(page, for: id)
+        }
+        @MainActor func decide(_ action: WatchOutput.Action) -> WatchOutput.Decision {
+            display.decide(action, in: display.view, visible: true, owner: action != .take, focused: true, permitted: true)
+        }
+        @MainActor func rendered() -> String {
+            var text = ""
+            display.output.screen.render(cursor: false) { value, _ in text += value }
+            return text
+        }
+        @MainActor func reject(_ page: J) throws {
+            let cursor = display.output.sequence, before = rendered()
+            do {
+                try poll(page)
+                preconditionFailure("Invalid Watch page accepted")
+            } catch DesktopError.invalid {}
+            precondition(!display.current && display.output.sequence == cursor && rendered() == before)
+        }
+        @MainActor func rejectStale(_ page: J, for id: UUID) throws {
+            precondition(!display.awaiting(id) && !display.current)
+            do {
+                _ = try display.receive(page, for: id)
+                preconditionFailure("Stale poll accepted")
+            } catch DesktopError.stale {}
+            precondition(!display.current && display.pendingDraw == nil && decide(.typing) == .deny)
+        }
+
+        precondition(decide(.take) == .deny && decide(.typing) == .deny)
+        try poll(page(0))
+        precondition(display.pendingDraw == nil && decide(.take) == .deny)
+        try poll(page(1, [frame(1, "ready")]))
+        precondition(decide(.take) == .deny)
+        display.didDraw(display.pendingDraw!, visible: true)
+        precondition(decide(.take) == .allow)
+        try poll(page(255, [frame(254, "earlier loss", gap: true), frame(255, "prompt")], more: true))
+        let backlog = display.pendingDraw!
+        display.didDraw(backlog, visible: true, warningPainted: true)
+        precondition(decide(.take) == .deny)
+        try poll(page(255))
+        let ready = display.pendingDraw!
+        display.didDraw(ready, visible: false, warningPainted: true)
+        display.didDraw(backlog, visible: true, warningPainted: true)
+        precondition(decide(.take) == .deny)
+        display.didDraw(ready, visible: true, warningPainted: true)
+        precondition(decide(.take) == .allow && rendered() == "prompt")
+        precondition(display.decide(.typing, in: view, visible: false, owner: true, focused: true, permitted: true) == .deny)
+        precondition(display.decide(.paste, in: view, visible: true, owner: true, focused: false, permitted: true) == .deny)
+        precondition(display.decide(.take, in: view, visible: true, owner: false, focused: false, permitted: false) == .deny)
+        let echo = try display.beginPoll()
+        precondition(decide(.typing) == .hold && decide(.paste) == .hold)
+        precondition(input.append("a", action: .typing, screen: display.output.screen))
+        precondition(input.next(in: display, decide: decide) == nil)
+        let update = try display.receive(page(256, [frame(256, " echo")]), for: echo)
+        precondition(update.recheckHeldInput && rendered() == "prompt echo")
+        input.schedulePoll()
+        precondition(input.append("b", action: .paste, screen: display.output.screen))
+        precondition(input.ready(pollDue: true))
+        let first = input.next(in: display, decide: decide)!
+        precondition(first == ["kind": "attachment_send_input", "data_base64": "YQ=="])
+        precondition(input.next(in: display, decide: decide) == nil && input.queued == 1)
+        try input.confirm(["written": 1])
+        precondition(!input.ready(pollDue: true))
+        try poll(page(256))
+        precondition(input.next(in: display, decide: decide)?["data_base64"] == "Yg==")
+        try input.confirm(["written": 1])
+
+        let loss = page(256, [frame(256, "torn", gap: true)])
+        let lost = try display.beginPoll()
+        display.bind(view)
+        try rejectStale(loss, for: lost)
+        precondition(display.output.sequence == 256 && rendered() == "prompt echo")
+        try poll(loss)
+        let warning = display.pendingDraw!
+        let pending = try poll(loss)
+        precondition(!pending.redraw && display.pendingDraw == warning && rendered().isEmpty)
+        display.didDraw(warning, visible: true)
+        precondition(display.pendingDraw == warning)
+        display.didDraw(warning, visible: true, warningPainted: true)
+        for _ in 0..<2 {
+            let repeatLoss = try poll(loss)
+            precondition(!repeatLoss.redraw && display.pendingDraw == nil && display.output.sequence == 256)
+            precondition(decide(.typing) == .deny && decide(.handBack) == .allow)
+        }
+        var other = frame(256, "torn", gap: true)
+        other["captured_at"] = "2026-12-29T00:00:01Z"
+        try poll(page(256, [other]))
+        let previous = display.pendingDraw!
+        display.bind(.init(run: run, client: view.client, display: UUID()))
+        try poll(page(256, [other]))
+        display.didDraw(previous, visible: true, warningPainted: true)
+        precondition(display.pendingDraw != nil && display.pendingDraw != previous)
+        other["epoch"] = .string("transcript-recovery-" + UUID().uuidString)
+        other["sequence"] = 1
+        try poll(page(257, [other, frame(257, "\u{1b}crecovered")]))
+        let mixed = display.pendingDraw!
+        precondition(display.output.hasGap && rendered() == "recovered" && decide(.typing) == .deny)
+        try poll(page(257))
+        display.didDraw(mixed, visible: true, warningPainted: true)
+        precondition(decide(.typing) == .deny)
+        display.didDraw(display.pendingDraw!, visible: true, warningPainted: true)
+        precondition(decide(.typing) == .allow)
+        let modePoll = try display.beginPoll()
+        precondition(input.append("text", action: .paste, screen: display.output.screen))
+        let mode = try display.receive(page(258, [frame(258, "\u{1b}[?2004h")]), for: modePoll)
+        precondition(!mode.recheckHeldInput && input.next(in: display, decide: decide) == nil)
+        input.discardPending()
+        try reject(page(261, [frame(259, "partial"), frame(261, "skipped")]))
+
+        let outstanding = try display.beginPoll()
+        display.bind(.init(run: run, client: UUID(), display: view.display))
+        try rejectStale(page(258), for: outstanding)
+        precondition(display.output.sequence == 0 && rendered().isEmpty)
+        var privatePage = page(0)
+        privatePage["withheld_notice_id"] = "bad"
+        try reject(privatePage)
+        privatePage["withheld_notice_id"] = .string(UUID().uuidString)
+        var contradictory = privatePage
+        contradictory["frames"] = [frame(1, "unexpected")]
+        try reject(contradictory)
+        try poll(privatePage)
+        let viewer = display.pendingDraw!
+        display.didDraw(viewer, visible: true)
+        display.didDraw(viewer, visible: false, warningPainted: true)
+        precondition(decide(.take) == .deny && rendered().isEmpty)
+        display.didDraw(viewer, visible: true, warningPainted: true)
+        precondition(decide(.take) == .allow)
+        display.bind(.init(run: run, client: UUID(), display: view.display))
+        display.resize((127, 37))
+        try reject(privatePage)
+        privatePage["withheld_notice_id"] = .string(UUID().uuidString)
+        try poll(privatePage)
+        let owner = display.pendingDraw!
+        display.didDraw(viewer, visible: true, warningPainted: true)
+        let repeated = try poll(privatePage)
+        precondition(!repeated.redraw && display.pendingDraw == owner && decide(.typing) == .deny)
+        display.didDraw(owner, visible: true, warningPainted: true)
+        precondition(input.append("x", action: .typing, screen: display.output.screen))
+        let command = input.next(in: display, decide: decide)!
+        precondition(command["withheld_notice_ack"] == privatePage["withheld_notice_id"])
+        precondition(input.append("y", action: .typing, screen: display.output.screen))
+        let held: J = ["ok": false, "result": ["written": 0], "error": "paused"]
+        precondition(TerminalSocket.holdsInput(held, for: command))
+        precondition(!TerminalSocket.holdsInput(held, for: ["kind": "attachment_transcript"]))
+        precondition(!TerminalSocket.holdsInput(held, for: ["kind": "attachment_send_input", "data_base64": ""]))
+        let malformed: [(String, J)] = [
+            ("error", " "), ("result", .null), ("result", ["written": 1]), ("result", ["written": 0, "extra": false])
+        ]
+        for (field, value) in malformed {
+            var refusal = held
+            refusal[field] = value
+            precondition(!TerminalSocket.holdsInput(refusal, for: command), "Accepted malformed \(field)")
+        }
+        display.inputHeld(&input)
+        precondition(input.sending == 0 && input.queued == 0 && decide(.typing) == .deny)
+        let refreshed = try poll(privatePage)
+        precondition(!refreshed.redraw && decide(.typing) == .allow && input.next(in: display, decide: decide) == nil)
+        display.resize((133, 41))
+        precondition(decide(.typing) == .deny && decide(.handBack) == .allow)
+        try reject(privatePage)
+        privatePage["withheld_notice_id"] = .string(UUID().uuidString)
+        try poll(privatePage)
+        display.didDraw(display.pendingDraw!, visible: true, warningPainted: true)
+        precondition(decide(.paste) == .allow)
+        var retired = display
+        let finalPoll = try retired.beginPoll()
+        _ = try retired.receive(page(0), for: finalPoll)
+        precondition(retired.withheldNotice == nil && !retired.current)
+        precondition(input.append("xy", action: .paste, screen: display.output.screen))
+        let resized = input.next(in: display, decide: decide)!
+        precondition(resized["withheld_notice_ack"] == privatePage["withheld_notice_id"])
+        precondition(input.append("z", action: .typing, screen: display.output.screen))
+        do {
+            try input.confirm(["written": 1])
+            preconditionFailure("Partial write confirmed")
+        } catch DesktopError.uncertain {}
+        input.discardPending()
+        precondition(input.queued == 0 && input.sending == 2 && input.next(in: display, decide: decide) == nil)
+        print("Watch fixture passed")
     }
 
     private static func queue() {

@@ -116,6 +116,10 @@ impl DesktopRequest {
     }
 }
 
+fn notice_ack<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(decoder).map(Some)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ControlRequest {
@@ -241,6 +245,12 @@ pub enum ControlRequest {
     AttachmentControlSync,
     AttachmentSendInput {
         data_base64: String,
+        #[serde(
+            default,
+            deserialize_with = "notice_ack",
+            skip_serializing_if = "Option::is_none"
+        )]
+        withheld_notice_ack: Option<String>,
     },
     AttachmentResize {
         rows: u16,
@@ -369,7 +379,23 @@ pub struct ControlResponse {
     pub error: Option<String>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Input paused. Nothing was sent. Check the latest output before typing again.")]
+pub(crate) struct InputHeld;
+
 impl ControlResponse {
+    fn input_held(&self, request: &ControlRequest) -> bool {
+        !self.ok
+            && self.result == serde_json::json!({"written": 0})
+            && self
+                .error
+                .as_ref()
+                .is_some_and(|text| !text.trim().is_empty())
+            && matches!(request, ControlRequest::AttachmentSendInput { data_base64, .. }
+                if base64::engine::general_purpose::STANDARD.decode(data_base64)
+                    .is_ok_and(|bytes| !bytes.is_empty()))
+    }
+
     fn success<T: Serialize>(value: T) -> Result<Self> {
         Ok(Self {
             ok: true,
@@ -583,6 +609,9 @@ impl ControlConnection {
                 )
             }
         };
+        if response.input_held(request) {
+            return Err(InputHeld.into());
+        }
         Self::require_success(response)
     }
 
@@ -636,7 +665,16 @@ impl ControlConnection {
                 .await?
                 .context("decode desktop response");
         }
-        Ok(serde_json::from_slice(&line)?)
+        let response: ControlResponse = serde_json::from_slice(&line)?;
+        if matches!(request, ControlRequest::AttachmentSendInput { .. })
+            && (!response.ok || response.error.is_some())
+        {
+            let envelope: serde_json::Value = serde_json::from_slice(&line)?;
+            if response.ok || envelope.as_object().is_none_or(|fields| fields.len() != 3) {
+                bail!("Unexpected input reply. Check Watch before typing again.")
+            }
+        }
+        Ok(response)
     }
 
     fn require_success(response: ControlResponse) -> Result<ControlResponse> {
@@ -663,6 +701,7 @@ fn decode_workspace_response(line: &[u8]) -> Result<ControlResponse> {
 }
 
 struct ConnectionAttachment {
+    output: AttachmentOutput,
     binding: AttachmentBinding,
     owner_id: String,
     lease: Option<String>,
@@ -675,6 +714,189 @@ struct ConnectionState {
     admission: Option<PeerAdmissionProof>,
     peer_identity: PeerProcessIdentity,
     attachment: Option<ConnectionAttachment>,
+}
+
+// Connection-local observation survives a resize or Hold. Permission to type
+// does not. A lost page can be requested again from its original cursor.
+#[derive(Default)]
+struct AttachmentOutput {
+    replay: Option<transcript::AttachmentCursor>,
+    progress: OutputProgress,
+    permit: Option<OutputPermit>,
+    synced_revision: Option<i64>,
+}
+
+#[derive(Default)]
+enum OutputProgress {
+    #[default]
+    Initial,
+    ReadOnly,
+    Observed {
+        binding: AttachmentBinding,
+        stamp: transcript::AttachmentStamp,
+        after: u64,
+        next: u64,
+        needed_at_start: bool,
+        needs_output: bool,
+        idle_loss: bool,
+        clean: bool,
+    },
+    Stale,
+}
+
+struct OutputPermit {
+    lease_hash: Option<String>,
+    revision: Option<i64>,
+    notice: Option<String>,
+    armed: bool,
+}
+
+impl AttachmentOutput {
+    fn evidence<'a>(
+        &'a self,
+        binding: &AttachmentBinding,
+        lease: &str,
+        control: Option<crate::store::CmuxControl<'_>>,
+        acknowledged: Option<&'a str>,
+    ) -> crate::supervisor::InputEvidence<'a> {
+        let permit = self.permit.as_ref().filter(|permit| {
+            permit.armed
+                && permit.revision == control.map(|c| c.directive.desired_revision)
+                && permit
+                    .lease_hash
+                    .as_ref()
+                    .is_some_and(|hash| *hash == crate::auth::hash_secret(lease))
+        });
+        let stamp = match &self.progress {
+            OutputProgress::Observed {
+                binding: observed,
+                stamp,
+                ..
+            } if binding == observed && permit.is_some() => Some(stamp),
+            _ => None,
+        };
+        crate::supervisor::InputEvidence {
+            stamp,
+            notice: permit.and_then(|p| p.notice.as_deref()),
+            acknowledged,
+        }
+    }
+}
+
+impl ConnectionAttachment {
+    fn poll(
+        &mut self,
+        app: &Application,
+        epoch: Option<&str>,
+        after: u64,
+        limit: usize,
+    ) -> Result<ControlResponse> {
+        let previous = std::mem::replace(&mut self.output.progress, OutputProgress::Stale);
+        let mut replay = self.output.replay.take();
+        let prior = self.output.permit.take();
+        if matches!(previous, OutputProgress::Stale) {
+            bail!("Terminal output can no longer be verified. Reconnect and replay from the start.")
+        }
+        let binding = &self.binding;
+        let poll = app
+            .supervisor
+            .attachment_poll(binding, epoch, after, limit, &mut replay)?;
+        let page = poll.page;
+        let Some(stamp) = poll.stamp else {
+            // Failed and retired readers retain their authorized read-only drain.
+            let response = ControlResponse::success(page)?;
+            self.output.replay = replay;
+            self.output.progress = OutputProgress::ReadOnly;
+            return Ok(response);
+        };
+        let gap = page.frames.iter().any(|frame| frame.gap);
+        let idle_loss = gap && page.next_sequence == after && !page.has_more;
+        let needed_at_start = match previous {
+            OutputProgress::Initial if after == 0 => true,
+            OutputProgress::Observed {
+                binding: observed,
+                stamp: last,
+                after: start,
+                next,
+                needed_at_start,
+                needs_output,
+                idle_loss: previous_loss,
+                clean,
+            } if observed == *binding && (after == start || after == next) => {
+                // A repair may introduce the first gap. A second lineage
+                // cannot inherit an indistinguishable outstanding warning.
+                let first_loss = clean && after == next && gap && stamp.same_writer(&last);
+                let retained = stamp.compacted_since(&last) && !(previous_loss && idle_loss);
+                if !stamp.continues(&last) && !retained && !first_loss {
+                    bail!("Terminal output changed. Reopen Watch and replay the output.")
+                }
+                if after == next {
+                    needs_output
+                } else {
+                    needed_at_start
+                }
+            }
+            _ => bail!("Terminal attachment changed. Reopen Watch and replay the output."),
+        };
+        let needs_output = page.frames.iter().fold(needed_at_start, |waiting, frame| {
+            frame.gap || (waiting && frame.data.is_empty())
+        });
+        let next = page.next_sequence;
+        let clean = !needs_output && !gap && !page.has_more && next == stamp.tip;
+        let private = poll.private_output && stamp.tip == 0;
+        self.output.replay = replay;
+        self.output.progress = OutputProgress::Observed {
+            binding: binding.clone(),
+            stamp,
+            after,
+            next,
+            needed_at_start,
+            needs_output,
+            idle_loss,
+            clean,
+        };
+        let mut response = ControlResponse::success(page)?;
+        if !clean && !private {
+            return Ok(response);
+        }
+        let revision = if let Some(surface) = &self.cmux_surface_route_id {
+            let directive = app.store.cmux_attachment_control_directive(
+                surface,
+                app.service_boot_id(),
+                binding,
+                self.cmux_binding_revision
+                    .context("Missing cmux binding revision")?,
+            )?;
+            if !matches!(
+                directive.disposition,
+                CmuxAttachmentControlDisposition::Apply
+            ) || directive.desired_revision != directive.applied_revision
+                || (directive.actual_input_state == "control") != self.lease.is_some()
+            {
+                return Ok(response);
+            }
+            Some(directive.desired_revision)
+        } else {
+            None
+        };
+        let lease_hash = self.lease.as_deref().map(crate::auth::hash_secret);
+        let notice = private.then(|| {
+            prior
+                .filter(|p| p.lease_hash == lease_hash && p.revision == revision)
+                .and_then(|p| p.notice)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+        });
+        if let Some(id) = &notice {
+            response.result["withheld_notice_id"] = id.clone().into();
+        }
+        self.output.permit = Some(OutputPermit {
+            lease_hash,
+            revision,
+            notice,
+            armed: revision == self.output.synced_revision,
+        });
+        Ok(response)
+    }
 }
 
 fn release_claimed_cmux_route(app: &Application, route_id: &str, binding: &AttachmentBinding) {
@@ -1006,12 +1228,23 @@ fn apply_persistent_input(
 fn with_attachment_input<T>(
     app: &Application,
     connection: &mut ConnectionState,
-    operation: impl FnOnce(&AttachmentBinding, &str, Option<crate::store::CmuxControl<'_>>) -> Result<T>,
+    operation: impl FnOnce(
+        &AttachmentBinding,
+        &str,
+        Option<crate::store::CmuxControl<'_>>,
+        &AttachmentOutput,
+    ) -> Result<T>,
 ) -> Result<T> {
     let attachment = connection.attachment()?;
     let Some(surface) = attachment.cmux_surface_route_id.as_deref() else {
         let (binding, lease) = connection.lease()?;
-        return operation(binding, lease, None);
+        let result = operation(binding, lease, None, &attachment.output);
+        if result.is_err() {
+            if let Some(attachment) = &mut connection.attachment {
+                attachment.output.permit = None;
+            }
+        }
+        return result;
     };
     let result = (|| {
         let binding = &attachment.binding;
@@ -1034,9 +1267,17 @@ fn with_attachment_input<T>(
         if app.supervisor.establish_attachment(&binding.session_id)? != *binding {
             bail!("persistent cmux attachment binding is stale")
         }
-        operation(binding, connection.lease()?.1, Some(control))
+        operation(
+            binding,
+            connection.lease()?.1,
+            Some(control),
+            &attachment.output,
+        )
     })();
     if let Err(error) = &result {
+        if let Some(attachment) = &mut connection.attachment {
+            attachment.output.permit = None;
+        }
         let reason = match error.downcast_ref::<crate::supervisor::TerminalEffectUncertain>() {
             Some(uncertain) => uncertain.to_string(),
             None => {
@@ -1551,13 +1792,19 @@ fn check_desktop_identity(app: &Application, key: &str, incarnation: &str) -> Re
 
 fn decode_control_request(line: &[u8]) -> Result<(ControlRequest, bool, bool)> {
     let request = serde_json::from_slice(line).map_err(|_| {
-        if serde_json::from_slice::<serde_json::Value>(line)
-            .is_ok_and(|value| value["kind"] == "hello")
-        {
-            anyhow!("duplicate hello")
-        } else {
-            anyhow!("malformed control request")
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) {
+            if value["kind"] == "hello" {
+                return anyhow!("duplicate hello");
+            }
+            if value["kind"] == "attachment_send_input"
+                && value.get("withheld_notice_ack").is_some()
+            {
+                return anyhow!(
+                    "Cannot verify private typing. Reconnect with a matching AgentPane client."
+                );
+            }
         }
+        anyhow!("malformed control request")
     })?;
     // Serde discards unknown envelope and CLI fields. Preserve compatibility
     // without giving extended requests access to reserved workers.
@@ -2259,6 +2506,7 @@ fn dispatch(
                     binding_revision,
                 )?;
                 connection.attachment = Some(ConnectionAttachment {
+                    output: AttachmentOutput::default(),
                     binding: binding.clone(),
                     owner_id,
                     lease: None,
@@ -2307,6 +2555,7 @@ fn dispatch(
             };
             let ownership = if view_only || !control_available {
                 connection.attachment = Some(ConnectionAttachment {
+                    output: AttachmentOutput::default(),
                     binding: binding.clone(),
                     owner_id: owner_id.clone(),
                     lease: None,
@@ -2327,6 +2576,7 @@ fn dispatch(
                         }
                     };
                 connection.attachment = Some(ConnectionAttachment {
+                    output: AttachmentOutput::default(),
                     binding: binding.clone(),
                     owner_id: owner_id.clone(),
                     lease: Some(lease),
@@ -2342,6 +2592,7 @@ fn dispatch(
                 {
                     Ok((lease, expires_at)) => {
                         connection.attachment = Some(ConnectionAttachment {
+                            output: AttachmentOutput::default(),
                             binding: binding.clone(),
                             owner_id: owner_id.clone(),
                             lease: Some(lease),
@@ -2354,6 +2605,7 @@ fn dispatch(
                     Err(error) => match app.store.active_input_lease_owner(&session_id) {
                         Ok(Some((active_owner, active_expires_at))) => {
                             connection.attachment = Some(ConnectionAttachment {
+                                output: AttachmentOutput::default(),
                                 binding: binding.clone(),
                                 owner_id: owner_id.clone(),
                                 lease: None,
@@ -2404,18 +2656,26 @@ fn dispatch(
             after_epoch,
             after_sequence,
             limit_bytes,
-        } => {
-            let binding = &connection.attachment()?.binding;
-            ControlResponse::success(app.supervisor.attachment_transcript(
-                binding,
+        } => connection
+            .attachment
+            .as_mut()
+            .context("Attach to a session before reading terminal output")?
+            .poll(
+                app,
                 after_epoch.as_deref(),
                 after_sequence,
                 limit_bytes.min(512 * 1024),
-            )?)
-        }
+            ),
         ControlRequest::AttachmentControlSync => {
             let (binding, owner_id, surface_route_id, binding_revision) =
                 persistent_attachment_parts(connection)?;
+            // Opening can finish between a Hold reply and the next sync. A
+            // notice polled in that interval belongs to the pre-sync view.
+            let prior = connection.attachment.as_mut().and_then(|attachment| {
+                let output = &mut attachment.output;
+                let synced = output.synced_revision.take();
+                output.permit.take().filter(|p| p.revision == synced)
+            });
             let directive = app.store.cmux_attachment_control_directive(
                 &surface_route_id,
                 app.service_boot_id(),
@@ -2466,15 +2726,27 @@ fn dispatch(
                     "cmux presentation is uncertain. Input is on hold.",
                 ));
             }
-            ControlResponse::success(persistent_sync_payload(&surface, outcome?))
+            let message = outcome?;
+            if let Some(attachment) = &mut connection.attachment {
+                attachment.output.synced_revision = Some(surface.control_revision);
+                attachment.output.permit = prior.filter(|p| {
+                    surface.surface_state == "open"
+                        && surface.attachment_state == "live"
+                        && surface.applied_revision == surface.control_revision
+                        && p.revision == Some(surface.control_revision)
+                        && p.lease_hash == attachment.lease.as_deref().map(crate::auth::hash_secret)
+                });
+            }
+            ControlResponse::success(persistent_sync_payload(&surface, message))
         }
         ControlRequest::AttachmentRenew { seconds } => {
-            let result = with_attachment_input(app, connection, |binding, lease, control| {
+            let result = with_attachment_input(app, connection, |binding, lease, control, _| {
                 app.supervisor
                     .renew_bound_input(binding, lease, seconds, control)
             });
             if result.is_err() {
                 if let Some(attachment) = connection.attachment.as_mut() {
+                    attachment.output.permit = None;
                     if attachment.cmux_surface_route_id.is_none() {
                         attachment.lease = None;
                     }
@@ -2483,16 +2755,49 @@ fn dispatch(
             let expires_at = result?;
             ControlResponse::success(serde_json::json!({"mode":"owner","expires_at":expires_at}))
         }
-        ControlRequest::AttachmentSendInput { data_base64 } => {
+        ControlRequest::AttachmentSendInput {
+            data_base64,
+            withheld_notice_ack,
+        } => {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
-            with_attachment_input(app, connection, |binding, lease, control| {
-                app.supervisor
-                    .write_bound_input(binding, lease, &bytes, None, control)
-            })?;
-            ControlResponse::success(serde_json::json!({"written":bytes.len()}))
+            let outcome =
+                with_attachment_input(app, connection, |binding, lease, control, output| {
+                    let evidence =
+                        output.evidence(binding, lease, control, withheld_notice_ack.as_deref());
+                    app.supervisor.write_bound_input(
+                        binding,
+                        lease,
+                        &bytes,
+                        None,
+                        control,
+                        Some(evidence),
+                    )
+                })?;
+            match outcome {
+                crate::supervisor::InputOutcome::Held => {
+                    if let Some(permit) = connection
+                        .attachment
+                        .as_mut()
+                        .and_then(|a| a.output.permit.as_mut())
+                    {
+                        permit.armed = false;
+                    }
+                    Ok(ControlResponse {
+                        ok: false,
+                        result: serde_json::json!({"written": 0}),
+                        error: Some(InputHeld.to_string()),
+                    })
+                }
+                crate::supervisor::InputOutcome::Written => {
+                    ControlResponse::success(serde_json::json!({"written":bytes.len()}))
+                }
+            }
         }
         ControlRequest::AttachmentResize { rows, cols } => {
-            with_attachment_input(app, connection, |binding, lease, control| {
+            if let Some(attachment) = &mut connection.attachment {
+                attachment.output.permit = None;
+            }
+            with_attachment_input(app, connection, |binding, lease, control, _| {
                 app.supervisor
                     .resize_bound_attachment(binding, lease, rows, cols, control)
             })?;
@@ -4249,6 +4554,7 @@ mod tests {
             assert!(error.to_string().contains("audit-token admission proof"));
         }
         connection.attachment = Some(ConnectionAttachment {
+            output: AttachmentOutput::default(),
             binding,
             owner_id: "observer".into(),
             lease: None,
@@ -4532,6 +4838,7 @@ mod tests {
             ControlRequest::AttachmentRenew { seconds: 30 },
             ControlRequest::AttachmentControlSync,
             ControlRequest::AttachmentSendInput {
+                withheld_notice_ack: None,
                 data_base64: "eA==".into(),
             },
             ControlRequest::AttachmentResize { rows: 24, cols: 80 },
@@ -4542,6 +4849,25 @@ mod tests {
         assert!(requests.iter().all(|request| {
             !blocking_control_request(request)
                 && control_request_allowed(ClientKind::Attachment, request)
+        }));
+        let input = &requests[4];
+        let legacy = serde_json::json!({"kind":"attachment_send_input", "data_base64":"eA=="});
+        assert_eq!(serde_json::to_value(input).unwrap(), legacy);
+        let mut invalid = legacy;
+        invalid["withheld_notice_ack"] = serde_json::Value::Null;
+        assert!(decode_control_request(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        let mut held = ControlResponse::failure(anyhow!("older refusal"));
+        assert!(!held.input_held(input));
+        held.result = serde_json::json!({"written":0, "extra":false});
+        assert!(!held.input_held(input));
+        held.result = serde_json::json!({"written":0});
+        assert!(held.input_held(input));
+        held.error = Some(" ".into());
+        assert!(!held.input_held(input));
+        held.error = Some(InputHeld.to_string());
+        assert!(!held.input_held(&ControlRequest::AttachmentSendInput {
+            data_base64: String::new(),
+            withheld_notice_ack: None,
         }));
         let (root, _app, binding) = control_test_application();
         for request in [
@@ -4683,8 +5009,16 @@ mod tests {
     }
 
     #[test]
-    fn persistent_attachment_sync_during_create_holds_until_surface_is_bound() {
-        let (root, app, binding) = control_test_application();
+    fn persistent_attachment_sync_during_create_holds_until_surface_is_bound() -> Result<()> {
+        let (root, app, mut binding) = control_test_application();
+        app.store.lock()?.execute(
+            r#"INSERT INTO task_workspace_plans(task_id,branch,reviewed_base,review_json,explicit_review,reserved_base)
+               VALUES('task','work','base','{"copies":["setup"]}',1,'base')"#,
+            [],
+        )?;
+        let sink = app
+            .supervisor
+            .attach_keyboard_fixture(&mut binding, std::io::sink(), None)?;
         let boot = app.service_boot_id();
         let (workspace, _) = app.store.reserve_cmux_task_workspace(boot, "task").unwrap();
         let (surface, _) = app
@@ -4707,14 +5041,10 @@ mod tests {
         let mut connection = persistent_connection(binding.clone(), &connected, String::new());
         connection.attachment.as_mut().unwrap().lease = None;
         let (shutdown, _) = watch::channel(false);
-        let sync = dispatch(
-            ControlRequest::AttachmentControlSync,
-            &app,
-            &shutdown,
-            &serde_json::json!({}),
-            &mut connection,
-        )
-        .unwrap();
+        let send = |connection: &mut ConnectionState, request| {
+            dispatch(request, &app, &shutdown, &serde_json::json!({}), connection)
+        };
+        let sync = send(&mut connection, ControlRequest::AttachmentControlSync)?;
         assert_eq!(sync.result["state"], "unknown_live");
         assert_eq!(sync.result["actual_input_state"], "view_only");
         assert!(connection.attachment.as_ref().unwrap().lease.is_none());
@@ -4733,7 +5063,40 @@ mod tests {
             persistent_sync_payload(&opened, "bound")["state"],
             "view_only"
         );
-        std::fs::remove_dir_all(root).unwrap();
+        let notice = |connection: &mut ConnectionState| -> Result<String> {
+            let poll = ControlRequest::AttachmentTranscript {
+                after_epoch: Some(binding.transcript_epoch.clone()),
+                after_sequence: 0,
+                limit_bytes: 65536,
+            };
+            Ok(send(connection, poll)?.result["withheld_notice_id"]
+                .as_str()
+                .context("missing private notice")?
+                .to_owned())
+        };
+        let opening = notice(&mut connection)?;
+        assert_eq!(notice(&mut connection)?, opening);
+        assert!(
+            !connection
+                .attachment()?
+                .output
+                .permit
+                .as_ref()
+                .unwrap()
+                .armed
+        );
+        let sync = send(&mut connection, ControlRequest::AttachmentControlSync)?;
+        assert_eq!(sync.result["state"], "view_only");
+        let current = notice(&mut connection)?;
+        assert_ne!(current, opening);
+        send(&mut connection, ControlRequest::AttachmentControlSync)?;
+        assert_eq!(notice(&mut connection)?, current);
+        assert!(connection.attachment()?.lease.is_none());
+        drop(sink);
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        drop(app);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -4888,6 +5251,7 @@ mod tests {
             admission: None,
             peer_identity: PeerProcessIdentity::new(1, "persistent-control-peer".into()).unwrap(),
             attachment: Some(ConnectionAttachment {
+                output: AttachmentOutput::default(),
                 binding,
                 owner_id: "persistent-control-test-owner".to_owned(),
                 lease: Some(lease),
@@ -5239,9 +5603,11 @@ mod tests {
         match operation {
             "renewal" => ControlRequest::AttachmentRenew { seconds: 30 },
             "input" => ControlRequest::AttachmentSendInput {
+                withheld_notice_ack: None,
                 data_base64: "eA==".to_owned(),
             },
             "return" | "paste" => ControlRequest::AttachmentSendInput {
+                withheld_notice_ack: None,
                 data_base64: base64::engine::general_purpose::STANDARD.encode(
                     if operation == "return" {
                         "\r"
@@ -5257,6 +5623,8 @@ mod tests {
 
     #[test]
     fn persistent_operations_recheck_surface_and_reconcile_late_failures() -> Result<()> {
+        use std::io::Write;
+
         for (change, operation) in [
             ("unknown", "input"),
             ("unknown", "return"),
@@ -5267,34 +5635,391 @@ mod tests {
             ("workspace", "resize"),
             ("replacement", "input"),
             ("partial", "paste"),
+            ("private", "return"),
+            ("private_repair", "input"),
+            ("missing_ack", "return"),
+            ("stale_ack", "return"),
+            ("other_view", "return"),
+            ("replaced_gap", "input"),
+            ("retiring_gap", "unchanged"),
+            ("retiring_gap", "before_drain"),
+            ("retiring_gap", "after_drain"),
+            ("retiring_gap", "direct"),
+            ("retiring_gap", "removed"),
+            ("retiring_gap", "misplaced"),
+            ("failed_reader", "return"),
+            ("ignored_failure", "return"),
             ("valid", "input"),
         ] {
             let (root, app, mut binding) = control_test_application();
             let output = root.join("keyboard-output");
             let file = std::fs::File::create(&output)?;
-            if change == "partial" {
+            let finish = |app: Application| -> Result<()> {
+                std::fs::remove_dir(&app.paths.socket_dir)?;
+                drop(app);
+                std::fs::remove_dir_all(&root)?;
+                Ok(())
+            };
+            let private = matches!(
+                change,
+                "private"
+                    | "private_repair"
+                    | "missing_ack"
+                    | "stale_ack"
+                    | "other_view"
+                    | "ignored_failure"
+            );
+            if private {
+                app.store.lock()?.execute(
+                    r#"INSERT INTO task_workspace_plans(task_id,branch,reviewed_base,review_json,explicit_review,reserved_base)
+                       VALUES('task','work','base','{"copies":["setup"]}',1,'base')"#,
+                    [],
+                )?;
+            }
+            let sink = if change == "partial" {
                 // The fixed buffer accepts one byte and then reports WriteZero.
                 let sink = std::io::Cursor::new(vec![0u8; 1].into_boxed_slice());
                 app.supervisor
-                    .attach_keyboard_fixture(&mut binding, sink, Some(false))?;
+                    .attach_keyboard_fixture(&mut binding, sink, Some(false))?
             } else {
                 app.supervisor
-                    .attach_keyboard_fixture(&mut binding, file, Some(false))?;
-            }
+                    .attach_keyboard_fixture(&mut binding, file, Some(false))?
+            };
             let boot = app.service_boot_id();
             let surface = open_persistent_surface(&app, boot, &binding);
             let (surface, lease) = grant_persistent_controller(&app, boot, &binding, &surface);
             let mut connection = persistent_connection(binding.clone(), &surface, lease.clone());
-            let (shutdown, _) = watch::channel(false);
-            let mut send = |request| {
-                dispatch(
-                    request,
-                    &app,
-                    &shutdown,
-                    &serde_json::json!({}),
-                    &mut connection,
-                )
+            let receipts = || -> Result<i64> {
+                Ok(app.store.lock()?.query_row(
+                    "SELECT COUNT(*) FROM audit_events WHERE entity_id=?1
+                     AND event_code IN ('first_use.keyboard_reserved','first_use.keyboard_submitted')",
+                    [&binding.session_id],
+                    |row| row.get(0),
+                )?)
             };
+            let assert_no_input = || -> Result<()> {
+                assert!(std::fs::read(&output)?.is_empty(), "{change}/{operation}");
+                assert_eq!(receipts()?, 0, "{change}/{operation}");
+                Ok(())
+            };
+            let tear_tail = || -> Result<()> {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(sink.path()?)?
+                    .write_all(b"{")?;
+                Ok(())
+            };
+            let (shutdown, _) = watch::channel(false);
+            let dispatch_to = |state: &mut ConnectionState, request| {
+                dispatch(request, &app, &shutdown, &serde_json::json!({}), state)
+            };
+            let mut send = |request| dispatch_to(&mut connection, request);
+            assert_eq!(
+                send(ControlRequest::AttachmentControlSync)?.result["state"],
+                "control"
+            );
+            let poll = |after_sequence, limit_bytes| ControlRequest::AttachmentTranscript {
+                after_epoch: Some(binding.transcript_epoch.clone()),
+                after_sequence,
+                limit_bytes,
+            };
+            let replay = |after| -> Result<_> {
+                let mut viewer = ConnectionState {
+                    admission: None,
+                    peer_identity: PeerProcessIdentity::new(1, "viewer".into()).unwrap(),
+                    attachment: None,
+                };
+                let mut watch = |request| dispatch_to(&mut viewer, request);
+                watch(ControlRequest::Attach {
+                    session_id: binding.session_id.clone(),
+                    owner_id: "other-view".into(),
+                    seconds: 30,
+                    takeover: false,
+                    view_only: true,
+                    expected_binding: Some(binding.clone()),
+                    cmux_route_id: None,
+                    cmux_surface_route_id: None,
+                    cmux_binding_revision: None,
+                })?;
+                let first = watch(poll(0, 65536))?.result;
+                let next = watch(poll(after, 65536))?.result;
+                watch(ControlRequest::AttachmentDetach {
+                    return_keyboard: false,
+                })?;
+                Ok((first, next))
+            };
+            if change == "private_repair" {
+                tear_tail()?;
+                assert!(send(poll(0, 65536)).is_err());
+                assert!(send(late_persistent_request(operation)).is_err());
+                assert_no_input()?;
+                drop(sink);
+                finish(app)?;
+                continue;
+            }
+            let first = send(poll(0, 65536))?.result;
+            assert_eq!(first["frames"], serde_json::json!([]));
+            if private {
+                let notice = |page: &serde_json::Value| {
+                    page["withheld_notice_id"].as_str().map(str::to_owned)
+                };
+                let id = notice(&first).context("private notice")?;
+                assert_eq!(send(poll(0, 65536))?.result, first);
+                assert!(std::fs::read(sink.path()?)?.is_empty());
+                send(late_persistent_request("resize"))?;
+                let next = notice(&send(poll(0, 65536))?.result).context("resized notice")?;
+                assert_ne!(next, id);
+                let withheld_notice_ack = match change {
+                    "missing_ack" => None,
+                    "stale_ack" => Some(id),
+                    "other_view" => {
+                        let (viewer, retry) = replay(0)?;
+                        assert_eq!(viewer, retry);
+                        Some(notice(&viewer).context("viewer notice")?)
+                    }
+                    _ => Some(next),
+                };
+                if change == "ignored_failure" {
+                    app.store.lock()?.execute_batch(
+                        "CREATE TEMP TRIGGER ignore_failure BEFORE UPDATE OF capture_state ON sessions
+                         WHEN NEW.capture_state='failed' BEGIN SELECT RAISE(IGNORE); END;",
+                    )?;
+                    app.supervisor.fail_keyboard_capture(&binding.session_id)?;
+                    app.store.lock()?.query_row(
+                        "SELECT 1 FROM sessions WHERE status='running' AND capture_state='capturing'",
+                        [], |_| Ok(()),
+                    )?;
+                }
+                let result = send(ControlRequest::AttachmentSendInput {
+                    data_base64: "DQ==".into(),
+                    withheld_notice_ack,
+                });
+                if change == "private" {
+                    assert_eq!(result?.result["written"], 1);
+                    assert_eq!(std::fs::read(&output)?, b"\r");
+                    app.store.mark_cmux_session_surface_observation_unknown(
+                        &surface.id,
+                        boot,
+                        "hold",
+                    )?;
+                    assert_eq!(
+                        send(ControlRequest::AttachmentControlSync)?.result["state"],
+                        "unknown_live"
+                    );
+                } else if change == "ignored_failure" {
+                    assert!(!result?.ok);
+                } else {
+                    assert!(result.unwrap_err().to_string().contains("Private setup"));
+                }
+                if matches!(change, "private" | "ignored_failure") {
+                    assert!(send(poll(0, 65536))?
+                        .result
+                        .get("withheld_notice_id")
+                        .is_none());
+                }
+                if change != "private" {
+                    assert_no_input()?;
+                }
+                drop(sink);
+                finish(app)?;
+                continue;
+            }
+            assert!(first.get("withheld_notice_id").is_none());
+            if change == "valid" {
+                let held = send(late_persistent_request("return"))?;
+                assert!(held.input_held(&late_persistent_request("return")));
+                assert!(!held.input_held(&late_persistent_request("resize")));
+            }
+            sink.append(b"prompt")?;
+            assert_eq!(send(poll(0, 65536))?.result["next_sequence"], 1);
+            if matches!(change, "replaced_gap" | "retiring_gap") {
+                tear_tail()?;
+                assert!(!send(late_persistent_request("input"))?.ok);
+                let lost = send(poll(1, 65536))?.result;
+                assert_eq!(lost["frames"][0]["gap"], true);
+                if change == "retiring_gap" {
+                    let path = sink.path()?;
+                    let id = &binding.session_id;
+                    let epoch = &binding.transcript_epoch;
+                    // Keep the fixture reader attached while its stored binding drains.
+                    let db = app.store.lock()?;
+                    db.execute(
+                        r#"UPDATE sessions SET status='exited',launch_state='finished',
+                           exit_json='{"process_group_quiescent":true}' WHERE id=?1"#,
+                        [id],
+                    )?;
+                    db.execute(
+                        "UPDATE role_generations SET status='exited' WHERE id=?1",
+                        [&binding.role_generation_id],
+                    )?;
+                    drop(db);
+                    let staged = matches!(operation, "unchanged" | "after_drain");
+                    if staged {
+                        assert_eq!(send(poll(1, 65536))?.result, lost);
+                    }
+                    let advancing = matches!(operation, "removed" | "misplaced");
+                    if advancing {
+                        sink.append(b"next")?;
+                    }
+                    drop(sink);
+                    if staged {
+                        assert_eq!(send(poll(1, 65536))?.result, lost);
+                    }
+                    if operation != "before_drain" {
+                        let process = serde_json::to_string(&binding.process)?;
+                        assert!(app.store.mark_capture_complete(id, epoch, &process, None)?);
+                    }
+                    if operation == "unchanged" {
+                        let scans = transcript::SCAN_COUNTS.get();
+                        assert_eq!(send(poll(1, 65536))?.result, lost);
+                        assert_eq!(transcript::SCAN_COUNTS.get(), scans);
+                    } else {
+                        let mut bytes = std::fs::read(&path)?;
+                        if operation == "removed" {
+                            crate::config::atomic_write(&path, &bytes)?;
+                            let page = send(poll(1, 65536))?.result;
+                            assert_eq!(page["frames"][0]["gap"], true);
+                            assert_eq!(
+                                page["frames"][0]["captured_at"],
+                                lost["frames"][0]["captured_at"]
+                            );
+                            assert_eq!(page["frames"][1]["sequence"], 2);
+                        }
+                        if advancing {
+                            // Retry from 1 even if the mixed reply was discarded.
+                            let mut records = bytes.split_inclusive(|&byte| byte == b'\n');
+                            let first = records.next().context("prompt")?;
+                            let warning = records.next().context("warning")?;
+                            let next = records.next().context("next")?;
+                            let mut replacement = [first, next].concat();
+                            if operation == "misplaced" {
+                                replacement.extend_from_slice(warning);
+                            }
+                            bytes = replacement;
+                        }
+                        crate::config::atomic_write(&path, &bytes)?;
+                        assert!(send(poll(1, 65536))
+                            .unwrap_err()
+                            .to_string()
+                            .contains("changed after a gap"));
+                        assert!(send(poll(1, 65536))
+                            .unwrap_err()
+                            .to_string()
+                            .contains("Reconnect and replay from the start"));
+                    }
+                    assert_no_input()?;
+                    finish(app)?;
+                    continue;
+                }
+                // The new writer inherits exactly the same stored warning.
+                let replacement = app.supervisor.attach_keyboard_fixture(
+                    &mut binding.clone(),
+                    std::fs::OpenOptions::new().append(true).open(&output)?,
+                    Some(false),
+                )?;
+                assert!(send(poll(1, 65536))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Terminal output changed"));
+                let (first, repeated) = replay(1)?;
+                assert_eq!(first["frames"][1]["gap"], true);
+                assert_eq!(repeated, lost);
+                assert!(std::fs::read(&output)?.is_empty());
+                drop(sink);
+                drop(replacement);
+                finish(app)?;
+                continue;
+            }
+            if change == "failed_reader" {
+                sink.append(b"last")?;
+                app.supervisor.fail_keyboard_capture(&binding.session_id)?;
+                assert!(!send(late_persistent_request("return"))?.ok);
+                let drain = send(poll(1, 65536))?.result;
+                assert_eq!(drain["frames"][0]["sequence"], 2);
+                assert!(!send(late_persistent_request("input"))?.ok);
+                assert_no_input()?;
+                drop(sink);
+                finish(app)?;
+                continue;
+            }
+            let mut after = 257;
+            if change == "valid" {
+                for _ in 2..=256 {
+                    sink.append(b"x")?;
+                }
+                assert_eq!(send(poll(1, 1024))?.result["has_more"], true);
+                assert!(!send(late_persistent_request("input"))?.ok);
+                assert_eq!(send(poll(1, 65536))?.result["next_sequence"], 256);
+                tear_tail()?;
+                let lost = send(poll(256, 65536))?.result;
+                assert_eq!(lost["frames"][0]["gap"], true);
+                assert_eq!(lost["frames"][0]["sequence"], 256);
+                assert_eq!(send(poll(256, 65536))?.result, lost);
+                let held = send(late_persistent_request("return"))?;
+                assert!(!held.ok && held.error.unwrap().contains("Nothing was sent"));
+                assert_eq!(held.result, serde_json::json!({"written":0}));
+                sink.append(b"next")?;
+                let resumed = send(poll(256, 65536))?.result;
+                assert_eq!(resumed["frames"][0]["gap"], true);
+                assert_eq!(resumed["frames"][1]["sequence"], 257);
+                assert!(!send(late_persistent_request("input"))?.ok);
+                send(poll(257, 65536))?;
+                send(late_persistent_request("resize"))?;
+                assert!(!send(late_persistent_request("return"))?.ok);
+                assert_eq!(
+                    send(poll(257, 65536))?.result["frames"],
+                    serde_json::json!([])
+                );
+                assert_no_input()?;
+                app.store.verify_attachment_input(&binding, &lease)?;
+                // Each block encodes to 256 KiB plus its header. Rotation retains
+                // 23 blocks and appends one, leaving 15 more before the next cut.
+                let block = vec![b'r'; 192 * 1024];
+                for (blocks, discard) in [(39, false), (15, true)] {
+                    for _ in 0..blocks {
+                        sink.append(&block)?;
+                        let page = send(poll(after, 256 * 1024))?;
+                        after += 1;
+                        assert_eq!(page.result["next_sequence"], after);
+                    }
+                    let discarded = if discard {
+                        sink.append(b"first")?;
+                        sink.append(&[b'x'; 1024])?;
+                        tear_tail()?;
+                        let page = send(poll(after, 65536))?.result;
+                        assert_eq!(page["frames"][2]["gap"], true);
+                        Some(page)
+                    } else {
+                        None
+                    };
+                    let before = sink.path()?.metadata()?.len();
+                    let rotated = sink.append(&block)?.context("rotated frame")?;
+                    assert!(sink.path()?.metadata()?.len() < before);
+                    assert!(!send(late_persistent_request("input"))?.ok);
+                    if let Some(page) = discarded {
+                        let frames = page["frames"].as_array().unwrap();
+                        for (limit, count) in [(1024, 1), (65536, 2)] {
+                            let retry = send(poll(after, limit))?.result;
+                            let selected = retry["frames"].as_array().unwrap();
+                            assert_eq!(selected.as_slice(), &frames[..count]);
+                            assert_eq!(retry["next_sequence"], after + count as u64);
+                            assert_eq!(retry["has_more"], true);
+                            assert!(!send(late_persistent_request("input"))?.ok);
+                        }
+                        after += 2;
+                        let continued = send(poll(after, 256 * 1024))?.result;
+                        assert_eq!(continued["frames"], serde_json::json!([frames[2], rotated]));
+                        assert!(!send(late_persistent_request("input"))?.ok);
+                    } else {
+                        let page = send(poll(after, 256 * 1024))?.result;
+                        assert_eq!(page["frames"], serde_json::json!([rotated]));
+                        assert_eq!(send(poll(after, 256 * 1024))?.result, page);
+                    }
+                    after += 1;
+                }
+                send(poll(after, 65536))?;
+                sink.append(b"ordinary echo")?;
+            }
             let store = app.store.clone();
             let target = surface.clone();
             crate::store::AFTER_INPUT_INSPECTION.set(Some(Box::new(move || match change {
@@ -5319,12 +6044,24 @@ mod tests {
             let result = send(late_persistent_request(operation));
             assert!(crate::store::AFTER_INPUT_INSPECTION.take().is_none());
             if change == "valid" {
-                result?;
+                let written = result?;
+                assert!(written.ok);
+                assert_eq!(written.result, serde_json::json!({"written":1}));
                 for operation in ["paste", "return", "renewal"] {
                     send(late_persistent_request(operation))?;
                 }
                 assert_eq!(std::fs::read(&output)?, b"x\x1b[200~a\rb\x1b[201~\r");
                 app.store.verify_attachment_input(&binding, &lease)?;
+                let path = sink.path()?;
+                let copy = root.join("replacement");
+                std::fs::copy(&path, &copy)?;
+                std::fs::rename(copy, path)?;
+                assert!(!send(late_persistent_request("input"))?.ok);
+                assert!(send(poll(after, 65536))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Terminal output changed"));
+                assert_eq!(std::fs::read(&output)?, b"x\x1b[200~a\rb\x1b[201~\r");
             } else {
                 let error = result.err().unwrap();
                 assert_eq!(
@@ -5353,13 +6090,7 @@ mod tests {
                     assert_eq!(expiry, "2999-01-01T00:00:00Z");
                 }
                 if operation == "return" {
-                    let receipts: i64 = app.store.lock()?.query_row(
-                        "SELECT COUNT(*) FROM audit_events WHERE entity_id=?1
-                         AND event_code IN ('first_use.keyboard_reserved','first_use.keyboard_submitted')",
-                        [&binding.session_id],
-                        |row| row.get(0),
-                    )?;
-                    assert_eq!(receipts, 0);
+                    assert_eq!(receipts()?, 0);
                 }
                 let sync = send(ControlRequest::AttachmentControlSync)?;
                 assert_eq!(
@@ -5379,9 +6110,8 @@ mod tests {
                     Some(false)
                 );
             }
-            std::fs::remove_dir(&app.paths.socket_dir)?;
-            drop(app);
-            std::fs::remove_dir_all(root)?;
+            drop(sink);
+            finish(app)?;
         }
         Ok(())
     }
@@ -6140,6 +6870,7 @@ mod tests {
                     admission: None,
                     peer_identity: PeerProcessIdentity::new(1, "g14-peer".into()).unwrap(),
                     attachment: Some(ConnectionAttachment {
+                        output: AttachmentOutput::default(),
                         binding: server_binding,
                         owner_id: "g14-human".to_owned(),
                         lease: Some(server_lease),

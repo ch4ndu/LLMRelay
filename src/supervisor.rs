@@ -8,7 +8,7 @@ use crate::providers::{PreparedLaunch, ProviderProcess};
 use crate::store::{
     CmuxControl, InputLeasePurpose, MemberIdentity, SessionGeneration, SessionMember, Store,
 };
-use crate::transcript::{self, TranscriptSink};
+use crate::transcript::{self, AttachmentStamp, Continuity, TranscriptSink};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Duration, Utc};
 use portable_pty::{native_pty_system, MasterPty, PtySize};
@@ -234,9 +234,90 @@ impl SessionRegistry {
 
 #[derive(Default)]
 struct TerminalReader {
+    writer: Option<transcript::WriterIdentity>,
+    private_output: bool,
+    input_failed: AtomicBool,
     eof: AtomicBool,
     failed: AtomicBool,
     root_exit: std::sync::OnceLock<Instant>,
+}
+
+pub(crate) struct AttachmentPoll {
+    pub(crate) page: crate::domain::TranscriptPage,
+    pub(crate) stamp: Option<AttachmentStamp>,
+    pub(crate) private_output: bool,
+}
+
+pub(crate) struct InputEvidence<'a> {
+    pub(crate) stamp: Option<&'a AttachmentStamp>,
+    pub(crate) notice: Option<&'a str>,
+    pub(crate) acknowledged: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum InputOutcome {
+    Written,
+    Held,
+}
+
+impl InputOutcome {
+    pub(crate) fn admit(
+        reserved: bool,
+        status: Continuity,
+        write: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
+        match status {
+            Continuity::Current => write().map(|()| Self::Written),
+            _ if reserved => Err(TerminalEffectUncertain.into()),
+            _ => Ok(Self::Held),
+        }
+    }
+}
+
+impl TerminalReader {
+    fn from_startup(capture: &StartupCapture) -> Self {
+        Self {
+            writer: Some(capture.transcript.writer_identity()),
+            private_output: capture.private_output,
+            input_failed: AtomicBool::new(!matches!(capture.read, StartupRead::Capturing)),
+            ..Self::default()
+        }
+    }
+
+    fn active(&self) -> bool {
+        !self.input_failed.load(Ordering::Acquire)
+            && !self.eof.load(Ordering::Acquire)
+            && self.root_exit.get().is_none()
+    }
+
+    fn healthy(&self, stamp: &AttachmentStamp) -> bool {
+        // A withheld writer never appends. Even a repair before the first
+        // poll can leave a zero cursor without proving an untouched file.
+        self.writer
+            .as_ref()
+            .is_some_and(|writer| stamp.belongs_to(writer))
+            && (!self.private_output || stamp.unchanged_since_open)
+            && self.active()
+    }
+
+    fn check(&self, proof: &InputEvidence<'_>, epoch: &str, wait: bool) -> Result<Continuity> {
+        if self.private_output {
+            if proof.notice.is_none() || proof.notice != proof.acknowledged {
+                bail!("Private setup hides terminal output. Reconnect with a matching AgentPane client to type.")
+            }
+        } else if proof.acknowledged.is_some() {
+            bail!("The terminal changed. Reconnect before typing.")
+        }
+        let Some(stamp) = proof.stamp else {
+            return Ok(Continuity::Lost);
+        };
+        let status = stamp.check(epoch, self.private_output, wait);
+        Ok(if self.healthy(stamp) {
+            status
+        } else {
+            Continuity::Lost
+        })
+    }
 }
 
 struct SessionHandle {
@@ -258,6 +339,20 @@ struct SessionHandle {
     reader_pending: Arc<AtomicBool>,
     reader: TerminalReader,
     _master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+}
+
+impl SessionHandle {
+    fn capture_failure(&self, store: &Store, reason: std::fmt::Arguments<'_>) {
+        // Admission must stop even if the failure update is delayed or ignored.
+        self.reader.input_failed.store(true, Ordering::Release);
+        if let Err(error) = store.record_capture_failure(
+            &self.session_id,
+            &self.transcript_epoch,
+            &reason.to_string(),
+        ) {
+            tracing::error!(session_id = %self.session_id, %error, "capture failure persistence also failed");
+        }
+    }
 }
 
 // Bracketed paste markers can straddle reads on the same PTY. Retain only
@@ -629,7 +724,7 @@ impl StartupCapture {
                             ));
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => self.record_failure("startup transcript writer was replaced"),
                     Err(error) => {
                         self.record_failure(&format!("startup transcript sink failure: {error:#}"));
                     }
@@ -2117,6 +2212,7 @@ impl Supervisor {
             ));
         };
 
+        startup_capture.drain_available();
         let handle = Arc::new(SessionHandle {
             session_id: session_id.to_owned(),
             owner,
@@ -2134,7 +2230,7 @@ impl Supervisor {
             manager_notice: tokio::sync::Notify::new(),
             agy_turn: Mutex::new(managed.map(|m| m.session)),
             reader_pending: Arc::new(AtomicBool::new(true)),
-            reader: TerminalReader::default(),
+            reader: TerminalReader::from_startup(&startup_capture),
             _master: Mutex::new(Some(pair.master)),
         });
 
@@ -2144,9 +2240,8 @@ impl Supervisor {
         let tracked_process = process_json.clone();
         let transcript_root = self.transcripts_root.clone();
         let capture_handle = Arc::clone(&handle);
-        let private_output = startup_capture.private_output;
-        startup_capture.drain_available();
-        let startup_failed = !matches!(startup_capture.read, StartupRead::Capturing);
+        let private_output = handle.reader.private_output;
+        let startup_failed = handle.reader.input_failed.load(Ordering::Acquire);
         let read_output = move || {
             let _pending = ReaderPending(Arc::clone(&capture_handle.reader_pending));
             let mut buffer = vec![0_u8; 16 * 1024];
@@ -2169,16 +2264,19 @@ impl Supervisor {
                                     tracing::warn!(session_id = %tracked_session, error = %error, "transcript cursor persistence failed");
                                 }
                             }
-                            Ok(None) => {}
-                            Err(error) => {
+                            Ok(None) => {
+                                capture_handle
+                                    .reader
+                                    .input_failed
+                                    .store(true, Ordering::Release);
                                 sink_failed = true;
-                                if let Err(store_error) = store.record_capture_failure(
-                                    &tracked_session,
-                                    &tracked_epoch,
-                                    &format!("transcript sink failure: {error:#}"),
-                                ) {
-                                    tracing::error!(session_id = %tracked_session, error = %store_error, "capture failure persistence also failed");
-                                }
+                            }
+                            Err(error) => {
+                                capture_handle.capture_failure(
+                                    &store,
+                                    format_args!("transcript sink failure: {error:#}"),
+                                );
+                                sink_failed = true;
                             }
                         }
                     }
@@ -2186,18 +2284,17 @@ impl Supervisor {
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         if !sink_failed {
-                            if let Err(store_error) = store.record_capture_failure(
-                                &tracked_session,
-                                &tracked_epoch,
-                                &format!("PTY read failure: {error}"),
-                            ) {
-                                tracing::error!(session_id = %tracked_session, error = %store_error, "capture failure persistence also failed");
-                            }
+                            capture_handle
+                                .capture_failure(&store, format_args!("PTY read failure: {error}"));
                         }
                         break;
                     }
                 }
             }
+            capture_handle
+                .reader
+                .input_failed
+                .store(true, Ordering::Release);
             drop(reader);
             drop(transcript);
             let Ok(_boundary) = capture_handle.io_boundary.lock() else {
@@ -3231,6 +3328,20 @@ impl Supervisor {
         after_sequence: u64,
         limit_bytes: usize,
     ) -> Result<crate::domain::TranscriptPage> {
+        Ok(self
+            .attachment_poll(binding, after_epoch, after_sequence, limit_bytes, &mut None)?
+            .page)
+    }
+
+    pub(crate) fn attachment_poll(
+        &self,
+        binding: &AttachmentBinding,
+        after_epoch: Option<&str>,
+        after_sequence: u64,
+        limit_bytes: usize,
+        replay: &mut Option<transcript::AttachmentCursor>,
+    ) -> Result<AttachmentPoll> {
+        let mut cursor = replay.take();
         let handle = self.attached_handle(&binding.session_id)?;
         let _boundary = handle
             .as_ref()
@@ -3290,33 +3401,52 @@ impl Supervisor {
                 }
             }
         }
-        match access {
-            crate::store::AttachmentTranscriptAccess::Live => {}
-            // The process is already dead in this state. Keep the immutable
-            // binding check, but permit captured bytes to drain only.
-            crate::store::AttachmentTranscriptAccess::CaptureDraining => {}
-            crate::store::AttachmentTranscriptAccess::CaptureComplete { sequence }
-                if after_sequence == sequence
-                    && (after_epoch == Some(binding.transcript_epoch.as_str())
-                        || (after_epoch.is_none() && sequence == 0)) =>
-            {
-                return Ok(crate::domain::TranscriptPage {
-                    frames: Vec::new(),
-                    next_epoch: Some(binding.transcript_epoch.clone()),
-                    next_sequence: sequence,
-                    has_more: false,
-                });
+        let completed = match access {
+            crate::store::AttachmentTranscriptAccess::CaptureComplete { sequence } => {
+                Some(sequence)
             }
-            crate::store::AttachmentTranscriptAccess::CaptureComplete { .. } => {}
-        }
-        transcript::read_attachment_frames(
+            crate::store::AttachmentTranscriptAccess::Live
+            | crate::store::AttachmentTranscriptAccess::CaptureDraining => None,
+        };
+        let (page, stamp) = transcript::poll_attachment(
             &self.transcripts_root,
             &binding.session_id,
             &binding.transcript_epoch,
             after_epoch,
             after_sequence,
             limit_bytes,
-        )
+            Some(transcript::AttachmentRead {
+                binding,
+                completed,
+                cursor: &mut cursor,
+            }),
+        )?;
+        let reader = handle.as_ref().map(|h| &h.reader);
+        let private_output = reader.is_some_and(|r| r.private_output);
+        if private_output
+            && (after_sequence != 0
+                || page.next_sequence != 0
+                || page.has_more
+                || !page.frames.is_empty())
+        {
+            bail!("Cannot verify private terminal output. Reconnect before typing.")
+        }
+        let stamp = if matches!(access, crate::store::AttachmentTranscriptAccess::Live) {
+            let reader = reader.context("live terminal attachment is unavailable")?;
+            let live = stamp.filter(|s| reader.healthy(s));
+            if live.is_none() && reader.active() {
+                bail!("Terminal output changed. Reopen Watch and replay the output.")
+            }
+            live
+        } else {
+            None
+        };
+        *replay = cursor;
+        Ok(AttachmentPoll {
+            page,
+            stamp,
+            private_output,
+        })
     }
 
     pub fn write_input(&self, session_id: &str, lease_secret: &str, bytes: &[u8]) -> Result<()> {
@@ -3336,7 +3466,8 @@ impl Supervisor {
             crate::store::preflight_report_reminder(&connection, guidance_id)?;
         }
         let binding = self.establish_attachment_for_guidance(session_id, Some(guidance_id))?;
-        self.write_bound_input(&binding, lease_secret, bytes, Some(guidance_id), None)
+        self.write_bound_input(&binding, lease_secret, bytes, Some(guidance_id), None, None)
+            .map(|_| ())
     }
 
     pub fn write_attachment_input(
@@ -3345,7 +3476,8 @@ impl Supervisor {
         lease_secret: &str,
         bytes: &[u8],
     ) -> Result<()> {
-        self.write_bound_input(binding, lease_secret, bytes, None, None)
+        self.write_bound_input(binding, lease_secret, bytes, None, None, None)
+            .map(|_| ())
     }
 
     pub(crate) fn write_bound_input(
@@ -3355,7 +3487,8 @@ impl Supervisor {
         bytes: &[u8],
         guidance_id: Option<&str>,
         control: Option<CmuxControl<'_>>,
-    ) -> Result<()> {
+        evidence: Option<InputEvidence<'_>>,
+    ) -> Result<InputOutcome> {
         if bytes.len() > 64 * 1024 {
             bail!("one input write is limited to 64 KiB")
         }
@@ -3378,34 +3511,44 @@ impl Supervisor {
             .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
         self.verify_attachment_binding_locked(&handle, binding, reminder.as_deref())?;
         let human = reminder.is_none() && guidance_id.is_none();
+        let check = |wait| match &evidence {
+            Some(proof) if human && !bytes.is_empty() => {
+                handle.reader.check(proof, &binding.transcript_epoch, wait)
+            }
+            _ => Ok(Continuity::Current),
+        };
         let mut next = *boundary;
         let submitted = human && next.has_submission(bytes);
         let mut attempted = false;
-        let mut write = || -> Result<()> {
+        let mut write = |reserved| {
             let mut input = handle
                 .input
                 .lock()
                 .map_err(|_| anyhow!("PTY input lock poisoned"))?;
-            attempted = true;
-            let result = input.write_all(bytes).and_then(|_| input.flush());
-            if human {
-                // A partial write leaves the PTY's paste state unknown.
-                next.uncertain |= result.is_err();
-                *boundary = next;
-            }
-            result?;
-            Ok(())
+            // Admission linearizes with capture here. No database or transcript
+            // guard survives into the possibly partial PTY write.
+            InputOutcome::admit(reserved, check(true)?, || {
+                attempted = true;
+                let result = input.write_all(bytes).and_then(|_| input.flush());
+                if human {
+                    next.uncertain |= result.is_err();
+                    *boundary = next;
+                }
+                result?;
+                Ok(())
+            })
         };
         if submitted {
-            if control.is_none() {
+            if evidence.is_none() && control.is_none() {
                 return self
                     .store
-                    .write_keyboard_submission(binding, lease_secret, write);
+                    .write_keyboard_submission(binding, lease_secret, || write(false).map(|_| ()))
+                    .map(|()| InputOutcome::Written);
             }
-            let result = self
-                .store
-                .write_bound_submission(binding, lease_secret, control, write);
-            return if attempted {
+            let result =
+                self.store
+                    .write_bound_submission(binding, lease_secret, control, check, write);
+            return if attempted && control.is_some() {
                 result.context(TerminalEffectUncertain)
             } else {
                 result
@@ -3430,7 +3573,7 @@ impl Supervisor {
         } else {
             self.store.verify_attachment_input(binding, lease_secret)?;
         }
-        let result = write();
+        let result = write(false);
         if attempted && control.is_some() {
             result.context(TerminalEffectUncertain)
         } else {
@@ -6255,6 +6398,24 @@ mod tests {
             .custom_flags(libc::O_NOCTTY)
             .open(master.tty_name().context("missing PTY slave")?)?;
         slave.write_all(bytes)?;
+        if capture.private_output {
+            let readable = |capture: &StartupCapture, timeout| {
+                let mut readiness = libc::pollfd {
+                    fd: capture.reader.as_ref().unwrap().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: the reader owns the descriptor and readiness is one live pollfd.
+                let ready = unsafe { libc::poll(&mut readiness, 1, timeout) };
+                assert!(ready >= 0 && readiness.revents & !libc::POLLIN == 0);
+                ready != 0
+            };
+            assert!(readable(capture, 1000));
+            capture.drain_available();
+            assert!(!readable(capture, 0));
+            assert_eq!(capture.transcript.sequence()?, before);
+            return Ok(());
+        }
         let deadline = std::time::Instant::now() + StdDuration::from_secs(1);
         while capture.transcript.sequence()? == before && std::time::Instant::now() < deadline {
             capture.drain_available();
@@ -6539,6 +6700,11 @@ mod tests {
             .context("reader frame")?;
         store.set_transcript_sequence("s", &frame.epoch, frame.sequence)?;
         capture.publish_cursor()?;
+        let reader = TerminalReader::from_startup(&capture);
+        let (_, stamp) = transcript::attachment_page(&root, "s", "attempted", None, 0, 65536)?;
+        let stamp = stamp.context("startup writer")?;
+        assert!(reader.healthy(&stamp));
+        assert_eq!(stamp.tip, 3);
         drop(capture);
         let handle = make_handle("s", SessionOwner::RoleGeneration("g".into()));
         let process = serde_json::to_string(&handle.process)?;
@@ -6575,6 +6741,7 @@ mod tests {
                     .open(capture.transcript.path()?)?,
             );
             let failure = capture.finish_refusal(SpawnFailure::after_intent(anyhow!("refused")));
+            assert!(!TerminalReader::from_startup(&capture).active());
             drop(capture);
             let SpawnFailure::ProvenNondelivery {
                 owned_process_state,
@@ -6986,7 +7153,7 @@ exit 23
             binding: &mut AttachmentBinding,
             output: impl Write + Send + 'static,
             returned: Option<bool>,
-        ) -> Result<()> {
+        ) -> Result<TranscriptSink> {
             let pid = std::process::id();
             binding.process.pid = pid;
             // SAFETY: getpgrp takes no arguments and only reads the test process group.
@@ -6996,12 +7163,28 @@ exit 23
                 "UPDATE sessions SET process_identity_json=?1 WHERE id=?2",
                 rusqlite::params![serde_json::to_string(&binding.process)?, binding.session_id],
             )?;
-            let handle = make_binding_handle(binding);
-            self.sessions
-                .write()
-                .unwrap()
-                .insert(binding.session_id.clone(), SessionEntry::Attached(handle));
-            let handle = self.handle(&binding.session_id)?;
+            let sink = TranscriptSink::create(
+                &self.transcripts_root,
+                &binding.session_id,
+                &binding.transcript_epoch,
+            )?;
+            let pair = native_pty_system().openpty(PtySize::default())?;
+            let mut capture = StartupCapture::new(
+                pair.master.as_ref(),
+                sink.clone(),
+                self.store.clone(),
+                &binding.session_id,
+                &binding.transcript_epoch,
+                &self.transcripts_root,
+            )?;
+            if capture.private_output {
+                startup_output(pair.master.as_ref(), &mut capture, b"concealed setup")?;
+            }
+            drop(capture.reader.take());
+            let mut handle = make_binding_handle(binding);
+            let fixture = Arc::get_mut(&mut handle).unwrap();
+            fixture.reader = TerminalReader::from_startup(&capture);
+            fixture._master = Mutex::new(Some(pair.master));
             *handle.input.lock().unwrap() = Box::new(output);
             *handle.role_mcp_helper.lock().unwrap() =
                 returned.map(|keyboard_returned| RoleMcpHelper {
@@ -7012,6 +7195,16 @@ exit 23
                     },
                     keyboard_returned,
                 });
+            self.sessions
+                .write()
+                .unwrap()
+                .insert(binding.session_id.clone(), SessionEntry::Attached(handle));
+            Ok(sink)
+        }
+
+        pub(crate) fn fail_keyboard_capture(&self, session: &str) -> Result<()> {
+            self.handle(session)?
+                .capture_failure(&self.store, format_args!("PTY read failure"));
             Ok(())
         }
 
@@ -7072,13 +7265,16 @@ exit 23
             (false, true, true, false),
             (false, false, false, true),
         ] {
-            let (root, app, binding, _) =
+            let (root, app, mut binding, _) =
                 crate::server::web_operation_tests::server_test_application();
             let id = &binding.session_id;
-            let mut handle =
-                make_handle(id, SessionOwner::RoleGeneration(binding.role_generation_id));
+            let mut handle = make_handle(
+                id,
+                SessionOwner::RoleGeneration(binding.role_generation_id.clone()),
+            );
             let h = Arc::get_mut(&mut handle).unwrap();
-            h.transcript_epoch = binding.transcript_epoch;
+            h.transcript_epoch.clone_from(&binding.transcript_epoch);
+            binding.process = h.process.clone();
             h.group_leader.boot_identity = system_boot_identity()?;
             let reboot = stopped && expired && failed;
             if reboot {
@@ -7271,6 +7467,14 @@ exit 23
             };
             assert_eq!(settle(5000)?, early);
             assert_eq!(counts()?, (0, 0));
+            let final_path = if !stopped && !expired && !failed && !early {
+                let sink = TranscriptSink::create(&app.paths.transcripts, id, &h.transcript_epoch)?;
+                // Capture reached disk, but its final sequence update was missed.
+                sink.append(b"final")?.context("last frame")?;
+                Some(sink.path()?)
+            } else {
+                None
+            };
             if expired {
                 if stopped {
                     if !reboot {
@@ -7321,6 +7525,96 @@ exit 23
                      FROM sessions WHERE id=?1",
                     rusqlite::params![id, stopped, failed], |r| r.get::<_, bool>(0),
                 )?);
+            }
+            if let Some(path) = final_path {
+                let mut completed = None;
+                let mut poll = |after: u64| {
+                    app.supervisor.attachment_poll(
+                        &binding,
+                        (after != 0).then_some(h.transcript_epoch.as_str()),
+                        after,
+                        65536,
+                        &mut completed,
+                    )
+                };
+                let last = poll(0)?;
+                assert!(last.stamp.is_none() && !last.page.has_more);
+                assert_eq!(last.page.frames.len(), 1);
+                assert_eq!(last.page.frames[0].sequence, 1);
+                assert_eq!(last.page.frames[0].data, "ZmluYWw=");
+                let scans = transcript::SCAN_COUNTS.get();
+                for _ in 0..2 {
+                    let done = poll(1)?;
+                    assert!(done.stamp.is_none() && done.page.frames.is_empty());
+                    assert_eq!(done.page.next_sequence, 1);
+                }
+                assert_eq!(transcript::SCAN_COUNTS.get(), scans);
+
+                let prefix = std::fs::read(&path)?;
+                std::fs::write(&path, b"")?;
+                assert!(
+                    poll(0).is_err(),
+                    "forgot the previously observed final frame"
+                );
+                assert!(app
+                    .supervisor
+                    .attachment_transcript(&binding, None, 0, 65536)?
+                    .frames
+                    .is_empty());
+                std::fs::write(&path, prefix)?;
+                app.store
+                    .set_transcript_sequence(id, &h.transcript_epoch, 1)?;
+                assert!(poll(1)?.page.frames.is_empty());
+
+                // The surviving first line still parses, but SQLite saw a second frame.
+                app.store
+                    .set_transcript_sequence(id, &h.transcript_epoch, 2)?;
+                for after in [1, 2] {
+                    let missing = poll(after).err().context("missing final frame accepted")?;
+                    assert!(missing.to_string().contains("Incomplete output"));
+                }
+                let scans = transcript::SCAN_COUNTS.get();
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)?
+                    .write_all(b"{")?;
+                let loss = poll(1)?;
+                assert!(loss.stamp.is_none() && loss.page.frames[0].gap);
+                assert_eq!(loss.page.next_sequence, 1);
+                let repaired = transcript::SCAN_COUNTS.get();
+                assert!(repaired.0 > scans.0);
+                let retry = poll(1)?;
+                assert!(retry.stamp.is_none() && retry.page.frames[0].gap);
+                assert_eq!(
+                    retry.page.frames[0].captured_at,
+                    loss.page.frames[0].captured_at
+                );
+                assert_eq!(transcript::SCAN_COUNTS.get(), repaired);
+
+                let bytes = std::fs::read(&path)?;
+                crate::config::atomic_write(&path, &bytes)?;
+                let stale = poll(1).err().context("replacement reused the prior gap")?;
+                assert_eq!(
+                    stale.to_string(),
+                    "Terminal output changed after a gap. Reconnect and replay from the start."
+                );
+
+                let first_end = bytes
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .context("missing final frame")?;
+                app.store
+                    .set_transcript_sequence(id, &h.transcript_epoch, 0)?;
+                std::fs::write(&path, &bytes[..first_end / 2])?;
+                let before_torn = transcript::SCAN_COUNTS.get();
+                for _ in 0..2 {
+                    let unbound = poll(0).err().context("torn sole frame accepted")?;
+                    assert_eq!(
+                        unbound.to_string(),
+                        "Incomplete output cannot be verified. Reconnect and replay from the start."
+                    );
+                }
+                assert!(transcript::SCAN_COUNTS.get().0 > before_torn.0);
             }
             if stopped && expired {
                 let reopened = crate::operations::Application::new(
@@ -11164,6 +11458,7 @@ exit 23
                                 &lease,
                                 paste.as_bytes(),
                                 Some(first_id),
+                                None,
                                 None,
                             )
                             .unwrap_err()

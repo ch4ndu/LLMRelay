@@ -62,7 +62,9 @@ fn caught_up_watch_reuses_only_the_exact_idle_gap() -> Result<()> {
         assert_eq!(SCAN_COUNTS.get(), baseline);
     }
     sink.append(b"2mVisible\x1b[0m\n")?;
+    let before_visible = SCAN_COUNTS.get();
     assert_eq!(read(cursor)?["text"], "Visible\n");
+    assert_eq!(SCAN_COUNTS.get(), before_visible);
     for _ in 0..20 {
         sink.append(&frame)?;
     }
@@ -135,8 +137,33 @@ fn watch_resumes_at_confirmed_newlines_and_hides_split_values() -> Result<()> {
     );
     sink.append(b"password=\x1b[3")?;
     let private = sink.sequence()?;
+    assert_eq!(resume(private)?["text"], "");
+    let scans = crate::transcript::SCAN_COUNTS.get();
     sink.append(b"2msynthetic-value\x1b[0m\nFinished\n")?;
     assert_eq!(resume(private)?["text"], "Finished\n");
+    let slow = sink.sequence()?;
+    sink.append(b"\xc3")?;
+    let partial = resume(slow)?;
+    assert_eq!(partial["text"], "");
+    assert_eq!(partial["gap"], true);
+    sink.append(b"\xa9\r")?;
+    assert_eq!(resume(slow + 1)?["text"], "é\n");
+    sink.append(b"\npassword=")?;
+    assert_eq!(resume(slow + 2)?["text"], "");
+    sink.append(b"hidden\nFinal\n")?;
+    assert_eq!(resume(slow + 3)?["text"], "Final\n");
+    let delayed = resume(slow)?;
+    assert_eq!(
+        delayed,
+        json!({"after":slow+4,"text":"é\nFinal\n","gap":true,"more":false})
+    );
+    assert_eq!(resume(slow)?, delayed);
+    assert_eq!(crate::transcript::SCAN_COUNTS.get(), scans);
+    fs::copy(sink.path()?, directory.join("cold.jsonl"))?;
+    assert_eq!(
+        watch::output_page(directory, "cold", epoch, slow, false)?,
+        delayed
+    );
     drop(sink);
     fs::remove_dir_all(root)?;
     Ok(())
