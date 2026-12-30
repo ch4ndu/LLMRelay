@@ -67,6 +67,21 @@ impl BundleSet {
         versions
     }
 
+    // Catalog artifact checks still need the complete compiled writer map.
+    pub(crate) fn task_writer_versions(&self, provider: Provider) -> Vec<String> {
+        use crate::{domain::ExecutionActor, providers::codex};
+        let mut versions = self.writer_supported_versions(provider);
+        if provider == Provider::Codex {
+            versions.retain(|version| {
+                self.profile_version(provider, version, "writer")
+                    .is_some_and(|profile| {
+                        codex::task_writer_blocker(&profile, ExecutionActor::SingleAgent).is_none()
+                    })
+            });
+        }
+        versions
+    }
+
     pub fn resolve_policy(
         &self,
         provider: Provider,
@@ -120,7 +135,7 @@ impl BundleSet {
             })
         else {
             let reviewed = if mode == PolicyMode::SingleAgentWriter {
-                self.writer_supported_versions(provider)
+                self.task_writer_versions(provider)
             } else {
                 pack.selectors
                     .iter()

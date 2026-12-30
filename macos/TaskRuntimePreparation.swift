@@ -4,6 +4,7 @@ import Foundation
 /// A matching model name, a successful setup test or a general provider check is insufficient.
 @MainActor
 func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
+    guard scope.supportsWorkspace else { return .blocked(retiredCheckoutNotice) }
     if let batch = scope.runtimeBatch, let step = batch.next(scope) { return step }
     let owner = scope.projectSetup ? "projects/" + desktopSegment(scope.project.id) : "tasks/" + desktopSegment(scope.task.id)
     let rows = try await model.read("/api/" + owner + "/role-preparations")
@@ -17,7 +18,7 @@ func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) asyn
     let pending = rows.items.filter {
         $0["status"] == "unverified" && (scope.replacement == nil || $0["role"] == "implementer")
     }
-    if !scope.main && !scope.paidTests && !pending.isEmpty && scope.runtimeBatch == nil {
+    if !scope.paidTests && !pending.isEmpty && scope.runtimeBatch == nil {
         let profiles = pending.compactMap { row -> J? in
             guard let chosen = scope.roles[row["role"].text], chosen.complete, chosen == TicketRole(row["config"]) else { return nil }
             return chosen.config
@@ -43,14 +44,14 @@ func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) asyn
     let admission = setup.row("runtime_admissions", command.body["admission_id"].text)
     let issue: String?
     if command.body["action"] == "authorize_runtime_admission" {
-        issue = try await RuntimeInspection.authorizationIssue(admission, model: model, main: scope.main, fullAccess: scope.fullAccess)
+        issue = try await RuntimeInspection.authorizationIssue(admission, model: model, fullAccess: scope.fullAccess)
     } else if command.body["kind"] == "runtime_probe_launch" {
         guard let probe = admission["probes"].items.first(where: { $0["role"] == command.body["role"] })
         else { throw DesktopError.stale }
         let profile = probe["profile"], role = probe["role"].text
         let local = try await RuntimeInspection.inspect([profile], model: model)
         issue = local.issue(profile, role: role, expectedVersion: probe["executable_version"].text,
-                            main: scope.main, fullAccess: scope.fullAccess).map { role.roleTitle + " · " + $0 }
+                            fullAccess: scope.fullAccess).map { role.roleTitle + " · " + $0 }
     } else {
         issue = nil
     }
@@ -253,9 +254,12 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     let key = desktopDigest(String(decoding: try encoder.encode(binding), as: UTF8.self))
     var lines = [scope.projectSetup ? "Check access for future tasks in a separate copy." :
         scope.project["display_name"].text + " · " + scope.task["title"].text]
+    if !scope.projectSetup {
+        lines.append("Separate workspace · " + scope.task.taskConcurrency)
+        lines.append(scope.state.workspacePlan(for: scope.task).workspaceRunSummary)
+    }
     if let manager = team.first(where: { $0.role == "manager" }) {
-        let eligible = manager.row["phone_manager_reply"] == true &&
-            (!scope.main || manager.row["config"]["provider"] != "codex")
+        let eligible = manager.row["phone_manager_reply"] == true
         lines.append(eligible
             ? "With guidance enabled, the phone can answer supported Manager questions after the Mac checks the live session. Other roles need the Mac."
             : "Use the Mac for guidance with this team.")
@@ -292,8 +296,7 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     let listed = Set((checks + activations).map(\.role))
     let members = team.filter { listed.contains($0.role) }
     let roster = members.map { role in
-        let phone = role.role == "manager" && role.row["phone_manager_reply"].flag &&
-            (!scope.main || role.row["config"]["provider"] != "codex")
+        let phone = role.role == "manager" && role.row["phone_manager_reply"].flag
         let guidance = phone ? "Phone replies for supported questions" : "Guidance on Mac only"
         return "\(role.name) · \(TicketRole(role.row["config"]).summary) · \(role.version.text)" +
             (role.custom ? " · Task only" : "") + " · " + guidance
@@ -338,9 +341,9 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J], evidence: J, localRol
     let setup = activatedSetup(scope), configuration = trip["configuration"]
     let validDraft = !task.id.isEmpty && task["project_id"] == project["id"] && task["lifecycle"] == "backlog" &&
         !task["archived"].flag && task["active_attempt"].isNull &&
-        (task["workflow"]["family"] == "trip" || (task["workflow"].isNull && !scope.main))
+        (task["workflow"]["family"] == "trip" || task["workflow"].isNull)
     let validTask = scope.replacement?.matches(task, state: scope.state) ?? validDraft
-    guard !project.id.isEmpty, scope.projectSetup ? task.isNull && !scope.main : validTask,
+    guard !project.id.isEmpty, scope.supportsWorkspace, scope.projectSetup || validTask,
           trip["readiness"] == "ready", !setup.isNull,
           !configuration.id.isEmpty, configuration["id"] == trip["active_config_revision_id"],
           configuration["id"] == project["settings"]["trip_config_revision_id"],
@@ -370,9 +373,6 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J], evidence: J, localRol
               (!scope.projectSetup && role.custom) || row["task_profile_source"] == "project_default" else {
             let reason = row["exact_runtime_reason"].present ? row["exact_runtime_reason"] : row["reason"]
             return .blocked("\(role.name) · \(reason.text) Check the tool, version and sign-in in AI tools, or choose another model.")
-        }
-        if role.firstUse && scope.main {
-            return .blocked("\(role.name) · A local check covers separate workspaces only. Choose a separate workspace or review paid tests in Project setup before using Original folder.")
         }
         guard role.custom == (chosen != TicketRole(project["settings"]["roles"][key])),
               role.firstUse || (role.supported && role.hasProof(in: evidence)) ||
@@ -428,7 +428,7 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J], evidence: J, localRol
         localRoles.contains(role.role) && (role.link.isNull || role.link["state"] == "pending_approval" ||
             role.link["state"].oneOf("ready", "failed", "stale"))
     }
-    if !scope.main, !scope.paidTests, let local,
+    if !scope.paidTests, let local,
        !outstanding.contains(where: { $0.link["state"].oneOf("authorized", "running", "awaiting_publication") }) {
         return local.prepare(scope, allDefaults: false, local: true)
     }

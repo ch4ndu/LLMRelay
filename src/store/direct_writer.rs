@@ -222,6 +222,7 @@ impl Store {
             "The previous folder check was interrupted. Review the task before starting another check.");
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::workflow::require_workspace_execution_supported(&tx, &context.task_id)?;
         require_current(
             &tx,
             &self.compatibility_bundles,

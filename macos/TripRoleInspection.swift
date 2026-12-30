@@ -2,7 +2,6 @@ import Foundation
 
 private struct TripRoleInspection {
     let issue: String?
-    let requiresWorktree: Bool
     let taskAccess: Bool
     let managerTerminal: Bool
 
@@ -11,14 +10,13 @@ private struct TripRoleInspection {
         guard row.matches(installation, "executable_version"),
               let profile = row.fields["profile_version"], profile.isNull || profile.present,
               let issue = row.fields["issue"], issue.isNull || issue.present,
-              case .bool(let worktree) = row["requires_worktree"],
+              case .bool = row["requires_worktree"],
               case .bool(let access) = row["task_access"],
               case .bool(let terminal) = row["manager_terminal_supported"],
               version.present || (version.isNull && installation["executable_path"].isNull && profile.isNull && issue.present),
               profile.present || issue.present, !access || issue.isNull,
               !terminal || (row["role"] == "manager" && profile.present) else { return nil }
         self.issue = issue.isNull ? nil : issue.text
-        requiresWorktree = worktree
         taskAccess = access
         managerTerminal = terminal
     }
@@ -27,36 +25,33 @@ private struct TripRoleInspection {
 struct TripSessionProbe {
     let profile: J
     let role: String
-    private let main: Bool
     private let fullAccess: Bool
 
     init?(retrying session: J, task: J) {
         let launch = session["launch"]
-        guard task.workspaceCurrent, launch["provider"] == session["provider"],
+        guard task.isolatedTask, launch["provider"] == session["provider"],
               let access = task.fields["task_access"] else { return nil }
         let active = access["state"] == "active"
         guard access.isNull || (active && access["grant_id"].present) ||
                 (access["state"].oneOf("revoked", "expired") && access["grant_id"].isNull) else { return nil }
-        self.init(launch: launch, role: session["role"].text, main: task["workspace_mode"] == "main_checkout",
-                  fullAccess: active)
+        self.init(launch: launch, role: session["role"].text, fullAccess: active)
     }
 
     init?(unversionedLaunch launch: J) {
-        self.init(launch: launch, role: launch["role"].text, main: false, fullAccess: false)
+        self.init(launch: launch, role: launch["role"].text, fullAccess: false)
     }
 
-    private init?(launch: J, role: String, main: Bool, fullAccess: Bool) {
+    private init?(launch: J, role: String, fullAccess: Bool) {
         let choice = TicketRole(launch)
         guard RunRole.tripOrder.contains(role), launch["role"].text == role, choice.complete,
               launch["actor"].isNull || launch["actor"] == launch["role"] else { return nil }
         profile = choice.config
         self.role = role
-        self.main = main
         self.fullAccess = fullAccess
     }
 
     func issue(in inspection: RuntimeInspection) -> String? {
-        inspection.issue(profile, role: role, main: main, fullAccess: fullAccess)
+        inspection.issue(profile, role: role, fullAccess: fullAccess)
     }
 }
 
@@ -118,9 +113,10 @@ struct RuntimeInspection {
     func issue(_ profile: J, role: String, expectedVersion: String = "", main: Bool = false,
                fullAccess: Bool = false) -> String? {
         let invalid = "The service could not confirm compatibility. Check the service version and inspect again."
+        guard !main else { return retiredCheckoutNotice }
         guard RunRole.tripOrder.contains(role), let selection = selections[TicketRole(profile)] else { return invalid }
         let cli = selection.installation
-        if fullAccess, let issue = taskAccessIssue(main: main, providers: [cli["provider"].text]) { return issue }
+        if fullAccess, let issue = taskAccessIssue(providers: [cli["provider"].text]) { return issue }
         if let roles = selection.roles {
             guard let result = roles[role] else { return invalid }
             if let issue = result.issue { return settingsIssue(selection.check, issue: issue) }
@@ -129,13 +125,11 @@ struct RuntimeInspection {
                 return managerTerminalIssue(provider: cli["provider"], supported: false)
                     ?? "This version can’t open an interactive Manager here. Check for compatibility updates or choose another Manager."
             }
-            if main && result.requiresWorktree { return separateWorkspaceIssue(cli, single: false) }
             if fullAccess && !result.taskAccess { return taskAccessPromptIssue(cli) }
         } else {
             do {
                 if let issue = try tripProbeIssue(cli, check: selection.check, expectedVersion: expectedVersion) { return issue }
                 if role == "manager", let issue = managerTerminalIssue(cli) { return issue }
-                if main, let issue = try mainCheckoutIssue(cli, check: selection.check, single: false) { return issue }
                 if fullAccess, let issue = taskAccessProfileIssue(cli, single: false) { return issue }
             } catch { return invalid }
         }

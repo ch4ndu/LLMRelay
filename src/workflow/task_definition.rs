@@ -28,7 +28,10 @@ pub(super) fn create_task_draft(
         .optional()?
         .ok_or_else(|| anyhow!("unknown project {}", draft.project_id))?;
     let family = match draft.selection {
-        Some(selection) => selection.family,
+        Some(selection) => {
+            selection.workspace_mode.require_isolated()?;
+            selection.family
+        }
         None => default_family
             .parse()
             .map_err(|error: String| anyhow!(error))?,
@@ -164,6 +167,7 @@ pub(crate) fn set_task_workflow(
     selection: &crate::domain::TaskWorkflowSelectionInput,
     now: &str,
 ) -> Result<&'static str> {
+    selection.workspace_mode.require_isolated()?;
     require_task_editable(transaction, task_id, expected_version)?;
     let (project_id, was_ready, previous_revision): (String, bool, i64) = transaction.query_row(
         "SELECT t.project_id,t.lifecycle='ready',
@@ -172,9 +176,6 @@ pub(crate) fn set_task_workflow(
         params![task_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    if selection.allow_parallel && !selection.workspace_mode.is_isolated_worktree() {
-        bail!("Parallel tasks require a separate workspace")
-    }
     let revision = previous_revision + 1;
     match selection.family {
         crate::domain::WorkflowFamily::Trip => {
@@ -276,14 +277,7 @@ pub(crate) fn set_task_workflow(
     }
     transaction.execute("UPDATE task_workflow_selections SET preset=?1,reviewer_profile_revision_id=?2 WHERE task_id=?3",
         params![selection.preset.as_str(),selection.reviewer_profile_revision_id,task_id])?;
-    if selection.workspace_mode == crate::domain::WorkspaceMode::MainCheckout {
-        transaction.execute(
-            "DELETE FROM task_workspace_plans WHERE task_id=?1 AND reserved_base IS NULL",
-            [task_id],
-        )?;
-    } else {
-        crate::workspace::reservation::invalidate_default(transaction, task_id)?;
-    }
+    crate::workspace::reservation::invalidate_default(transaction, task_id)?;
     let changed = transaction.execute(
         "UPDATE tasks SET version=version+1,updated_at=?1,
            attention=CASE WHEN lifecycle='ready' THEN 'none' ELSE attention END,

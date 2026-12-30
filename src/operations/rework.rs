@@ -96,10 +96,6 @@ impl Application {
             String,
         ) = {
             let connection = self.store.lock()?;
-            // A replayed human receipt reaches this boundary without coordinator selection.
-            if crate::coordinator::coordinator_hold_open(&connection, attempt_id)? {
-                return Ok(ReworkPreparation::Deferred);
-            }
             connection.query_row(
                 "SELECT ri.id,ri.parent_attempt_id,a.task_id,p.repository_identity,ri.snapshot_id,ri.state,ri.result_json,ri.updated_at
                  FROM rework_intents ri JOIN attempts a ON a.id=ri.new_attempt_id
@@ -120,15 +116,6 @@ impl Application {
                 },
             )?
         };
-        {
-            let connection = self.store.lock()?;
-            let frozen = crate::knowledge::attempt_knowledge_manifest_in(&connection, attempt_id)?;
-            if frozen.is_none()
-                && crate::knowledge::attempt_knowledge_manifest_in(&connection, &parent)?.is_some()
-            {
-                bail!("The continuation is missing its frozen knowledge manifest; restore the attempt record before materializing it")
-            }
-        }
         match intent_state.as_str() {
             "completed" => return Ok(ReworkPreparation::Materialized),
             "cancelled" | "paused" => return Ok(ReworkPreparation::Deferred),
@@ -143,6 +130,34 @@ impl Application {
             "reserved" | "materializing" => {}
             state => bail!("rework intent has unsupported state {state}"),
         }
+        let require_writer = |db: &Connection| {
+            crate::workflow::require_attempt_writer(
+                db,
+                &self.store.compatibility_bundles,
+                attempt_id,
+                None,
+            )
+        };
+        let (parent_path, parent_policy) = {
+            let connection = self.store.lock()?;
+            // A replayed receipt reaches this boundary without coordinator selection.
+            if crate::coordinator::coordinator_hold_open(&connection, attempt_id)? {
+                return Ok(ReworkPreparation::Deferred);
+            }
+            let (path, policy): (String, String) = connection.query_row(
+                "SELECT path,policy_json FROM workspaces WHERE attempt_id=?1",
+                [&parent],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            crate::scheduler::require_recovery_policy(&connection, &task, &policy)?;
+            let frozen = crate::knowledge::attempt_knowledge_manifest_in(&connection, attempt_id)?;
+            if frozen.is_none()
+                && crate::knowledge::attempt_knowledge_manifest_in(&connection, &parent)?.is_some()
+            {
+                bail!("The continuation is missing its frozen knowledge manifest; restore the attempt record before materializing it")
+            }
+            (path, policy)
+        };
         let Some(_access) = self.store.cleanup.prepare(&identity)? else {
             return Ok(ReworkPreparation::Deferred);
         };
@@ -161,47 +176,29 @@ impl Application {
         }
         let workspace_id = uuid::Uuid::new_v4().to_string();
         let published = requires_publication_proof(&*self.store.lock()?, attempt_id)?;
-        let (parent_path, parent_policy): (String, String) = self.store.lock()?.query_row(
-            "SELECT path,policy_json FROM workspaces WHERE attempt_id=?1",
-            params![parent],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let mut child_policy: serde_json::Value = serde_json::from_str(&parent_policy)?;
-        let borrowed = crate::workspace::policy_mode(&child_policy)?
-            == crate::domain::WorkspaceMode::MainCheckout;
-        let destination = if borrowed {
-            Path::new(&parent_path).canonicalize()?
-        } else {
-            self.paths.artifacts.join("worktrees").join(attempt_id)
-        };
-        if borrowed {
-            let reader = self.store.independent_reader()?;
-            crate::workflow::validate_workspace_checkout(&*reader.lock()?, &task, &child_policy)?;
-            if child_policy["baseline_snapshot_id"].as_str().is_none() {
-                bail!("Main rework has no original checkout baseline")
-            }
-            child_policy
-                .as_object_mut()
-                .ok_or_else(|| anyhow!("Main workspace policy must be an object"))?
-                .remove("main_verification");
-            child_policy["lineage_snapshot_id"] = snapshot.clone().into();
-            child_policy["rework_start_snapshot_id"] = snapshot.clone().into();
-        } else {
-            let baseline = child_policy.get("baseline_snapshot_id").cloned();
-            child_policy = serde_json::json!({
-                "lineage_snapshot_id":snapshot, "no_auto_commit":true, "no_auto_merge":true,
-                "workspace_mode":"isolated_worktree", "workspace_ownership":"owned_worktree"
-            });
+        let destination = self.paths.artifacts.join("worktrees").join(attempt_id);
+        let mut child_policy = serde_json::json!({
+            "lineage_snapshot_id":snapshot, "no_auto_commit":true, "no_auto_merge":true,
+            "workspace_mode":"isolated_worktree", "workspace_ownership":"owned_worktree"
+        });
+        let repo = {
             let reader = self.store.independent_reader()?;
             let db = reader.lock()?;
             if let Some(input) = crate::workspace::reservation::input(&db, &task)? {
-                let id = baseline
-                    .and_then(|v| v.as_str().map(str::to_owned))
+                let policy: serde_json::Value = serde_json::from_str(&parent_policy)?;
+                let id = policy["baseline_snapshot_id"]
+                    .as_str()
                     .context("Missing selected input baseline.")?;
-                crate::workspace::overlay::baseline(&db, &task, &id, &input.commit)?;
+                crate::workspace::overlay::baseline(&db, &task, id, &input.commit)?;
                 child_policy["baseline_snapshot_id"] = id.into();
             }
+            crate::workspace::reservation::project(&db, &task)?.0
+        };
+        if repo.identity != identity {
+            bail!("The rework repository changed before preparation.")
         }
+        crate::scheduler::verify_task_worktree(&repo, Path::new(&parent_path))?;
+        let verify_worktree = || crate::scheduler::verify_task_worktree(&repo, &destination);
         let now = chrono::Utc::now().to_rfc3339();
         // A refused add keeps its exact reservation across coordinator turns.
         let reservation_stamp = if intent_state == "materializing" {
@@ -225,7 +222,7 @@ impl Application {
                    AND b.path=?7 AND parent.path=?8 AND b.reservation=?9 AND w.state=?10
                    AND json_extract(w.policy_json,'$.workspace_mode')=?11 AND parent.policy_json=?12",
                 params![intent, attempt_id, parent, snapshot, task, identity, destination.to_string_lossy(),
-                    parent_path, stamp, state, if borrowed { "main_checkout" } else { "isolated_worktree" },
+                    parent_path, stamp, state, "isolated_worktree",
                     parent_policy, published],
                 |row| Ok((ReworkReservation {
                     claim: row.get(0)?,
@@ -312,14 +309,17 @@ impl Application {
             if rework_parent_blocker(&transaction, &parent)?.is_some() {
                 return Ok(ReworkPreparation::Deferred);
             }
-            if crate::scheduler::run_controls::wait_reason(&transaction, &task)?.is_some() {
+            if crate::scheduler::run_controls::wait_reason(&transaction, &task)?.is_some()
+                || self
+                    .scheduler
+                    .rework_admission(&transaction)
+                    .wait(attempt_id)?
+                    .is_some()
+            {
                 return Ok(ReworkPreparation::Deferred);
             }
             crate::scheduler::run_controls::reacquire(&transaction, &parent)?;
-            let parent_pin = if borrowed {
-                crate::workflow::validate_workspace_checkout(&transaction, &task, &child_policy)?;
-                None
-            } else if let Some((owner, base)) =
+            let parent_pin = if let Some((owner, base)) =
                 crate::workspace::reservation::pin_binding(&transaction, &parent)?
             {
                 if owner != task || !crate::workspace::branch::managed(&transaction, &parent)? {
@@ -385,6 +385,7 @@ impl Application {
                 }
                 bail!(PUBLICATION_CHANGED)
             }
+            require_writer(&transaction)?;
             if intent_state == "reserved"
                 && transaction.execute(
                     "UPDATE rework_intents SET state='materializing',updated_at=?1
@@ -414,22 +415,19 @@ impl Application {
             if inserted == 1 && intent_state == "materializing" {
                 bail!("The existing rework workspace reservation is missing.");
             }
-            if !borrowed {
-                // A replay must prove its existing owner before reservation can insert one.
-                if inserted == 0 {
-                    crate::workspace::branch::managed(&transaction, attempt_id)?;
-                }
-                crate::workspace::branch::reserve(&transaction, attempt_id, Some(&parent))?;
-                let child = crate::workspace::reservation::pin_binding(&transaction, attempt_id)?;
-                match (&parent_pin, child) {
-                    (Some(base), Some((owner, pinned)))
-                        if owner == task
-                            && &pinned == base
-                            && crate::workspace::branch::managed(&transaction, attempt_id)? => {}
-                    (None, None)
-                        if !crate::workspace::branch::managed(&transaction, attempt_id)? => {}
-                    _ => bail!("The rework source changed before reservation."),
-                }
+            // A replay must prove its existing owner before reservation can insert one.
+            if inserted == 0 {
+                crate::workspace::branch::managed(&transaction, attempt_id)?;
+            }
+            crate::workspace::branch::reserve(&transaction, attempt_id, Some(&parent))?;
+            let child = crate::workspace::reservation::pin_binding(&transaction, attempt_id)?;
+            match (&parent_pin, child) {
+                (Some(base), Some((owner, pinned)))
+                    if owner == task
+                        && &pinned == base
+                        && crate::workspace::branch::managed(&transaction, attempt_id)? => {}
+                (None, None) if !crate::workspace::branch::managed(&transaction, attempt_id)? => {}
+                _ => bail!("The rework source changed before reservation."),
             }
             let (owners, manifest) =
                 read_reservation(&transaction, "reserved", reservation_stamp, published)?;
@@ -461,7 +459,7 @@ impl Application {
         }
         // The reservation is durable. A failed folder inspection must reach
         // the same recovery transaction as a failed worktree creation.
-        let destination_exists = if borrowed || transferred {
+        let destination_exists = if transferred {
             Ok(true)
         } else {
             destination.try_exists()
@@ -483,7 +481,8 @@ impl Application {
                 "The interrupted workspace has no matching pre-launch reservation. Check recovery."
             ))
         } else if !fresh {
-            self.reviews.verify_rework_source(&intent, &destination)
+            verify_worktree()
+                .and_then(|()| self.reviews.verify_rework_source(&intent, &destination))
         } else {
             self.store.cleanup.running()?;
             // Under the rework guard, consume this generation's proof only
@@ -543,7 +542,8 @@ impl Application {
                     bail!("The interrupted task branch transfer changed. Keep both workspaces.");
                 }
                 crate::workspace::setup::require_ready(&db, attempt_id)?;
-            } else if verified && !borrowed {
+            } else if verified {
+                verify_worktree()?;
                 if published {
                     if fresh {
                         reserved_workspace.verify_isolated_checkout(&destination, &identity)?;
@@ -562,8 +562,12 @@ impl Application {
                 {
                     reserved_workspace.verify_isolated_checkout(&destination, &identity)?;
                 }
-                if !rework_authority(&*self.store.lock()?, attempt_id)?.permits(published) {
-                    bail!(PUBLICATION_CHANGED)
+                {
+                    let db = self.store.lock()?;
+                    if !rework_authority(&db, attempt_id)?.permits(published) {
+                        bail!(PUBLICATION_CHANGED)
+                    }
+                    require_writer(&db)?;
                 }
                 crate::workspace::setup::prepare(&self.store, attempt_id)?;
             }
@@ -625,7 +629,10 @@ impl Application {
                 == crate::domain::WorkflowFamily::Trip
         };
         let materialized = if trip_policy && !transferred {
-            crate::trip::materialize_project_policy(&self.store, attempt_id, &destination)
+            verify_worktree()
+                .and_then(|()| {
+                    crate::trip::materialize_project_policy(&self.store, attempt_id, &destination)
+                })
                 .map(|_| ())
         } else {
             Ok(())
@@ -720,22 +727,7 @@ impl Application {
                 return Ok(ReworkPreparation::Deferred);
             }
             let finished = chrono::Utc::now().to_rfc3339();
-            if borrowed {
-                crate::workflow::validate_workspace_checkout(&transaction, &task, &child_policy)?;
-                let policy: String = transaction.query_row(
-                    "SELECT policy_json FROM workspaces WHERE attempt_id=?1",
-                    params![attempt_id],
-                    |row| row.get(0),
-                )?;
-                let policy: serde_json::Value = serde_json::from_str(&policy)?;
-                if policy["checkout_authorization"] != child_policy["checkout_authorization"]
-                    || policy["baseline_snapshot_id"] != child_policy["baseline_snapshot_id"]
-                {
-                    bail!(
-                        "Main rework authority or original baseline changed before claim transfer"
-                    )
-                }
-            }
+            crate::workflow::require_workspace_execution_supported(&transaction, &task)?;
             let eligible: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM rework_intents ri
              JOIN attempts a ON a.id=ri.new_attempt_id JOIN tasks t ON t.id=a.task_id
@@ -805,47 +797,48 @@ impl Application {
                 hold_changed_publication(transaction, &intent, attempt_id, &task, &finished)?;
                 bail!(PUBLICATION_CHANGED)
             }
-            if !borrowed {
-                if crate::workspace::branch::managed(&transaction, attempt_id)? {
-                    if rework_parent_blocker(&transaction, &parent)?.is_some() {
-                        return Ok(ReworkPreparation::Deferred);
+            require_writer(&transaction)?;
+            if crate::workspace::branch::managed(&transaction, attempt_id)? {
+                if rework_parent_blocker(&transaction, &parent)?.is_some() {
+                    return Ok(ReworkPreparation::Deferred);
+                }
+                if let Some((key, owner)) = &attachment {
+                    crate::workspace::branch::settle_attachment(
+                        &transaction,
+                        attempt_id,
+                        key,
+                        owner,
+                    )?;
+                } else {
+                    let key = crate::workspace::branch::attachment_key(&transaction, attempt_id)?;
+                    transaction.rollback()?;
+                    drop(connection);
+                    let db = reader.lock()?;
+                    if crate::workspace::branch::attachment_key(&db, attempt_id)? != key
+                        || reservation(&db, "reserved")? != reserved_workspace
+                        || rework_parent_blocker(&db, &parent)?.is_some()
+                    {
+                        bail!("Rework ownership changed before branch transfer.");
                     }
-                    if let Some((key, owner)) = &attachment {
-                        crate::workspace::branch::settle_attachment(
-                            &transaction,
-                            attempt_id,
-                            key,
-                            owner,
-                        )?;
-                    } else {
-                        let key =
-                            crate::workspace::branch::attachment_key(&transaction, attempt_id)?;
-                        transaction.rollback()?;
-                        drop(connection);
-                        let db = reader.lock()?;
-                        if crate::workspace::branch::attachment_key(&db, attempt_id)? != key
-                            || reservation(&db, "reserved")? != reserved_workspace
-                            || rework_parent_blocker(&db, &parent)?.is_some()
-                        {
-                            bail!("Rework ownership changed before branch transfer.");
-                        }
-                        if transferred && !crate::workspace::branch::transferred(&db, attempt_id)? {
-                            bail!("The interrupted task branch transfer changed. Keep both workspaces.");
-                        }
-                        // The next pass records the refusal under its own writer.
-                        if !rework_authority(&db, attempt_id)?.permits(published) {
-                            continue;
-                        }
-                        let owner = crate::workspace::branch::attach_files(&db, attempt_id)?;
-                        attachment = Some((key, owner));
+                    if transferred && !crate::workspace::branch::transferred(&db, attempt_id)? {
+                        bail!(
+                            "The interrupted task branch transfer changed. Keep both workspaces."
+                        );
+                    }
+                    // The next pass records the refusal under its own writer.
+                    if !rework_authority(&db, attempt_id)?.permits(published) {
                         continue;
                     }
-                } else {
-                    if attachment.is_some() {
-                        bail!("Task branch ownership changed during transfer.");
-                    }
-                    reserved_workspace.verify_isolated_checkout(&destination, &identity)?;
+                    require_writer(&db)?;
+                    let owner = crate::workspace::branch::attach_files(&db, attempt_id)?;
+                    attachment = Some((key, owner));
+                    continue;
                 }
+            } else {
+                if attachment.is_some() {
+                    bail!("Task branch ownership changed during transfer.");
+                }
+                reserved_workspace.verify_isolated_checkout(&destination, &identity)?;
             }
             let workspace_changed = transaction.execute(
             "UPDATE workspaces SET state='ready',updated_at=?1 WHERE attempt_id=?2 AND id=?3 AND state='reserved'",

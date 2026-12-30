@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{fs::DirBuilderExt, process::CommandExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -713,18 +713,39 @@ fn inspect_exchange(
     }
 }
 
+pub(super) fn protect_task_writes(
+    policy: &mut String,
+    protected: &[PathBuf],
+) -> anyhow::Result<()> {
+    for path in protected {
+        policy.push_str(&format!(
+            "\n(deny file-write* (subpath {}))\n",
+            serde_json::to_string(path)?
+        ));
+    }
+    Ok(())
+}
+
+fn reservation_policy(git_denials: &str, protected: &[PathBuf]) -> anyhow::Result<String> {
+    let mut policy = format!("(version 1)\n(allow default)\n{git_denials}");
+    protect_task_writes(&mut policy, protected)?;
+    Ok(policy)
+}
+
 pub(crate) fn reserve_conversation(
     version: &str,
     executable: &Path,
     workspace: &Path,
     scratch: &Path,
     git_denials: &str,
+    protected: &[PathBuf],
+    before_start: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command
         .arg("-p")
-        .arg(format!("(version 1)\n(allow default)\n{git_denials}"))
+        .arg(reservation_policy(git_denials, protected)?)
         .arg(executable)
         .env_clear()
         .envs(super::SUPERVISED_GIT_ENV)
@@ -756,6 +777,7 @@ pub(crate) fn reserve_conversation(
     // A local helper exit cannot acknowledge a lost conversation response.
     let pending = Arc::new(AtomicBool::new(false));
     let sent = Arc::clone(&pending);
+    before_start()?;
     let reservation = acp_exchange(
         &mut command,
         Stage::SessionInventory,
@@ -860,6 +882,86 @@ pub(crate) fn single_agent_native(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservation_keeps_git_and_task_denials_and_rechecks_before_start() -> anyhow::Result<()> {
+        let git = r#"(deny file-write* (subpath "/fixture/git"))"#;
+        let protected = [
+            PathBuf::from("/fixture/original"),
+            PathBuf::from("/fixture/setup"),
+        ];
+        let policy = reservation_policy(git, &protected)?;
+        assert!(policy.contains(git));
+        for path in &protected {
+            assert!(policy.contains(&format!(
+                "(deny file-write* (subpath {}))",
+                serde_json::to_string(path)?
+            )));
+        }
+        let error = reserve_conversation(
+            "1.6.0",
+            Path::new("/fixture/missing"),
+            Path::new("/fixture/workspace"),
+            Path::new("/fixture/scratch"),
+            git,
+            &protected,
+            || anyhow::bail!("reservation changed"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "reservation changed");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reservation_sandbox_allows_scratch_and_protects_task_roots() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir()
+            .canonicalize()?
+            .join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&root)?;
+        for dir in ["git", "original", "setup", "scratch"] {
+            fs::create_dir(root.join(dir))?;
+            fs::write(root.join(dir).join("file"), "before")?;
+        }
+        let git = format!(
+            "(deny file-write* (subpath {}))",
+            serde_json::to_string(&root.join("git"))?
+        );
+        let helper = root.join("reserve");
+        fs::write(
+            &helper,
+            r#"#!/bin/sh
+read -r request || exit 1
+for dir in git original setup; do
+    (printf changed > "$dir/file") && exit 1
+done
+printf changed > "$TMPDIR/file" || exit 1
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.0"}}}'
+read -r request || exit 1
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"b9057d21-ebcd-47ec-b694-78ec189db042"}}'
+read -r request || exit 1
+echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+"#,
+        )?;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+        let id = reserve_conversation(
+            "1.6.0",
+            &helper,
+            &root,
+            &root.join("scratch"),
+            &git,
+            &[root.join("original"), root.join("setup")],
+            || Ok(()),
+        )?;
+        assert_eq!(id, "b9057d21-ebcd-47ec-b694-78ec189db042");
+        assert_eq!(fs::read_to_string(root.join("scratch/file"))?, "changed");
+        for dir in ["git", "original", "setup"] {
+            assert_eq!(fs::read_to_string(root.join(dir).join("file"))?, "before");
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn agy_models_return_only_distinct_public_ids_in_cli_order() {

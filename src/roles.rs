@@ -35,6 +35,24 @@ enum SwitchOrigin {
     ManagerChange,
 }
 
+fn require_switch_worktree(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    role: &str,
+    generation: &str,
+) -> Result<()> {
+    let session: String = db
+        .query_row(
+            "SELECT s.id FROM role_generations g JOIN sessions s ON s.role_generation_id=g.id
+             WHERE g.id=?1 AND g.attempt_id=?2 AND g.role=?3 GROUP BY g.id HAVING count(*)=1",
+            params![generation, attempt, role],
+            |row| row.get(0),
+        )
+        .optional()?
+        .context("The role session changed. Refresh the task.")?;
+    crate::store::require_session_worktree(db, &session)
+}
+
 /// Guidance that cannot be submitted literally, found before any lease, reservation or write.
 #[derive(Debug)]
 pub(crate) struct GuidanceNotDeliverable(String);
@@ -485,6 +503,7 @@ impl RoleService {
         })?;
         let (requested, workspace): (crate::domain::RoleOverride, std::path::PathBuf) = {
             let connection = self.store.lock()?;
+            require_switch_worktree(&connection, attempt, &role, old_generation)?;
             let (config, workspace): (String, String) = connection.query_row(
                 "SELECT rs.config_json,w.path FROM attempts a
                  JOIN role_settings rs ON rs.task_id=a.task_id AND rs.role=?2 AND rs.revision=?3
@@ -533,6 +552,7 @@ impl RoleService {
         {
             bail!("terminal, archived, or retired attempts cannot switch role authority")
         }
+        require_switch_worktree(&transaction, attempt, &role, old_generation)?;
         Store::require_consistent_resume_history(&transaction, attempt)?;
         if role == "manager" && lifecycle == "awaiting_review" {
             bail!("While awaiting your review, manager changes apply only to future tasks. You cannot switch managers, resume, or rerun final review.")
@@ -898,6 +918,7 @@ impl RoleService {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.store.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_switch_worktree(&transaction, &attempt, &role, &old)?;
         Store::require_consistent_resume_history(&transaction, &attempt)?;
         transaction.execute(
             "UPDATE role_generations SET status='replaced',updated_at=?1 WHERE id=?2",
@@ -923,8 +944,10 @@ impl RoleService {
             )?;
         }
         let advanced = transaction.execute(
-            "UPDATE switch_intents SET state='ready_for_dispatch',updated_at=?1 WHERE id=?2 AND state='stopping_old'",
-            params![now, intent_id],
+            "UPDATE switch_intents SET state='ready_for_dispatch',updated_at=?1
+             WHERE id=?2 AND state='stopping_old' AND old_generation_id=?3
+               AND attempt_id=?4 AND role=?5 AND requested_settings_revision=?6",
+            params![now, intent_id, old, attempt, role, revision],
         )?;
         if advanced != 1 {
             bail!("switch intent changed while old process quiescence was verified")

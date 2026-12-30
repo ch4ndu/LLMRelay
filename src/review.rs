@@ -1151,7 +1151,8 @@ impl ReviewService {
         &self,
         snapshot_id: &str,
     ) -> Result<(bool, Vec<String>)> {
-        let (kind, manifest_hash, manifest_json, workspace_path, attempt): (
+        let (kind, manifest_hash, manifest_json, workspace_path, attempt, task): (
+            String,
             String,
             String,
             String,
@@ -1159,7 +1160,22 @@ impl ReviewService {
             String,
         ) = {
             let connection = self.store.lock()?;
-            connection.query_row("SELECT s.kind,s.manifest_hash,s.manifest_json,w.path,s.attempt_id FROM snapshots s JOIN workspaces w ON w.attempt_id=s.attempt_id WHERE s.id=?1",params![snapshot_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))?
+            connection.query_row(
+                "SELECT s.kind,s.manifest_hash,s.manifest_json,w.path,s.attempt_id,a.task_id
+                 FROM snapshots s JOIN workspaces w ON w.attempt_id=s.attempt_id
+                 JOIN attempts a ON a.id=s.attempt_id WHERE s.id=?1",
+                params![snapshot_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )?
         };
         if kind == "plan" {
             let bytes = std::fs::read(self.snapshots_root.join(snapshot_id).join("plan.md"))?;
@@ -1175,19 +1191,31 @@ impl ReviewService {
             )?;
             return Ok((true, vec![]));
         }
-        let temp = self
-            .snapshots_root
-            .join(format!("verify-{}", uuid::Uuid::new_v4()));
-        let (mut observed, _) = crate::snapshot::capture_task(
+        let reader = self.store.independent_reader()?;
+        let (repo, _) = crate::workspace::reservation::project(&*reader.lock()?, &task)?;
+        let source = Path::new(&workspace_path).canonicalize()?;
+        let temporary = std::env::temp_dir().canonicalize()?;
+        if temporary.starts_with(&repo.root) || temporary.starts_with(&repo.common_directory) {
+            bail!("Choose a temporary folder outside the project to verify the snapshot.")
+        }
+        crate::workspace::isolated_path(&source, &self.snapshots_root)?;
+        let temp = crate::operations::ProjectScratch::create(
+            &repo,
+            &self
+                .snapshots_root
+                .join(format!("verify-{}", uuid::Uuid::new_v4())),
+        )?;
+        let captured = crate::snapshot::capture_task(
             &self.store,
             &attempt,
             Path::new(&workspace_path),
-            &temp,
-        )?;
+            temp.path()?,
+        );
+        std::fs::remove_dir_all(temp.path()?)?;
+        let (mut observed, _) = captured?;
         if expected.baseline_snapshot_id.is_some() {
             self.bind_checkout_delta(&attempt, &mut observed)?;
         }
-        std::fs::remove_dir_all(temp)?;
         let verified = serde_json::to_vec(&expected)? == serde_json::to_vec(&observed)?;
         if verified || kind != "checkpoint" {
             return Ok((verified, vec![]));
@@ -1266,7 +1294,16 @@ impl ReviewService {
                 None,
             )?;
         }
+        crate::workflow::require_workspace_execution_supported(&*reader.lock()?, &task)?;
+        let (current, _) = crate::workspace::reservation::project(&*reader.lock()?, &task)?;
+        if current.root != Path::new(&repository_path)
+            || current.root != repository.root
+            || current.identity != repository.identity
+        {
+            bail!("The registered project changed before rework.")
+        }
         crate::workspace::create_detached_worktree(&repository, destination, &head)?;
+        crate::scheduler::verify_task_worktree(&repository, destination)?;
         crate::snapshot::materialize(
             &manifest,
             &self.snapshots_root.join(snapshot_id),

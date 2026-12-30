@@ -814,7 +814,7 @@ enum WorkflowCliCommand {
 struct WorkflowSelectionArgs {
     #[arg(long)]
     family: Option<String>,
-    /// Choose isolated_worktree (the default for new tasks) or main_checkout.
+    /// Use isolated_worktree, the default for new tasks.
     #[arg(long, requires = "family")]
     workspace_mode: Option<crate::domain::WorkspaceMode>,
     /// Let this task run alongside another task in a separate workspace.
@@ -843,11 +843,11 @@ impl WorkflowSelectionArgs {
         let workspace_mode = match self.workspace_mode {
             Some(mode) => mode,
             None if creating => crate::domain::WorkspaceMode::IsolatedWorktree,
-            None => bail!("Choose --workspace-mode main_checkout or isolated_worktree when changing a task's workflow."),
+            None => {
+                bail!("Choose --workspace-mode isolated_worktree when changing a task's workflow.")
+            }
         };
-        if self.allow_parallel && !workspace_mode.is_isolated_worktree() {
-            bail!("Use --allow-parallel only with a separate workspace (isolated_worktree).")
-        }
+        workspace_mode.require_isolated()?;
         Ok(Some(crate::domain::TaskWorkflowSelectionInput {
             family: family.parse().map_err(|error: String| anyhow!(error))?,
             trip_team: None,
@@ -3929,45 +3929,56 @@ mod attach_input_tests {
 
     #[test]
     fn workflow_cli_preserves_explicit_folder_and_parallel_choices() {
-        let select = |flags: &[&str]| {
-            let cli = Cli::try_parse_from(
-                [
-                    "agentpane",
-                    "workflow",
+        use super::WorkflowCliCommand;
+
+        let select = |creating: bool, flags: &[&str]| {
+            let command: &[&str] = if creating {
+                &["create-task", "--project", "p", "--title", "t"]
+            } else {
+                &[
                     "set-task-workflow",
                     "--task",
                     "t",
                     "--expected-version",
                     "1",
-                    "--family",
-                    "trip",
                 ]
-                .into_iter()
-                .chain(flags.iter().copied()),
+            };
+            let cli = Cli::try_parse_from(
+                ["agentpane", "workflow"]
+                    .into_iter()
+                    .chain(command.iter().copied())
+                    .chain(["--family", "trip"])
+                    .chain(flags.iter().copied()),
             )
             .unwrap();
             let Command::Workflow(args) = cli.command else {
                 unreachable!()
             };
-            let super::WorkflowCliCommand::SetTaskWorkflow { selection, .. } = args.command else {
-                unreachable!()
-            };
-            selection.selection(false)
+            match args.command {
+                WorkflowCliCommand::CreateTask { selection, .. } => selection.selection(true),
+                WorkflowCliCommand::SetTaskWorkflow { selection, .. } => selection.selection(false),
+                _ => unreachable!(),
+            }
         };
-        let main = select(&["--workspace-mode", "main_checkout"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            main.workspace_mode,
-            crate::domain::WorkspaceMode::MainCheckout
-        );
-        assert!(!main.allow_parallel);
-        let separate = select(&["--workspace-mode", "isolated_worktree", "--allow-parallel"])
-            .unwrap()
-            .unwrap();
+        let default = select(true, &[]).unwrap().unwrap();
+        assert!(default.workspace_mode.is_isolated_worktree() && !default.allow_parallel);
+        let separate = select(
+            false,
+            &["--workspace-mode", "isolated_worktree", "--allow-parallel"],
+        )
+        .unwrap()
+        .unwrap();
         assert!(separate.workspace_mode.is_isolated_worktree() && separate.allow_parallel);
-        assert!(select(&[]).is_err());
-        assert!(select(&["--workspace-mode", "main_checkout", "--allow-parallel"]).is_err());
+        assert!(select(false, &[]).is_err());
+        for creating in [true, false] {
+            let error = select(creating, &["--workspace-mode", "main_checkout"]).unwrap_err();
+            assert!(error.to_string().contains("isolated_worktree"));
+        }
+        assert!(select(
+            false,
+            &["--workspace-mode", "main_checkout", "--allow-parallel"]
+        )
+        .is_err());
     }
 
     #[test]

@@ -164,6 +164,7 @@ extension J {
         let execution = state.workflowForProject(owner.id)
         let choice = self["selection"].ideaSelection
         guard !choice.isNull, self["selection"].validIdeaSelection else { return "Choose an agent or team in Run with." }
+        guard choice["workspace_mode"] == "isolated_worktree" else { return "Choose a separate workspace for this idea." }
         if choice["family"] == "single_agent" {
             guard choice.has("execution_config_revision_id", "profile_revision_id"),
                   WriterScope.validatedExecution(state, projectID: owner.id) != nil,
@@ -234,6 +235,7 @@ extension DesktopRequest {
         var pins = [command]
         var projects = Set<String>()
         for entry in entries {
+            if saving && entry["selection"].mainCheckout { return nil }
             let id = saving ? entry.id : entry["idea_id"].text
             let saved = state.ideaRow(id), origin = state.planOrigin(idea: id)
             if saved.isNull {
@@ -257,9 +259,7 @@ extension DesktopRequest {
                 else { return nil }
             }
             if command["kind"].oneOf("convert_idea", "convert_chat_idea") {
-                let isolated = saved["selection"].ideaSelection["workspace_mode"] == "isolated_worktree"
-                guard saved.ideaChoiceIssue(in: state) == nil,
-                      isolated == (command.fields["starting_branch"] != nil) else { return nil }
+                guard saved.ideaChoiceIssue(in: state) == nil, command["starting_branch"].validStartingBranch else { return nil }
             }
             if saving && entry["project_id"].present {
                 let project = state.row("projects", entry["project_id"].text)
@@ -351,10 +351,9 @@ extension DesktopModel {
                    plan: PlanIdeaCheck? = nil) {
         let items = form.fields.selectedIdeas
         guard origin == binding, editingIdea == form, let first = items.first,
-              items.allSatisfy({ $0.validIdea(input: true) }),
+              items.allSatisfy({ $0.validIdea(input: true) && !$0["selection"].mainCheckout }),
               action == .save || (items.count == 1 && first.ideaChoiceIssue(in: state) == nil),
-              action == .save || action == .convert || preparation == nil,
-              action != .start || first["selection"]["workspace_mode"] == "isolated_worktree"
+              action == .save || action == .convert || preparation == nil
         else { showError(DesktopError.stale.localizedDescription); return }
         let project = first["project_id"].text
         let link = state.planOrigin(idea: first.id)
@@ -374,9 +373,8 @@ extension DesktopModel {
             showError(DesktopError.stale.localizedDescription)
             return
         }
-        let isolated = action != .save && first["selection"]["workspace_mode"] == "isolated_worktree"
-        let branch = isolated ? form.fields["rows"].items.first?["startingBranch"] : nil
-        guard !isolated || branch?.validStartingBranch == true else {
+        let branch = action == .save ? nil : form.fields["rows"].items.first?["startingBranch"]
+        guard action == .save || branch?.validStartingBranch == true else {
             showError("Choose an available starting branch before creating this task.")
             return
         }
@@ -415,7 +413,8 @@ extension DesktopModel {
     private func convertIdea(_ saved: J, action: IdeaAction, review: String, pins: J, branch: J?, conversion: J) {
         let project = saved["project_id"].text
         let link = state.planOrigin(idea: saved.id)
-        guard !state.invalidPlanOrigins, link.isNull == conversion.isNull,
+        guard saved.ideaChoiceIssue(in: state) == nil, let branch, branch.validStartingBranch,
+              !state.invalidPlanOrigins, link.isNull == conversion.isNull,
               link.isNull || (action == .convert && link["source"] == conversion["source"] &&
                 conversion["project_version"] == state.row("projects", project)["version"]) else {
             showError(DesktopError.stale.localizedDescription)
@@ -424,7 +423,7 @@ extension DesktopModel {
         var convert: J = conversion.isNull ? ["kind": "convert_idea"] : conversion
         convert["idea_id"] = saved["id"]
         convert["expected_version"] = saved["version"]
-        if let branch { convert["starting_branch"] = branch }
+        convert["starting_branch"] = branch
         submitIdea(convert, title: "Create task draft", detail: saved["title"].text + "\n" + review) { [weak self] response in
             guard let self else { return }
             let result = response["result"]
@@ -433,7 +432,8 @@ extension DesktopModel {
                 guard action == .convert, self.page == .board, self.visibleProjectID.isEmpty || self.visibleProjectID == project,
                       self.state.planOrigin(task: created.id)["source"] == link["source"] else { return }
             }
-            guard created["version"] == result["version"], created.matchesConvertedIdea(saved) else {
+            guard created["version"] == result["version"], created.isolatedTask, created.matchesConvertedIdea(saved),
+                  branch.sameBranch(self.state.workspacePlan(for: created)["branch"]) else {
                 self.showError("Review the converted task in Drafts. Nothing else was requested.")
                 return
             }
@@ -795,7 +795,7 @@ struct IdeaEditor: View {
     private var owner: J { model.state.row("projects", first["project_id"].text) }
     private var execution: J { model.state.workflowForProject(owner.id) }
     private var single: Bool { selection["family"] == "single_agent" }
-    private var main: Bool { selection["workspace_mode"] == "main_checkout" }
+    private var main: Bool { selection.mainCheckout }
     private var workflow: TicketWorkflow { TicketWorkflow(task: ["workflow": selection], execution: execution) }
     private var locked: Bool {
         model.busy || model.readOnly || model.pending != nil || model.confirmation != nil ||
@@ -809,6 +809,7 @@ struct IdeaEditor: View {
             if item.draftTitle.isEmpty || item.draftTitle.unicodeScalars.count > 200 {
                 return "Give every selected idea a title of up to 200 characters."
             }
+            if item["selection"].mainCheckout { return "Choose a separate workspace before saving this idea." }
             if !item.validIdea(input: true) {
                 return "Check the selection and request (up to 16 KB). Use up to 32 results of 2,000 bytes each, or the full description as the only result."
             }
@@ -1023,7 +1024,17 @@ struct IdeaEditor: View {
                 }
             }
             selectors(projects, origin: origin)
-            if !owner.isNull && !selection.isNull && !main {
+            if main {
+                SeparateWorkspaceChoice {
+                    guard model.editingIdea == form else { return }
+                    fullAccess = false
+                    update(0) { item in
+                        item["selection"]["workspace_mode"] = "isolated_worktree"
+                        item["selection"] = item["selection"].ideaSelection
+                    }
+                }
+            } else if !owner.isNull && !selection.isNull {
+                Text("Separate workspace").font(.headline)
                 RunAloneChoice(parallel: Binding(get: { selection["allow_parallel"].flag }, set: { value in
                     fullAccess = false
                     update(0) { item in
@@ -1047,8 +1058,8 @@ struct IdeaEditor: View {
             }
             if !expanded { requestSummary }
             if !owner.isNull {
-                if !execution.canCreateTasks || (!selection.isNull && first.ideaChoiceIssue(in: model.state) != nil) ||
-                    (inspected == inspectionKey && issue != nil) || model.teamAccess(owner, original: main).folderChanged {
+                if !execution.canCreateTasks || (!main && !selection.isNull && first.ideaChoiceIssue(in: model.state) != nil) ||
+                    (inspected == inspectionKey && issue != nil) || model.teamAccess(owner).folderChanged {
                     Button("Finish later and open Project settings") {
                         guard model.binding == origin else { return }
                         model.closeIdea(form.id)
@@ -1083,7 +1094,10 @@ struct IdeaEditor: View {
                 }
             }.disabled(linked)
             RunWithMenu(model: model, project: owner, current: selection, allowLater: true) { choice in
-                guard model.editingIdea == form else { model.showError(DesktopError.stale.localizedDescription); return }
+                guard model.editingIdea == form, !main, choice.isNull || choice["workspace_mode"] == "isolated_worktree" else {
+                    model.showError(DesktopError.stale.localizedDescription)
+                    return
+                }
                 fullAccess = false
                 var selected = choice
                 if model.newIdeaRowID == first.id, selection.isNull,
@@ -1092,7 +1106,7 @@ struct IdeaEditor: View {
                 }
                 if !selected.isNull { model.newIdeaRowID = nil }
                 update(0) { $0["selection"] = selected }
-            }
+            }.disabled(main)
         }
         if linked {
             Text("Choose Run with to create a Backlog draft. Starting work is a separate decision on the task.")
@@ -1101,7 +1115,7 @@ struct IdeaEditor: View {
             Text(owner.isNull ? "Choose a project to select an agent or team, or save without one."
                  : "Choose an agent or team to queue or start this task.").foregroundColor(studio.muted)
         } else {
-            Text("Changing projects or choosing later clears the agent, tests, work location and access choice.")
+            Text("Changing projects or choosing later clears the agent, tests, Run alone setting and access choice.")
                 .font(studio.secondary).foregroundColor(studio.muted)
         }
         Text(verbatim: first.prioritySummary).font(studio.body.weight(.semibold))
@@ -1147,17 +1161,6 @@ struct IdeaEditor: View {
             TeamReview(roles: selection["trip_team"]["roles"].fields.mapValues(TicketRole.init),
                        preset: selection["trip_team"]["preset"])
         }
-        Picker("Where to work", selection: Binding(get: { main }, set: { value in
-            fullAccess = false
-            update(0) { item in
-                item["selection"]["workspace_mode"] = value ? "main_checkout" : "isolated_worktree"
-                if value { item["selection"]["allow_parallel"] = false }
-                item["selection"] = item["selection"].ideaSelection
-            }
-        })) {
-            Text("Separate workspace").tag(false)
-            Text("Original folder").tag(true)
-        }
     }
 
     @ViewBuilder private var runSummary: some View {
@@ -1178,12 +1181,8 @@ struct IdeaEditor: View {
             Text(verbatim: label + " · " + first.finishLine).fixedSize(horizontal: false, vertical: true)
         }
         if !owner.isNull { Text(verbatim: owner["repository_path"].text).textSelection(.enabled) }
-        if main {
-            Text(originalFolderWarning).foregroundColor(studio.colors.warning)
-            Text("Original folder tasks need separate folder approval, usual prompts and Automatic starts.")
-        } else if !owner.isNull {
-            Text(verbatim: "Project setup commit · " + owner["base_revision"].text)
-            Text("The task uses the latest eligible local commit at reservation. Local edits stay in the original folder.")
+        if !main && !owner.isNull {
+            Text("The worktree starts from the selected branch’s eligible local commit at reservation. Local edits stay in the original folder.")
             if !linked {
                 Toggle("Full access for this task", isOn: $fullAccess)
                     .disabled(!fullAccess && (accessIssue != nil || inspected != inspectionKey || issue != nil))
@@ -1222,7 +1221,7 @@ struct IdeaEditor: View {
     private var launchIssue: String? {
         if let reason = first.ideaChoiceIssue(in: model.state) { return reason }
         if model.workspaceIndex.restoreHeld { return "Review recovery in Diagnostics before starting." }
-        if let problem = model.teamAccess(owner, original: main).folderIssue { return problem }
+        if let problem = model.teamAccess(owner).folderIssue { return problem }
         if model.preparation != nil { return "Finish or stop the current checks first." }
         if inspected != inspectionKey { return "Checking installed tools. No credits used." }
         if let issue { return issue }
@@ -1239,11 +1238,11 @@ struct IdeaEditor: View {
             let local = try await RuntimeInspection.inspect(chosen.map { $0.1 }, model: model, single: single)
             guard !Task.isCancelled, key == inspectionKey else { return }
             var problem: String?
-            var access = taskAccessIssue(main: main, providers: chosen.map { $0.1["provider"].text })
+            var access = taskAccessIssue(providers: chosen.map { $0.1["provider"].text })
             for (role, profile) in chosen {
                 problem = try single
-                    ? local.writerIssue(profile, main: main)
-                    : local.issue(profile, role: role, main: main).map { role.roleTitle + " · " + $0 }
+                    ? local.writerIssue(profile)
+                    : local.issue(profile, role: role).map { role.roleTitle + " · " + $0 }
                 if problem != nil { break }
                 if access == nil {
                     access = single ? local.writerAccessIssue
@@ -1260,8 +1259,12 @@ struct IdeaEditor: View {
     }
 
     private var review: String {
-        let baseline = main ? owner["base_revision"].text :
-            "Starting branch · " + first["startingBranch"].text + "\nArgus Prime checks its local commit at reservation. " + localReviewNotice
+        let baseline = "Starting branch · " + first["startingBranch"].text +
+            "\nArgus Prime checks its local commit at reservation. " + localReviewNotice
+        if linked {
+            return [owner["display_name"].text, owner["repository_path"].text, baseline, workflow.summary(execution),
+                    "Backlog only. No work starts."].joined(separator: "\n")
+        }
         var lines = [owner["display_name"].text, owner["repository_path"].text, baseline,
                      workflow.summary(execution), first.prioritySummary,
                      fullAccess ? "Full access requires a separate approval." : "Usual prompts"]
@@ -1280,7 +1283,7 @@ struct IdeaEditor: View {
         let origin = model.binding
         let save = rows.count == 1 ? "Save for later" : (count == 1 ? "Save 1 idea" : "Save \(count) ideas")
         let problem = saveIssue
-        let branchReady = main || branches.offers(first["startingBranch"].text, project: owner, model: model)
+        let branchReady = branches.offers(first["startingBranch"].text, project: owner, model: model)
         let available = rows.count == 1 && first.ideaChoiceIssue(in: model.state) == nil && branchReady &&
             (!linked || planCheck?.conversion(for: first, model: model) != nil)
         let ready = !linked && available && launchIssue == nil
@@ -1289,7 +1292,7 @@ struct IdeaEditor: View {
                 .keyboardShortcut("s").desktopAction(ready ? .secondary : .primary)
             if available {
                 Button("Create draft") {
-                    model.saveIdeas(form, action: .convert, review: linked ? "Backlog only. No work starts." : review,
+                    model.saveIdeas(form, action: .convert, review: review,
                                     origin: origin, plan: linked ? planCheck : nil)
                 }
             }
@@ -1297,8 +1300,8 @@ struct IdeaEditor: View {
         let starting = HStack {
             Button(fullAccess ? "Review full access…" : "Queue task…") {
                 model.saveIdeas(form, action: fullAccess ? .reviewAccess : .queue, review: review, origin: origin)
-            }.desktopAction(main || fullAccess ? .primary : .secondary)
-            if !main && !fullAccess {
+            }.desktopAction(fullAccess ? .primary : .secondary)
+            if !fullAccess {
                 Button("Start") { model.saveIdeas(form, action: .start, review: review, origin: origin) }
                     .desktopAction(.primary).accessibilityHint("Create a draft and request a start for only this task")
             }
@@ -1308,7 +1311,7 @@ struct IdeaEditor: View {
                 Text(verbatim: problem).foregroundColor(studio.colors.warning).fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("Saving leaves work unstarted and grants no access.").font(studio.secondary).foregroundColor(studio.muted)
-                if available && !main {
+                if available {
                     Text(verbatim: "Starting branch · " + first["startingBranch"].text).font(studio.secondary)
                     Text("For optional files and the setup script, choose Create draft. Open Workspace setup before queueing or starting.")
                         .font(studio.secondary).fixedSize(horizontal: false, vertical: true)
@@ -1331,9 +1334,6 @@ struct IdeaEditor: View {
     private var startEffect: String {
         if fullAccess {
             return "Review Full access separately. Authorization can start this task and use credits even in Manual mode."
-        }
-        if main {
-            return "Queue task needs separate folder approval. Work can use credits when the project uses Automatic starts."
         }
         let mode = owner["queue_paused"].flag
             ? "Manual · Queue task waits for you."

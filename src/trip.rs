@@ -692,7 +692,7 @@ fn project_team_evidence(
         Err(_) => return Ok(false),
     };
     let mut roles = db.prepare(
-        "SELECT DISTINCT c.role,c.id,c.config_hash
+        "SELECT DISTINCT c.role,c.id,c.config_hash,c.provider
          FROM trip_project_state s JOIN projects p ON p.id=s.project_id
          JOIN trip_config_revisions r ON r.id=s.active_config_revision_id
          JOIN capabilities c ON c.mode='interactive_pty' AND c.status='supported'
@@ -726,7 +726,9 @@ fn project_team_evidence(
     let mut rows = roles.query(params![project, setup, fixture, identity])?;
     while let Some(row) = rows.next()? {
         let role: String = row.get(0)?;
-        if purpose != TeamCheck::Schedule && bundles.catalog().is_some() {
+        let codex_writer =
+            role == "implementer" && row.get::<_, String>(3)? == "codex" && !bundles.is_synthetic();
+        if codex_writer || (purpose != TeamCheck::Schedule && bundles.catalog().is_some()) {
             let id: String = row.get(1)?;
             let key: String = row.get(2)?;
             let Ok(source) = crate::store::require_capability_record_contract_in(db, &id, &key)
@@ -737,6 +739,16 @@ fn project_team_evidence(
                 || crate::providers::require_recorded_profile(bundles, &source).is_err()
             {
                 continue;
+            }
+            if codex_writer {
+                let Ok(identity) = serde_json::from_value::<CapabilityIdentity>(source) else {
+                    continue;
+                };
+                if identity.provider != Provider::Codex
+                    || require_protected_implementer(bundles, &identity).is_err()
+                {
+                    continue;
+                }
             }
         }
         verified.push(role);
@@ -798,7 +810,8 @@ fn project_team_evidence(
                     }
                 };
                 first_use::require_role_selection(&identity, bundles)?;
-                Ok(identity.provider == plan.config.provider
+                Ok(identity.role == role
+                    && identity.provider == plan.config.provider
                     && identity.model == plan.config.model
                     && identity.effort == plan.config.effort)
             };
@@ -1371,6 +1384,66 @@ impl TaskProfileAuthority {
     }
 }
 
+pub(crate) fn require_protected_implementer(
+    bundles: &crate::provider_compatibility::BundleSet,
+    identity: &CapabilityIdentity,
+) -> Result<()> {
+    if identity.provider != Provider::Codex
+        || identity.role != RoleKind::Implementer
+        || bundles.is_synthetic()
+    {
+        return Ok(());
+    }
+    let current = bundles.resolve(
+        identity.provider,
+        &identity.executable_version,
+        identity.role,
+    )?;
+    ensure!(
+        identity.compatibility.as_ref() == Some(&(&current).into()),
+        UnverifiedRoleProfile
+    );
+    require_implementer_profile(current.profile_version())
+}
+
+fn require_implementer_profile(profile: &str) -> Result<()> {
+    if let Some(reason) = crate::providers::codex::task_writer_blocker(
+        profile,
+        crate::domain::ExecutionActor::TripRole(RoleKind::Implementer),
+    ) {
+        return Err(anyhow!(UnverifiedRoleProfile).context(reason));
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_implementer_proof_is_checked_without_a_catalog() -> Result<()> {
+    use crate::providers::codex::EXACT_CODEX_VERSION;
+
+    let bundles = crate::provider_compatibility::BundleSet::embedded();
+    let saved = |role| -> Result<CapabilityIdentity> {
+        let binding = bundles.resolve(Provider::Codex, EXACT_CODEX_VERSION, role)?;
+        let policy = if role == RoleKind::Implementer {
+            "on-request"
+        } else {
+            "never"
+        };
+        Ok(serde_json::from_value(serde_json::json!({
+            "provider":Provider::Codex, "role":role, "executable_version":EXACT_CODEX_VERSION,
+            "executable":{"canonical_path":"/fixture/codex","device":1,"inode":2,"bytes":3,
+                "modified_seconds":4,"modified_nanos":5},
+            "compatibility":crate::provider_compatibility::AuthorityBinding::from(&binding),
+            "model":"gpt-5.6-sol","effort":"high","permission_policy":policy,"security_policy":{},
+            "effective_argv":[],"environment_contract":[],"hook_revision":"fixture"
+        }))?)
+    };
+    let writer = saved(RoleKind::Implementer)?;
+    let refusal = require_protected_implementer(&bundles, &writer).unwrap_err();
+    assert!(refusal.is::<UnverifiedRoleProfile>());
+    assert!(refusal.to_string().contains("leave the task folder"));
+    require_protected_implementer(&bundles, &saved(RoleKind::Explorer)?)
+}
+
 fn bind_profile(
     connection: &Connection,
     config: &crate::domain::LaunchConfig,
@@ -1380,7 +1453,9 @@ fn bind_profile(
     crate::providers::require_production_capability(config)?;
     let (setup_id, fixture_project, fixture_root, fixture_identity, _) =
         runtime_fixture_scope(connection, &descriptor.project_id)?;
-    let capability_identity = serde_json::to_value(crate::providers::capability_identity(config)?)?;
+    let identity = crate::providers::capability_identity(config)?;
+    require_protected_implementer(bundles, &identity)?;
+    let capability_identity = serde_json::to_value(&identity)?;
     let task_id = (descriptor.source == "task_override").then_some(descriptor.task_id.as_str());
     let settings_revision = task_id.map(|_| descriptor.settings_revision);
     let paid = scoped_capability_binding(
@@ -1417,7 +1492,7 @@ fn bind_profile(
     {
         bail!("First use cannot authorize Original folder work")
     }
-    first_use::require_role_selection(&crate::providers::capability_identity(config)?, bundles)?;
+    first_use::require_role_selection(&identity, bundles)?;
     descriptor.capability_key = crate::providers::capability_key(config)?;
     descriptor.first_use_id = first_use::find(
         connection,
@@ -1660,6 +1735,33 @@ pub(crate) fn persist_attempt_profiles(
 #[derive(Debug, thiserror::Error)]
 #[error("This role’s saved check is no longer available. Check the team again.")]
 pub(crate) struct UnverifiedRoleProfile;
+
+pub(crate) fn require_attempt_writer(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    attempt: &str,
+) -> Result<()> {
+    if bundles.is_synthetic() {
+        return Ok(());
+    }
+    let revision = connection.query_row(
+        "SELECT settings_revision FROM trip_attempt_profiles
+         WHERE attempt_id=?1 AND role='implementer' AND lower(json_extract(profile_json,'$.provider'))='codex'",
+        [attempt],
+        |row| row.get(0),
+    ).optional()?;
+    if let Some(revision) = revision {
+        let identity =
+            attempt_launch_identity(connection, attempt, RoleKind::Implementer, revision)?
+                .context(UnverifiedRoleProfile)?;
+        ensure!(
+            identity.provider == Provider::Codex && identity.role == RoleKind::Implementer,
+            UnverifiedRoleProfile
+        );
+        require_protected_implementer(bundles, &identity)?;
+    }
+    Ok(())
+}
 
 /// Role attempts keep the installation their profile proved, including a
 /// role's first turn after another role has already started the task.
@@ -2218,6 +2320,7 @@ pub fn activate_task_profile(
     let request_hash = json_hash(&request)?;
     let mut connection = store.lock()?;
     if let Some(result)=connection.query_row("SELECT result_json FROM operation_receipts WHERE operation_id=?1 AND actor_key='human_control' AND operation_kind='task_profile_activation' AND request_hash=?2",params![operation_id,request_hash],|row|row.get::<_,String>(0)).optional()? { return Ok(serde_json::from_str(&result)?); }
+    crate::workflow::require_workspace_execution_supported(&connection, task_id)?;
     let (cwd,latest,lifecycle):(String,i64,String)=connection.query_row(
         "SELECT COALESCE((SELECT w.path FROM attempts a JOIN workspaces w ON w.attempt_id=a.id WHERE a.task_id=t.id AND w.state='ready' ORDER BY a.created_at DESC LIMIT 1),p.repository_path),
           (SELECT MAX(revision) FROM role_settings WHERE task_id=t.id AND role=?2),t.lifecycle FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?1 AND t.version=?3",
@@ -2257,6 +2360,7 @@ pub fn activate_task_profile(
     let now = Utc::now().to_rfc3339();
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     crate::workflow::start::require_editable(&tx, task_id)?;
+    crate::workflow::require_workspace_execution_supported(&tx, task_id)?;
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute("INSERT OR IGNORE INTO trip_task_profile_activations(id,task_id,role,settings_id,settings_revision,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,first_use_id,activated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",params![id,task_id,role.to_string(),authority.settings_id,settings_revision,authority.profile_json.to_string(),authority.profile_hash,authority.project_config_revision_id,authority.project_configuration_hash,authority.adapter_name,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash,authority.first_use_id,now])?;
     let activation:String=tx.query_row("SELECT id FROM trip_task_profile_activations WHERE task_id=?1 AND role=?2 AND settings_revision=?3 AND project_config_revision_id=?4 AND adapter_hash=?5 AND capability_id IS ?6 AND capability_key=?7 AND capability_proof_hash IS ?8 AND first_use_id IS ?9 ORDER BY activated_at DESC LIMIT 1",params![task_id,role.to_string(),settings_revision,authority.project_config_revision_id,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash,authority.first_use_id],|row|row.get(0))?;
@@ -3553,6 +3657,17 @@ pub fn execute_human_with_runtime(
         );
     }
     let execution = (|| -> Result<OperationResult> {
+        if let TripHumanAction::CheckRuntimeLocally {
+            task_id: Some(task),
+            ..
+        }
+        | TripHumanAction::ExtendReviewBudget { task_id: task, .. }
+        | TripHumanAction::AuthorizeImplementation { task_id: task, .. }
+        | TripHumanAction::AuthorizeAdditionalExplorer { task_id: task, .. }
+        | TripHumanAction::AuthorizeFinalRepairRecheck { task_id: task, .. } = action
+        {
+            crate::workflow::require_workspace_execution_supported(&*store.lock()?, task)?;
+        }
         let result = match action {
             TripHumanAction::InspectProject { project_id } => {
                 return inspect_project_command(store, &receipt, project_id);
@@ -4048,6 +4163,7 @@ pub(crate) fn project_role_preparation(
         &launch.cwd,
         bundles,
     )?;
+    require_protected_implementer(bundles, &identity)?;
     plan.capability_key = crate::providers::capability_identity_key(&identity)?;
     plan.capability_identity_json = serde_json::to_string(&identity)?;
     let (_, _, fixture, _, _) = runtime_fixture_scope(connection, project_id)?;
@@ -4108,6 +4224,9 @@ fn runtime_admission_bindings(connection: &Connection, admission: &str) -> Resul
         params![admission],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    if let Some(task) = task.as_deref() {
+        crate::workflow::require_workspace_execution_supported(connection, task)?;
+    }
     let source = runtime_source_bindings(connection, &project, task.as_deref())?;
     let probes: String = connection.query_row(
         "SELECT json_group_array(json_array(role,settings_revision,launch_config_json,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_key,capability_identity_json,fixture_project_id,fixture_repository_identity,fixture_root,cmux_socket_path,nonce)) FROM (SELECT * FROM trip_runtime_probes WHERE admission_id=?1 ORDER BY role)",
@@ -4181,6 +4300,9 @@ fn current_runtime_probe_plan(
     } else {
         project_runtime_profile(connection, project_id, role)?
     };
+    if let Some(identity) = frozen {
+        require_protected_implementer(&runtime.compatibility_bundles, identity)?;
+    }
     let selected = frozen
         .filter(|_| !runtime.compatibility_bundles.is_synthetic())
         .map(|identity| {
@@ -4200,6 +4322,7 @@ fn current_runtime_probe_plan(
         frozen.map(|identity| &identity.security_policy),
         selected.as_ref().map(|cli| cli.path_and_version()),
     )?;
+    require_protected_implementer(&runtime.compatibility_bundles, &identity)?;
     plan.capability_key = crate::providers::capability_identity_key(&identity)?;
     plan.capability_identity_json = serde_json::to_string(&identity)?;
     runtime.require_current_policy(&config)?;
@@ -4680,6 +4803,7 @@ fn prepare_runtime_admission(
     ) = {
         let connection = store.lock()?;
         let current: bool = if let Some(task) = task_id {
+            crate::workflow::require_workspace_execution_supported(&connection, task)?;
             connection.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND project_id=?2 AND version=?3 AND archived_at IS NULL)",params![task,project_id,expected_version],|row|row.get(0))?
         } else {
             connection.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND version=?2 AND internal_purpose IS NULL)",params![project_id,expected_version],|row|row.get(0))?
@@ -4755,6 +4879,9 @@ fn prepare_runtime_admission(
     if let Some(result) = lookup_trip_receipt(&tx, receipt)? {
         return Ok(result);
     }
+    if let Some(task) = task_id {
+        crate::workflow::require_workspace_execution_supported(&tx, task)?;
+    }
     if runtime_source_bindings(&tx, project_id, task_id)? != bindings {
         bail!("runtime verification configuration changed during preparation")
     }
@@ -4819,11 +4946,11 @@ fn authorize_runtime_admission(
         if !valid {
             bail!("runtime admission scope changed, was already authorized, or is not pending")
         }
+        let bindings = runtime_admission_bindings(&connection, admission_id)?;
         match validate_current_runtime_admission_scope(&connection, runtime, admission_id)? {
             RuntimeScopeValidation::Current(_) => {}
             RuntimeScopeValidation::Drift(reason) => bail!("{reason}"),
         }
-        let bindings = runtime_admission_bindings(&connection, admission_id)?;
         require_pending_runtime_preparation(
             &connection,
             admission_id,
@@ -4952,6 +5079,11 @@ fn authorize_runtime_admission(
                 }
                 Ok(_) => bail!("functional challenge is not a safe regular file"),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let reader = store.independent_reader()?;
+                    let db = reader.lock()?;
+                    let (fixture, _) = crate::workspace::reservation::project(&db, &task_id)?;
+                    setup_write_denials(&db, &attempt, &fixture, &workspace)?;
+                    crate::scheduler::verify_task_worktree(&fixture, &workspace)?;
                     let mut challenge = fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -6027,6 +6159,48 @@ fn replay_or_refuse_superseded_probe_authorization(
     Err(SetupProbeAuthorizationRefused::new(receipt.operation_id).into())
 }
 
+pub(crate) fn require_installed_implementer(
+    bundles: &crate::provider_compatibility::BundleSet,
+    config: &RoleOverride,
+) -> Result<()> {
+    if config.provider != Provider::Codex || bundles.is_synthetic() {
+        return Ok(());
+    }
+    let cli = crate::providers::inspect_installation(config.provider)?;
+    let binding = bundles.resolve(
+        config.provider,
+        &cli.executable_version,
+        RoleKind::Implementer,
+    )?;
+    let profile = crate::providers::checked_profile(bundles, &cli, "trip:implementer")?;
+    ensure!(binding.profile_version() == profile, UnverifiedRoleProfile);
+    require_implementer_profile(&profile)?;
+    crate::providers::require_installed_trip_selection(
+        config.provider,
+        &cli.executable_version,
+        &profile,
+        &config.model,
+        &config.effort,
+    )
+}
+
+pub(crate) fn require_setup_probe_writer(store: &Store, attempt: &str) -> Result<()> {
+    let config: Option<String> = store.lock()?.query_row(
+        "SELECT s.config_json FROM trip_setup_permits p JOIN attempts a ON a.id=p.attempt_id
+         LEFT JOIN role_settings s ON s.task_id=a.task_id AND s.role=p.role AND s.revision=p.settings_revision
+         WHERE p.attempt_id=?1 AND p.role='implementer' AND p.purpose='profile_probe' AND p.state='issued'",
+        [attempt],
+        |row| row.get(0),
+    ).optional()?;
+    if let Some(config) = config {
+        require_installed_implementer(
+            &store.compatibility_bundles,
+            &serde_json::from_str(&config)?,
+        )?;
+    }
+    Ok(())
+}
+
 fn authorize_probes(
     store: &Store,
     paths: &InstancePaths,
@@ -6106,6 +6280,12 @@ fn authorize_probes(
         }
         (roles, setup_proof_bindings(&connection, setup_id)?)
     };
+    if let Some((_, writer, _)) = affected
+        .iter()
+        .find(|(role, _, _)| *role == RoleKind::Implementer)
+    {
+        require_installed_implementer(&runtime.compatibility_bundles, writer)?;
+    }
     if affected.is_empty() {
         let now = Utc::now().to_rfc3339();
         let mut connection = store.lock()?;
@@ -6441,6 +6621,7 @@ fn retry_probe_workspace(
     }
     let proposal: SetupProposal = serde_json::from_str(&proposal_json)?;
     validate_setup_proposal(&proposal)?;
+    require_setup_probe_writer(store, &attempt_id)?;
     let policy = match prepare_setup_workspace_files(
         store,
         &attempt_id,
@@ -6495,6 +6676,63 @@ fn retry_probe_workspace(
     Ok(Some(result))
 }
 
+fn require_setup_separation(
+    target: &crate::workspace::RepositoryInfo,
+    fixture: &Path,
+    workspace: &Path,
+) -> Result<()> {
+    let temporary = std::env::temp_dir().canonicalize()?;
+    for protected in [&target.root, &target.common_directory] {
+        if temporary.starts_with(protected) {
+            bail!("Choose a temporary folder outside the project.")
+        }
+        for path in [fixture, workspace] {
+            if crate::workspace::isolated_path(protected, path)? != path {
+                bail!("The setup folder moved. Check the application data directory.")
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn setup_write_denials(
+    db: &Connection,
+    attempt: &str,
+    fixture: &crate::workspace::RepositoryInfo,
+    workspace: &Path,
+) -> Result<[PathBuf; 2]> {
+    // Runtime probes use ordinary provider accounts but still protect the setup target.
+    let (root, identity, sentinel): (String, String, Option<String>) = db.query_row(
+        "SELECT p.repository_path,p.repository_identity,r.service_sentinel_path FROM attempts a
+         JOIN trip_setup_operations so ON so.id=a.setup_operation_id AND so.validation_task_id=a.task_id
+         JOIN projects p ON p.id=so.project_id
+         JOIN tasks t ON t.id=a.task_id AND t.project_id=so.fixture_project_id
+         JOIN projects f ON f.id=t.project_id AND f.internal_purpose='trip_setup_fixture'
+         LEFT JOIN trip_runtime_probes r ON r.attempt_id=a.id
+         WHERE a.id=?1 AND f.repository_path=?2 AND f.repository_identity=?3
+           AND (r.attempt_id IS NULL OR (r.workspace_path=?4 AND r.fixture_project_id=f.id))",
+        params![attempt, fixture.root.to_str(), fixture.identity, workspace.to_str()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let target = crate::workspace::inspect_for_registration(Path::new(&root))?;
+    if target.root != Path::new(&root)
+        || target.identity != identity
+        || fixture.common_directory != fixture.root.join(".git")
+    {
+        bail!("The setup project or fixture changed. Refresh Project setup.")
+    }
+    require_setup_separation(&target, &fixture.root, workspace)?;
+    if let Some(sentinel) = sentinel {
+        let path = Path::new(&sentinel);
+        for protected in [&target.root, &target.common_directory, &fixture.root] {
+            if crate::workspace::isolated_path(protected, path)? != path {
+                bail!("The runtime probe output folder changed. Check Project setup.")
+            }
+        }
+    }
+    Ok([target.root, target.common_directory])
+}
+
 fn prepare_setup_workspace_files(
     store: &Store,
     attempt_id: &str,
@@ -6512,18 +6750,31 @@ fn prepare_setup_workspace_files(
             expected_identity,
             expected_head,
         )?;
+        if let Some(reason) = crate::workflow::attempt_checkout_problem(&connection, attempt_id)? {
+            bail!("{reason}")
+        }
     }
+    let reader = store.independent_reader()?;
+    let registered = crate::workspace::inspect_for_registration(fixture_root)?;
+    setup_write_denials(&*reader.lock()?, attempt_id, &registered, workspace)?;
     let fixture = crate::workspace::inspect(fixture_root)?;
-    if fixture.identity != expected_identity || fixture.head != expected_head {
+    if fixture.root != fixture_root
+        || fixture.identity != expected_identity
+        || fixture.head != expected_head
+    {
         bail!("setup fixture identity changed before workspace materialization")
     }
-    if workspace.exists() {
-        let existing = crate::workspace::inspect(workspace)?;
-        if existing.identity != expected_identity || existing.head != expected_head {
-            bail!("existing setup workspace does not match its reserved fixture identity and base")
-        }
-    } else {
+    if !workspace.try_exists()? {
         crate::workspace::create_detached_worktree(&fixture, workspace, expected_head)?;
+    }
+    crate::scheduler::verify_task_worktree(&fixture, workspace)?;
+    let existing = crate::workspace::inspect(workspace)?;
+    if existing.root != workspace
+        || existing.identity != expected_identity
+        || existing.head != expected_head
+        || existing.branch.is_some()
+    {
+        bail!("existing setup workspace does not match its reserved fixture identity and base")
     }
     prepare_setup_package(workspace)
 }
@@ -7068,6 +7319,42 @@ fn mark_project_attempts_for_migration(
     Ok(())
 }
 
+fn require_installation_writer(
+    store: &Store,
+    setup: &str,
+    proposal: &SetupProposal,
+    runtime: &CapabilityRuntime,
+) -> Result<()> {
+    let writer = proposal
+        .roles
+        .get("implementer")
+        .and_then(|role| proposal.profiles.get(&role.profile))
+        .context(UnverifiedRoleProfile)?;
+    if writer
+        .provider
+        .parse::<Provider>()
+        .map_err(anyhow::Error::msg)?
+        != Provider::Codex
+        || runtime.compatibility_bundles.is_synthetic()
+    {
+        return Ok(());
+    }
+    let connection = store.lock()?;
+    if first_use::setup_checks(&connection, setup, runtime)?.is_none()
+        && effective_receipt_id(
+            &connection,
+            setup,
+            "implementer",
+            &json_hash(writer)?,
+            runtime,
+        )?
+        .is_none()
+    {
+        return Err(UnverifiedRoleProfile.into());
+    }
+    Ok(())
+}
+
 fn apply_installation(
     store: &Store,
     paths: &InstancePaths,
@@ -7120,6 +7407,7 @@ fn apply_installation(
     if json_hash(&observed_preimages)? != approved_preimages_hash {
         bail!("destination preimages changed after installation approval")
     }
+    require_installation_writer(store, setup_id, &proposal, runtime)?;
     let staging = paths
         .artifacts
         .join("trip-setup")
@@ -7211,6 +7499,7 @@ fn recover_installation(
     // Recheck before replaying any outstanding filesystem writes.
     let quiescence = verify_project_activation_boundary(store, &project_id)?;
     require_project_activation_boundary(&*store.lock()?, &project_id, Some(setup_id), &quiescence)?;
+    require_installation_writer(store, setup_id, &proposal, runtime)?;
     if let Err(error) = apply_journal(store, receipt, setup_id, &root) {
         mark_setup_recovery(store, setup_id, &format!("{error:#}"))?;
         return Err(error);
@@ -7988,6 +8277,11 @@ fn authorize_check(
     let now = Utc::now().to_rfc3339();
     let mut admission = store.admission_connection()?;
     let connection = admission.transaction()?;
+    if decision == "approved" {
+        if let Some(reason) = crate::workflow::attempt_checkout_problem(&connection, attempt_id)? {
+            bail!("{reason}")
+        }
+    }
     let workspace_binding = attempt_workspace_binding(&connection, attempt_id)?;
     let (kind, executable, arguments, shell, cwd, candidate): (String,Option<String>,Option<String>,Option<String>,String,String) = connection.query_row(
         "SELECT c.command_kind,c.executable,c.arguments_json,c.shell_command,c.cwd,a.candidate_hash FROM trip_verification_checks c
@@ -8060,6 +8354,9 @@ fn authorize_check(
         bail!("selected check changed during authorization")
     }
     if decision == "approved" {
+        if let Some(reason) = crate::workflow::attempt_checkout_problem(&tx, attempt_id)? {
+            bail!("{reason}")
+        }
         target_admission::current(&tx, attempt_id)?;
     }
     inspection.verify()?;
@@ -15411,7 +15708,10 @@ fn effective_receipt_id(
             continue;
         }
         let frozen: CapabilityIdentity = serde_json::from_str(&stored_identity)?;
-        if crate::providers::capability_identity_key(&frozen)? != stored_key {
+        if crate::providers::capability_identity_key(&frozen)? != stored_key
+            || frozen.role.to_string() != role
+            || require_protected_implementer(&runtime.compatibility_bundles, &frozen).is_err()
+        {
             continue;
         }
         let launch_json: Option<String> = connection
@@ -16092,33 +16392,43 @@ pub fn materialize_project_policy(
     attempt_id: &str,
     workspace: &Path,
 ) -> Result<serde_json::Value> {
-    let resolved_workspace = workspace
-        .canonicalize()
-        .context("Resolve the workspace before TRIP policy preparation")?;
-    let (frozen_policy_json, frozen_workspace_path): (String, String) = store.lock()?.query_row(
-        "SELECT policy_json,path FROM workspaces WHERE attempt_id=?1",
-        params![attempt_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let workspace = Path::new(&frozen_workspace_path);
-    if workspace.canonicalize()? != resolved_workspace {
-        bail!("The workspace reservation path changed before TRIP policy preparation; no files were changed.")
-    }
-    let frozen_policy: serde_json::Value = serde_json::from_str(&frozen_policy_json)?;
-    let borrowed = crate::workspace::policy_mode(&frozen_policy)?
-        == crate::domain::WorkspaceMode::MainCheckout;
     let reader = store.independent_reader()?;
-    let (root, manifest_hash, guidance, rework_source, migration_guidance, reviewed, binding) = {
+    let (
+        task,
+        frozen_policy_json,
+        root,
+        manifest_hash,
+        guidance,
+        rework_source,
+        migration_guidance,
+        reviewed,
+        binding,
+    ) = {
         let mut db = reader.lock()?;
         let connection = db.transaction()?;
+        let (task, policy): (String, String) = connection
+            .query_row(
+                "SELECT a.task_id,w.policy_json FROM attempts a JOIN tasks t ON t.id=a.task_id
+             JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id
+             WHERE a.id=?1 AND w.path=?2 AND w.repository_identity=p.repository_identity
+               AND w.state IN ('reserved','unknown','recovery_required')",
+                params![attempt_id, workspace.to_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("The workspace reservation changed before TRIP policy preparation.")?;
+        crate::scheduler::require_recovery_policy(&connection, &task, &policy)?;
+        let (repo, _) = crate::workspace::reservation::project(&connection, &task)?;
+        crate::scheduler::verify_task_worktree(&repo, workspace)?;
+        crate::workspace::isolated_path(&repo.common_directory, workspace)?;
+        crate::workspace::branch::verify_preparation(&connection, attempt_id)?;
         require_attempt_ready(&connection, attempt_id, None)?;
         let reviewed = attempt_guidance(&connection, attempt_id)?;
-        let (root, manifest_hash, guidance, active_configuration): (String, String, String, String) = connection.query_row(
-            "SELECT p.repository_path,s.manifest_hash,json_extract(r.config_json,'$.guidance'),r.id
+        let (manifest_hash, guidance, active_configuration): (String, String, String) = connection.query_row(
+            "SELECT s.manifest_hash,json_extract(r.config_json,'$.guidance'),r.id
              FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
              JOIN trip_project_state s ON s.project_id=p.id JOIN trip_config_revisions r ON r.id=s.active_config_revision_id
              WHERE a.id=?1 AND s.readiness='ready'",
-            params![attempt_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))
+            params![attempt_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))
         )?;
         let rework_source = rework_guidance_source(
             &connection,
@@ -16150,7 +16460,9 @@ pub fn materialize_project_policy(
             None
         };
         (
-            root,
+            task,
+            policy,
+            repo.root,
             manifest_hash,
             guidance,
             rework_source,
@@ -16159,55 +16471,12 @@ pub fn materialize_project_policy(
             crate::workspace::reservation::setup_binding(&connection, attempt_id)?,
         )
     };
-    let root = PathBuf::from(root).canonicalize()?;
-    if borrowed {
-        let connection = reader.lock()?;
-        let task_id: String = connection.query_row(
-            "SELECT task_id FROM attempts WHERE id=?1",
-            params![attempt_id],
-            |row| row.get(0),
-        )?;
-        crate::workflow::validate_workspace_checkout(&connection, &task_id, &frozen_policy)?;
-        let claimed: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workspaces w JOIN attempts a ON a.id=w.attempt_id JOIN claims c ON
-               (c.attempt_id=a.id OR (c.attempt_id=a.parent_attempt_id AND EXISTS(SELECT 1 FROM rework_intents ri
-                  WHERE ri.new_attempt_id=a.id AND ri.parent_attempt_id=c.attempt_id AND ri.state='materializing')))
-             JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
-             WHERE a.id=?1 AND c.repository_identity=w.repository_identity
-               AND w.repository_identity=p.repository_identity
-               AND c.state IN ('reserved','running') AND w.state IN ('reserved','unknown','recovery_required'))",
-            params![attempt_id], |row| row.get(0),
-        )?;
-        if !claimed
-            || connection.query_row(
-                crate::review::ACTIVE_WRITER_SQL,
-                params![attempt_id],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
-            bail!("Main checkout policy preparation requires its physical repository claim and no active writer; stop the writer before retrying.")
-        }
-        if root != resolved_workspace
-            || Path::new(&frozen_workspace_path).canonicalize()? != root
-            || frozen_policy["checkout_authorization"]["checkout_root"].as_str() != root.to_str()
-        {
-            bail!("The authorized Main checkout changed. Relink the project and authorize it with Queue task; TRIP did not change checkout files.")
-        }
-    } else if root == resolved_workspace {
-        bail!("TRIP preparation at the registered checkout requires explicit Main checkout authorization; no files were changed.")
-    }
+    let frozen_policy: serde_json::Value = serde_json::from_str(&frozen_policy_json)?;
     let managed = manifest_hash == crate::workflow_resources::workflow_hash();
     let mut copied = if managed {
         BTreeMap::new()
     } else {
-        materialize_legacy_package(
-            store,
-            borrowed,
-            attempt_id,
-            &root,
-            workspace,
-            &manifest_hash,
-        )?
+        materialize_legacy_package(store, false, attempt_id, &root, workspace, &manifest_hash)?
     };
     let guidance: Vec<String> = serde_json::from_str(&guidance)?;
     let mut preserved_guidance = Vec::new();
@@ -16233,13 +16502,7 @@ pub fn materialize_project_policy(
         } else {
             crate::workspace::reservation::legacy_guide(&*reader.lock()?, attempt_id, &root, &relative)
                 .map_err(|error| {
-                    if borrowed && error.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                    {
-                        error.context(format!("The instructions at {relative} are missing. Restore the approved file in the original folder."))
-                    } else {
-                        error.context(format!("Could not read the approved instructions at {relative}. Review the project guides."))
-                    }
+                    error.context(format!("Could not read the approved instructions at {relative}. Review the project guides."))
                 })?
         };
         let expected = sha256(&bytes);
@@ -16247,9 +16510,6 @@ pub fn materialize_project_policy(
         if destination.exists() {
             let observed = hash_file(&destination)?;
             if observed.as_deref() != Some(expected.as_str()) {
-                if borrowed {
-                    bail!("The instructions at {relative} changed. Restore the approved file. AgentPane left the original folder unchanged.")
-                }
                 // A rework child keeps its source's guidance only where the
                 // parent's policy pinned exactly that reauthorized content.
                 let kept = match (&rework_source, observed.as_deref()) {
@@ -16275,7 +16535,7 @@ pub fn materialize_project_policy(
         } else {
             write_activated_policy_file(
                 store,
-                borrowed,
+                false,
                 attempt_id,
                 workspace,
                 &destination,
@@ -16290,14 +16550,7 @@ pub fn materialize_project_policy(
     if crate::workspace::reservation::setup_binding(&connection, attempt_id)? != binding {
         bail!("Workspace authorization changed during policy preparation.");
     }
-    if borrowed {
-        let task_id: String = connection.query_row(
-            "SELECT task_id FROM attempts WHERE id=?1",
-            params![attempt_id],
-            |row| row.get(0),
-        )?;
-        crate::workflow::validate_workspace_checkout(&connection, &task_id, &frozen_policy)?;
-    }
+    crate::workflow::require_workspace_execution_supported(&connection, &task)?;
     let task_profiles = {
         let mut statement=connection.prepare("SELECT json_object('role',role,'settings_revision',settings_revision,'source',source,'profile',json(profile_json),'profile_hash',profile_hash,'project_config_revision_id',project_config_revision_id,'project_configuration_hash',project_configuration_hash,'adapter',adapter_name,'adapter_hash',adapter_hash,'capability_id',capability_id,'capability_key',capability_key,'capability_proof_hash',capability_proof_hash,'first_use_id',first_use_id) FROM trip_attempt_profiles WHERE attempt_id=?1 ORDER BY role")?;
         let rows = statement
@@ -16354,8 +16607,14 @@ pub fn materialize_project_policy(
     let now = Utc::now().to_rfc3339();
     let changed = connection.execute(
         "UPDATE workspaces SET policy_json=?1,updated_at=?2 WHERE attempt_id=?3
-         AND policy_json=?4 AND state IN ('reserved','unknown','recovery_required')",
-        params![policy.to_string(), now, attempt_id, frozen_policy_json],
+         AND policy_json=?4 AND path=?5 AND state IN ('reserved','unknown','recovery_required')",
+        params![
+            policy.to_string(),
+            now,
+            attempt_id,
+            frozen_policy_json,
+            workspace.to_str()
+        ],
     )?;
     if changed != 1 {
         bail!("workspace reservation changed before policy persistence")

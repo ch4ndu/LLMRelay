@@ -165,6 +165,7 @@ private fun Command(permission: Permission, now: Long) {
         permission.command,
         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, textDirection = TextDirection.Ltr),
     )
+    if (permission.denyOnly) Text("This task uses the original project folder. You can only deny this request.")
 }
 
 @Composable
@@ -208,7 +209,7 @@ private fun PermissionsContent(
             Panel("Request ${index + 1} · ${permission.role}") {
                 Caption("${permission.provider} · ${age(permission.createdAt, now)}")
                 Text("Check the command and workspace before confirming.")
-                for (decision in Decision.entries) {
+                for (decision in permission.decisions) {
                     OutlinedButton(
                         onClick = { accept(TaskIntent.Decide(permission, decision)) },
                         enabled = canAct && !view.sending && detail.summary.wait != Wait.UNKNOWN,

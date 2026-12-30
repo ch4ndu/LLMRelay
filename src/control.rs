@@ -2204,12 +2204,11 @@ fn dispatch(
             }
             let control_available = {
                 let connection = app.store.lock()?;
-                crate::store::terminal_input_supported(&connection, &session_id)?
+                crate::store::session_workspace_supported(&connection, &session_id)?
+                    && crate::store::terminal_input_supported(&connection, &session_id)?
             };
             if !control_available && (takeover || (cmux_route_id.is_some() && !view_only)) {
-                bail!(
-                    "This Codex session is view only. Attach without requesting keyboard control."
-                )
+                bail!("This session is view only. Attach without requesting keyboard control.")
             }
             if let Some(surface_route_id) = cmux_surface_route_id.as_deref() {
                 if cmux_route_id.is_some() {
@@ -3100,7 +3099,12 @@ mod tests {
              INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
                VALUES('task','project','task','in_progress','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
              INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
-               VALUES('attempt','task','context','planning','base',1,'running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+               VALUES('attempt','task','context','planning','base',1,'running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+             INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
+                                    policy_json,state,created_at,updated_at)
+               VALUES('workspace','attempt','control-g14-project','/tmp/agentpane-worktrees/attempt','base','base',
+                      json_object('workspace_mode','isolated_worktree','workspace_ownership','owned_worktree'),
+                      'ready','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
         ).unwrap();
         connection.execute(
             "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
@@ -3110,7 +3114,7 @@ mod tests {
         connection.execute(
             "INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,
                                   process_identity_json,transcript_epoch,created_at,updated_at)
-             VALUES(?1,?2,'codex','running','{}','fixture',?3,?4,
+             VALUES(?1,?2,'codex','running',json_object('cwd',(SELECT path FROM workspaces WHERE attempt_id='attempt')),'fixture',?3,?4,
                     '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
             params![
                 binding.session_id,
@@ -4891,7 +4895,7 @@ mod tests {
         let (surface, lease) = grant_persistent_controller(&app, boot, &binding, &surface);
         // Simulate an outstanding lease from an older service.
         app.store.lock()?.execute(
-            "UPDATE sessions SET launch_config_json=json_object('argv',json_array('internal-codex-writer','--')) WHERE id=?1",
+            "UPDATE sessions SET launch_config_json=json_set(launch_config_json,'$.argv',json_array('internal-codex-writer','--')) WHERE id=?1",
             params![session],
         )?;
         let state = crate::workflow::state(&app.store)?;

@@ -141,6 +141,14 @@ pub(super) fn require_role_selection(
         &format!("trip:{}", identity.role),
     )?;
     providers::require_observation_selection(&identity.model, &identity.effort)?;
+    if identity.provider == Provider::Codex {
+        if let Some(reason) = providers::codex::task_writer_blocker(
+            identity.profile_version(),
+            crate::domain::ExecutionActor::TripRole(identity.role),
+        ) {
+            bail!(reason)
+        }
+    }
     providers::require_installed_trip_selection(
         identity.provider,
         &identity.executable_version,

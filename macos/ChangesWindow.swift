@@ -1049,6 +1049,7 @@ private struct ChangesView: View {
     }
     private var commentBlock: String? {
         if target.roundComparison != nil { return "Read-only comparison of saved review files." }
+        if target.main { return "Original folder · Read-only review. You can copy existing comments into a new draft." }
         if target.inspectionOnly { return "Read-only saved candidate · Return to Decisions to choose an action." }
         if comparison.previous != nil {
             return "Choose All changes to add or review comments."
@@ -1829,7 +1830,7 @@ struct ReviewNotes: View {
     private var locked: Bool {
         !target.isCurrent(model) || model.confirmation != nil || model.busy || model.pending != nil ||
             !model.terminalOwner.isEmpty || model.reviewIssue(target) != nil ||
-            target.inspectionOnly || comparison.previous != nil || (jump != nil && !comparison.verified)
+            target.main || target.inspectionOnly || comparison.previous != nil || (jump != nil && !comparison.verified)
     }
 
     var body: some View {
@@ -1845,7 +1846,8 @@ struct ReviewNotes: View {
                 }
             }
             ReviewSaveStatus(model: model, target: target)
-            Text("Review your drafts in the task before sending. Sending feedback can start a run and use credits.")
+            Text(target.main ? "These comments are read-only. Copy any feedback you want to keep for a new task." :
+                "Review your drafts in the task before sending. Sending feedback can start a run and use credits.")
                 .font(.callout).foregroundColor(studio.muted)
             if let editing {
                 editor(editing, notes: notes)

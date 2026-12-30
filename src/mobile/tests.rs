@@ -3,7 +3,9 @@ use super::transport::{Action, Failure, Group};
 use super::{actions, summary};
 use crate::domain::{AttachmentBinding, SessionOwner};
 use crate::operations::Application;
-use crate::server::web_operation_tests::{seed_binding, server_test_application};
+use crate::server::web_operation_tests::{
+    seed_binding, server_test_application, server_test_application_with_ready_worktree,
+};
 use crate::supervisor::{LiveInvocation, ProcessSnapshot};
 use anyhow::Result;
 use rusqlite::params;
@@ -506,7 +508,7 @@ fn queue_filters_before_counts_paging_and_waits() -> Result<()> {
 
 #[test]
 fn guidance_replay_edit_conflict_and_ledger_are_bound_to_the_grant() -> Result<()> {
-    let (root, app, manager, _) = server_test_application();
+    let (root, app, manager, _) = server_test_application_with_ready_worktree();
     effective(&app, &manager)?;
     let device = scope();
     let snapshot = || live(&manager);
@@ -620,7 +622,7 @@ fn guidance_replay_edit_conflict_and_ledger_are_bound_to_the_grant() -> Result<(
 
 #[test]
 fn switched_manager_inherits_desktop_guidance_only() -> Result<()> {
-    let (root, app, old, _) = server_test_application();
+    let (root, app, old, _) = server_test_application_with_ready_worktree();
     effective(&app, &old)?;
     let device = scope();
     let send = action(json!({"kind":"guide","recipient":recipient(&old,1),"text":"For A"}));
@@ -687,7 +689,7 @@ fn switched_manager_inherits_desktop_guidance_only() -> Result<()> {
 
 #[test]
 fn acknowledgement_is_specific_to_the_authored_revision() -> Result<()> {
-    let (root, app, manager, _) = server_test_application();
+    let (root, app, manager, _) = server_test_application_with_ready_worktree();
     effective(&app, &manager)?;
     let device = scope();
     let snapshot = || live(&manager);
@@ -737,7 +739,7 @@ fn interactive_codex_requires_watch_even_for_a_running_manager() -> Result<()> {
         structured_writer::{MANAGER_TERMINAL, MODEL, TRIP_TRANSPORT},
         CATALOG_BRIDGE_VERSION,
     };
-    let (root, app, manager, _) = server_test_application();
+    let (root, app, manager, _) = server_test_application_with_ready_worktree();
     effective(&app, &manager)?;
     let launch = json!({
         "argv":[crate::providers::CODEX_TRIP_BRIDGE],"executable_version":CATALOG_BRIDGE_VERSION,
@@ -748,7 +750,7 @@ fn interactive_codex_requires_watch_even_for_a_running_manager() -> Result<()> {
     {
         let db = app.store.lock()?;
         db.execute(
-            "UPDATE sessions SET executable_version=?1,launch_config_json=?2 WHERE id=?3",
+            "UPDATE sessions SET executable_version=?1,launch_config_json=json_patch(launch_config_json,?2) WHERE id=?3",
             params![
                 CATALOG_BRIDGE_VERSION,
                 launch.to_string(),
@@ -878,7 +880,7 @@ fn structured_phone_answer_needs_the_original_turn_and_explicit_ack() -> Result<
         ("high", Event::SwitchingInterrupt),
         ("high", Event::MismatchedReceipt),
     ] {
-        let (root, app, manager, other) = server_test_application();
+        let (root, app, manager, other) = server_test_application_with_ready_worktree();
         effective(&app, &manager)?;
         let device = app.mobile.pair_fixture(&app)?;
         let snapshot = || live(&manager);
@@ -959,8 +961,12 @@ fn structured_phone_answer_needs_the_original_turn_and_explicit_ack() -> Result<
         {
             let db = app.store.lock()?;
             db.execute(
-                "UPDATE projects SET repository_path=?1",
+                "UPDATE workspaces SET path=?1 WHERE attempt_id='attempt'",
                 [cwd.to_str().unwrap()],
+            )?;
+            db.execute(
+                "UPDATE sessions SET launch_config_json=json_set(launch_config_json,'$.cwd',?1) WHERE id=?2",
+                params![cwd.to_str(), other.session_id],
             )?;
             db.execute(
                 "UPDATE role_credentials SET permissions_json=?1",
@@ -1446,7 +1452,7 @@ fn structured_phone_answer_needs_the_original_turn_and_explicit_ack() -> Result<
 
 #[test]
 fn reply_requires_the_exact_unsuperseded_manager_question() -> Result<()> {
-    let (root, app, manager, worker) = server_test_application();
+    let (root, app, manager, worker) = server_test_application_with_ready_worktree();
     effective(&app, &manager)?;
     effective(&app, &worker)?;
     let device = scope();
@@ -1571,13 +1577,14 @@ fn reply_requires_the_exact_unsuperseded_manager_question() -> Result<()> {
 
 #[test]
 fn permission_decision_rechecks_revision_boot_restore_and_delivery() -> Result<()> {
-    permission_case("ALLOW_ONCE", false)?;
-    permission_case("DENY", false)?;
-    permission_case("ALLOW_ONCE", true)
+    permission_case("ALLOW_ONCE", false, false)?;
+    permission_case("DENY", false, false)?;
+    permission_case("DENY", true, false)?;
+    permission_case("ALLOW_ONCE", false, true)
 }
 
-fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
-    let (root, app, manager, _) = server_test_application();
+fn permission_case(decision: &str, original_folder: bool, mac_first: bool) -> Result<()> {
+    let (root, app, manager, _) = server_test_application_with_ready_worktree();
     let writer = seed_binding(&app, "implementer", 3, "writer");
     effective(&app, &writer)?;
     let snapshot = || live(&writer);
@@ -1588,9 +1595,10 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
     {
         let db = app.store.lock()?;
         let created = "2026-01-01T00:00:00+00:00";
-        db.execute_batch("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
-            VALUES('work','attempt','server-boundary-project','/worktree','base','base','{}','ready','2026-01-01','2026-01-01');
-            UPDATE sessions SET native_session_id='native',capability_key='policy';")?;
+        db.execute(
+            "UPDATE sessions SET native_session_id='native',capability_key='policy'",
+            [],
+        )?;
         db.execute("INSERT INTO permission_requests(id,hook_invocation_nonce,connection_nonce,provider,project_id,task_id,attempt_id,session_id,role_generation_id,role,service_boot_id,native_session_id,cwd,policy_fingerprint,tool_name,input_digest,input_json,created_at,deadline_at,state,updated_at)
             VALUES('request','hook','connection','codex','project','task','attempt',?1,?2,'implementer',?3,'native','/worktree','policy','exec_command',?4,?5,?6,'9999-01-01T00:00:00+00:00','pending',?6)",
             params![writer.session_id,writer.role_generation_id,boot,digest,input.to_string(),created])?;
@@ -1658,19 +1666,50 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
             .execute("UPDATE tasks SET attention='none' WHERE id='task'", [])?;
     }
     {
-        let db = app.store.lock()?;
-        db.execute(
-            "UPDATE workspaces SET policy_json=json_object('workspace_mode','unknown')",
-            [],
-        )?;
-        assert!(actions::permissions(&db, "project", "task", boot, &snapshot()?)?.is_empty());
-        if decision == "DENY" {
+        let mut db = app.store.lock()?;
+        for (policy, repository) in [
+            (
+                json!({"workspace_ownership":"owned_worktree"}),
+                "/tmp/project",
+            ),
+            (
+                json!({"workspace_mode":"unknown","workspace_ownership":"owned_worktree"}),
+                "/tmp/project",
+            ),
+            (
+                json!({"workspace_mode":"main_checkout","workspace_ownership":"borrowed_checkout"}),
+                "/tmp/project",
+            ),
+            (
+                json!({"workspace_mode":"main_checkout","workspace_ownership":"owned_worktree"}),
+                "/worktree",
+            ),
+            (
+                json!({"workspace_mode":"isolated_worktree","workspace_ownership":"borrowed_checkout"}),
+                "/worktree",
+            ),
+        ] {
+            let tx = db.transaction()?;
+            tx.execute(
+                "UPDATE workspaces SET policy_json=?1 WHERE attempt_id='attempt'",
+                [policy.to_string()],
+            )?;
+            tx.execute(
+                "UPDATE projects SET repository_path=?1 WHERE id='project'",
+                [repository],
+            )?;
+            assert!(
+                actions::permissions(&tx, "project", "task", boot, &snapshot()?)?.is_empty(),
+                "{policy} {repository}"
+            );
+            tx.rollback()?;
+        }
+        if original_folder {
             db.execute_batch(
                 "UPDATE projects SET repository_path='/worktree' WHERE id='project';
-                UPDATE workspaces SET policy_json=json_object('workspace_mode','main_checkout');",
+                 UPDATE workspaces SET policy_json=json_object('workspace_mode','main_checkout',
+                     'workspace_ownership','borrowed_checkout') WHERE attempt_id='attempt';",
             )?;
-        } else {
-            db.execute("UPDATE workspaces SET policy_json=json_object('workspace_mode','isolated_worktree')",[])?;
         }
     }
     let requests =
@@ -1680,11 +1719,15 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
     assert_eq!(request["target"]["request"], "request");
     assert_eq!(
         request["workspace"],
-        if decision == "DENY" {
+        if original_folder {
             "Original folder (.)"
         } else {
             "Separate copy (.)"
         }
+    );
+    assert_eq!(
+        request.get("denyOnly"),
+        original_folder.then_some(&json!(true))
     );
     assert!(!request.to_string().contains("/worktree"));
     assert_eq!(request["command"], "git status");
@@ -1732,24 +1775,20 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
     let private = action(json!({"kind":"decide","decision":decision,"target":private_target}));
     assert!(app.apply_mobile(&device, &private, &snapshot).is_err());
     {
-        let db = app.store.lock()?;
-        db.execute(
-            "UPDATE workspaces SET policy_json=json_object('workspace_mode',?1)",
-            [if decision == "DENY" {
-                "isolated_worktree"
-            } else {
-                "main_checkout"
-            }],
-        )?;
-        assert!(actions::permissions(&db, "project", "task", boot, &snapshot()?)?.is_empty());
-        db.execute(
-            "UPDATE workspaces SET policy_json=json_object('workspace_mode',?1)",
-            [if decision == "DENY" {
-                "main_checkout"
-            } else {
-                "isolated_worktree"
-            }],
-        )?;
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        if original_folder {
+            tx.execute("UPDATE workspaces SET policy_json=json_set(policy_json,'$.workspace_mode','isolated_worktree') WHERE attempt_id='attempt'", [])?;
+        } else if decision == "DENY" {
+            tx.execute(
+                "UPDATE projects SET repository_path='/worktree' WHERE id='project'",
+                [],
+            )?;
+        } else {
+            tx.execute("UPDATE workspaces SET policy_json=json_set(policy_json,'$.workspace_mode','main_checkout') WHERE attempt_id='attempt'", [])?;
+        }
+        assert!(actions::permissions(&tx, "project", "task", boot, &snapshot()?)?.is_empty());
+        tx.rollback()?;
     }
     if mac_first {
         app.execute_human_command(&crate::domain::HumanCommand::DecidePermission {
@@ -1807,6 +1846,26 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
             "UPDATE audit_events SET detail_json=json_set(detail_json,'$.origin','synchronous') WHERE id='ask'",
             [],
         )?;
+    }
+    if original_folder {
+        let allow = action(
+            json!({"kind":"decide","decision":"ALLOW_ONCE","target":request["target"].clone()}),
+        );
+        assert_eq!(
+            failure(app.apply_mobile(&device, &allow, &snapshot).unwrap_err()),
+            Failure::Unsupported
+        );
+        assert_eq!(
+            failure(actions::status(&app, &device, &allow.key).unwrap_err()),
+            Failure::Unknown
+        );
+        let unchanged: bool = app.store.lock()?.query_row(
+            "SELECT state='pending' AND revision=1 AND delivery_state='not_reserved'
+             FROM permission_requests WHERE id='request'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(unchanged);
     }
     let recorded = json!({"key":reviewed.key,"state":"RECORDED"});
     let committed = app.apply_mobile(&device, &reviewed, &snapshot)?;

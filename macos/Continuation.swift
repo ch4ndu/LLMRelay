@@ -12,7 +12,7 @@ struct SessionProgress: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
-            Label("Save a note or continue later", systemImage: "bookmark").font(.title3.bold())
+            Label(task.mainCheckout ? "Save a note" : "Save a note or continue later", systemImage: "bookmark").font(.title3.bold())
             Text("Argus Prime saves task summaries on this Mac while it’s open. Summaries don’t include files or terminal output.")
                 .font(.callout).foregroundColor(studio.muted)
             if model.progressUnavailable {
@@ -56,7 +56,16 @@ struct SessionProgress: View {
     }
 
     @ViewBuilder private var continuation: some View {
-        if task["workflow"]["family"] == "single_agent" {
+        if task.mainCheckout {
+            if let intent {
+                Text(verbatim: "Earlier handoff · " + desktopWords(intent["state"].text))
+                if !intent["rejection"].text.isEmpty && !sensitivePermissionText(intent["rejection"].text) {
+                    StudioDisclosure("Technical details") { Text(verbatim: intent["rejection"].text).textSelection(.enabled) }
+                }
+            }
+            Text(retiredCheckoutNotice)
+            followUp
+        } else if task["workflow"]["family"] == "single_agent" {
             Text("A single-agent task keeps its provider. Resume it when available or choose a provider in a new draft.")
             followUp
         } else if session["role"] != "implementer" {
@@ -106,7 +115,7 @@ struct SessionProgress: View {
     }
 
     @ViewBuilder private func providerChange(_ checkpoint: J) -> some View {
-        if task["workspace_mode"] != "isolated_worktree" || session["lane_id"] != "default" {
+        if !task.isolatedTask || session["lane_id"] != "default" {
             Text("Provider changes here require a single Implementer in a separate workspace.")
         } else if task["task_access"]["state"].oneOf("active", "blocked") {
             Text("Full access belongs to the original team. Revoke it in the task Overview before changing providers.")
@@ -140,7 +149,7 @@ struct ReplacementCheck {
         let session = state.row("active_sessions", sessionID)
         let setting = task.setting("implementer")
         guard task["lifecycle"] == "in_progress", !task["archived"].flag,
-              task["workflow"]["family"] != "single_agent", task["workspace_mode"] == "isolated_worktree",
+              task["workflow"]["family"] != "single_agent", task.isolatedTask,
               !task["task_access"]["state"].oneOf("active", "blocked"),
               session["lane_id"] == "default", session["transcript_epoch"].text == epoch, !epoch.isEmpty,
               setting["revision"] == revision, revision.number != nil,
@@ -178,10 +187,10 @@ enum ImplementerHandoff {
     static func accessRow(_ rows: J, task: J, choice: TicketRole) -> J? {
         let setting = task.setting("implementer")
         let matches = rows.items.filter { $0["role"] == "implementer" }
-        guard matches.count == 1, let row = matches.first, row["task_id"] == task["id"],
+        guard task.isolatedTask, matches.count == 1, let row = matches.first, row["task_id"] == task["id"],
               row["requested_revision"].number != nil, row["requested_revision"] == setting["revision"],
               choice.complete, choice == TicketRole(setting["config"]), choice == TicketRole(row["config"]),
-              row["status"] == "supported" || (row["status"] == "first_use" && task["workspace_mode"] == "isolated_worktree"),
+              row["status"].oneOf("supported", "first_use"),
               row["qualification_contract"] == "functional-v2",
               row["compatibility"]["status"] == "matched", !row["compatibility"]["observed_version"].text.isEmpty,
               row["exact_runtime_authority"].flag, !row["capability_key"].text.isEmpty,
@@ -379,6 +388,7 @@ private struct HandoffEditor: View {
     }
 
     private func activate() {
+        guard scope.current, task.isolatedTask else { return }
         let body = task.taskCommand("activate_task_profile", ["role": "implementer", "settings_revision": setting["revision"]])
         scope.command(body, "Activate for this task", "\(agent.details)\n\(choice.summary)\nEnable this checked profile for a later replacement. The current agent stays unchanged.",
                       entity: "task", id: task.id) { result in
@@ -389,7 +399,7 @@ private struct HandoffEditor: View {
     }
 
     private var ready: Bool {
-        scope.current && !checking && verified == source && accessBinding == binding && !access.isNull &&
+        scope.current && task.isolatedTask && !checking && verified == source && accessBinding == binding && !access.isNull &&
             (access["task_profile_source"] == "project_default" || access["task_profile_activated"].flag) &&
             !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             summary.utf8.count <= 16384 && !summary.utf8.contains(0) && !sensitivePermissionText(summary)

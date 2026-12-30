@@ -760,6 +760,11 @@ fn check_grant(
 const TASK_CHECK_STOP: &str =
     "Full access paused, ended or changed. Review the task before running this check again.";
 
+// A changed reservation cannot be settled by the previous marker owner.
+const MARKER_BINDING: &str = "json_array(rowid,candidate_hash,selected_check_revision,
+    inputs_hash,cwd,executable,arguments_json,check_suite_version,acceptance_coverage_json,
+    freshness_state,created_at)";
+
 // Only the caller still holding the spawn gate can use this marker. Its
 // initial capture flag must still be set and no birth may have been recorded.
 const OWNED_SPAWN_MARKER: &str = "
@@ -1107,6 +1112,52 @@ pub(crate) enum SingleAgentCheckAuthorization {
 #[derive(Debug, thiserror::Error)]
 #[error("Could not launch the selected check")]
 pub(crate) struct CheckLaunchError(pub String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+pub(crate) struct CheckWorkspaceRetired {
+    reason: String,
+    reservation: String,
+}
+
+impl CheckWorkspaceRetired {
+    pub(crate) fn matches_trip_refusal(
+        &self,
+        db: &rusqlite::Transaction<'_>,
+        attempt: &str,
+        candidate: &str,
+        check: &str,
+        run: &str,
+        expected: &CheckObservation,
+    ) -> Result<bool> {
+        if crate::workflow::attempt_family(db, attempt)? != crate::domain::WorkflowFamily::Trip
+            || crate::workflow::attempt_checkout_problem(db, attempt)?.as_ref()
+                != Some(&self.reason)
+            || !check_attempt_clear(db, attempt)?
+            || !expected.same_obligation(&CheckObservation::read(db, attempt, true)?)
+        {
+            return Ok(false);
+        }
+        // trip_blocker requires terminal refusal and unspawned evidence for this revision.
+        if !matches!(
+            trip_blocker(db, attempt, candidate, None)?,
+            Some((id, status, current)) if id == check && status == "not_started" && current == run
+        ) {
+            return Ok(false);
+        }
+        Ok(db.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM check_runs c
+             WHERE c.id=?1 AND c.attempt_id=?2 AND c.check_id=?3 AND c.suite_name=c.check_id
+               AND c.status='launch_failed' AND c.launch_error=?4 AND {MARKER_BINDING}=?5
+               AND json_extract(c.evidence_json,'$.error')=c.launch_error
+               AND json_extract(c.evidence_json,'$.ownership')='reserved')"
+            ),
+            params![run, attempt, check, self.reason, self.reservation],
+            |row| row.get(0),
+        )?)
+    }
+}
 
 pub(crate) struct SingleAgentCheckRun {
     pub id: String,
@@ -2051,15 +2102,7 @@ impl CandidateFiles {
         let admin = if pointer == *common {
             pointer
         } else {
-            let bytes = crate::delivery::regular(&pointer, 4096)?;
-            let target = std::str::from_utf8(&bytes)?
-                .trim_end()
-                .strip_prefix("gitdir: ")
-                .context("Cannot confirm checkout registration")?;
-            let admin = root.join(target).canonicalize()?;
-            if admin.parent() != Some(common.join("worktrees").as_path()) {
-                bail!("Candidate checkout registration changed before launch")
-            }
+            let admin = crate::workspace::linked_admin(root, common)?;
             self.bind(&admin)?
                 .context("Missing checkout administration")?;
             for name in [
@@ -2993,6 +3036,39 @@ struct CheckHandoff<'a> {
     files: CandidateFiles,
 }
 
+#[derive(Clone)]
+struct CheckDirectory {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl CheckDirectory {
+    fn pin(path: &Path) -> Result<Self> {
+        let stamp = CheckPath::read(path, true)?;
+        Ok(Self {
+            path: path.to_owned(),
+            device: stamp.device,
+            inode: stamp.inode,
+        })
+    }
+
+    fn verify(&self) -> Result<()> {
+        let stamp = CheckPath::read(&self.path, true)?;
+        if self.path.canonicalize()? != self.path
+            || (stamp.device, stamp.inode) != (self.device, self.inode)
+        {
+            bail!("The check output folder changed. Keep it for inspection.")
+        }
+        Ok(())
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.verify()?;
+        crate::config::atomic_write(&self.path.join(name), bytes)
+    }
+}
+
 enum CheckReservation {
     Reserved {
         workspace: String,
@@ -3001,6 +3077,53 @@ enum CheckReservation {
         verified: CheckWorkspace,
     },
     Existing(serde_json::Value),
+}
+
+struct CheckFolders {
+    workspace: String,
+    project: PathBuf,
+    identity: String,
+    checkout: Option<String>,
+    private_setup: bool,
+}
+
+fn check_folders(db: &rusqlite::Connection, attempt: &str) -> Result<CheckFolders> {
+    let (folders, policy): (CheckFolders, String) = db
+        .query_row(
+            "SELECT w.path,p.repository_path,w.repository_identity,
+            EXISTS(SELECT 1 FROM workspace_setup_runs s WHERE s.workspace_id=w.id),
+            registered.checkout_json,w.policy_json
+             FROM workspaces w
+             JOIN attempts a ON a.id=w.attempt_id JOIN tasks t ON t.id=a.task_id
+             JOIN projects p ON p.id=t.project_id AND p.repository_identity=w.repository_identity
+             LEFT JOIN project_starting_branches registered ON registered.project_id=p.id
+             WHERE w.attempt_id=?1 AND w.state='ready'",
+            [attempt],
+            |r| {
+                Ok((
+                    CheckFolders {
+                        workspace: r.get(0)?,
+                        project: r.get::<_, String>(1)?.into(),
+                        identity: r.get(2)?,
+                        private_setup: r.get(3)?,
+                        checkout: r.get(4)?,
+                    },
+                    r.get(5)?,
+                ))
+            },
+        )
+        .context("Check workspace or repository changed before launch")?;
+    let policy: serde_json::Value = serde_json::from_str(&policy)?;
+    if !policy.is_object()
+        || crate::workspace::policy_mode(&policy)? != crate::domain::WorkspaceMode::IsolatedWorktree
+        || policy
+            .get("workspace_ownership")
+            .is_some_and(|v| v != "owned_worktree")
+        || Path::new(&folders.workspace).file_name() != Some(std::ffi::OsStr::new(attempt))
+    {
+        bail!("Run this check in the task's own separate workspace.")
+    }
+    Ok(folders)
 }
 
 impl CheckService {
@@ -3281,6 +3404,9 @@ impl CheckService {
             }
             if let Some(observed) = expected {
                 observed.require_current(&db, attempt)?;
+            }
+            if let Some(reason) = crate::workflow::attempt_checkout_problem(&db, attempt)? {
+                return Err(before_reservation(anyhow!(reason)));
             }
             let identity = selected_identity(&db, attempt, check_id, trip)?.context(if trip {
                 "selected check is unavailable for the current selection revision"
@@ -3625,14 +3751,14 @@ impl CheckService {
                     files,
                 })
             });
-        let handoff = match prepared {
+        let mut handoff = match prepared {
             Ok(handoff) => handoff,
             Err(error) => return refusal("precondition_failed", error),
         };
-        let check_root = self.root.join(&id);
-        if let Err(error) = std::fs::create_dir_all(&check_root) {
-            return refusal("launch_failed", error.into());
-        }
+        let check_root = match self.check_directory(attempt, &workspace, &id) {
+            Ok(path) => path,
+            Err(error) => return refusal("launch_failed", error),
+        };
         let execution_cwd = match crate::trip::contained_path(
             Path::new(&workspace),
             spec.cwd.to_string_lossy().as_ref(),
@@ -3647,11 +3773,16 @@ impl CheckService {
                 anyhow!("selected check working directory is no longer a contained directory"),
             );
         }
-        let mut command =
-            match self.check_command(attempt, &workspace, &spec.executable, &check_root) {
-                Ok(command) => command,
-                Err(error) => return refusal("precondition_failed", error),
-            };
+        let mut command = match self.check_command(
+            attempt,
+            &workspace,
+            &spec.executable,
+            &check_root.path,
+            &mut handoff.files,
+        ) {
+            Ok(command) => command,
+            Err(error) => return refusal("precondition_failed", error),
+        };
         command
             .args(&spec.arguments)
             .current_dir(execution_cwd)
@@ -3920,7 +4051,7 @@ impl CheckService {
         workspace: String,
         candidate: String,
         snapshot: String,
-        check_root: PathBuf,
+        check_root: CheckDirectory,
         root: u32,
         start: String,
         pgid: i32,
@@ -3961,7 +4092,7 @@ impl CheckService {
         workspace: String,
         candidate: String,
         snapshot: String,
-        check_root: PathBuf,
+        check_root: CheckDirectory,
         root: u32,
         start: String,
         pgid: i32,
@@ -4134,16 +4265,9 @@ impl CheckService {
                 self.persist_capture_settlement(&id)?;
             }
             let recovery_required = descendants_remain || capture_incomplete;
-            let capture_write = crate::config::atomic_write(
-                &check_root.join("stdout.log"),
-                stdout_output.text.as_bytes(),
-            )
-            .and_then(|_| {
-                crate::config::atomic_write(
-                    &check_root.join("stderr.log"),
-                    stderr_output.text.as_bytes(),
-                )
-            });
+            let capture_write = check_root
+                .write("stdout.log", stdout_output.text.as_bytes())
+                .and_then(|_| check_root.write("stderr.log", stderr_output.text.as_bytes()));
             let capture_write_error = capture_write.err().map(|error| format!("{error:#}"));
             if !recovery_required {
                 if let Some(error) = &capture_write_error {
@@ -4337,11 +4461,9 @@ impl CheckService {
             expected.require_current(&read, attempt)?;
         }
         let verified = observed.workspace.clone();
-        let workspace: String = read.query_row(
-            "SELECT path FROM workspaces WHERE attempt_id=?1 AND state='ready'",
-            [attempt],
-            |r| r.get(0),
-        )?;
+        let folders = check_folders(&read, attempt).map_err(before_reservation)?;
+        self.check_storage(&folders).map_err(before_reservation)?;
+        let workspace = folders.workspace;
         let identity = selected
             .map(|s| s.marker_identity(&read, attempt))
             .transpose()?;
@@ -4388,6 +4510,9 @@ impl CheckService {
         }
         self.store.cleanup.running()?;
         observed.require_current(&tx, attempt)?;
+        if let Some(reason) = crate::workflow::attempt_checkout_problem(&tx, attempt)? {
+            return Err(before_reservation(anyhow!(reason)));
+        }
         if let Err(error) = inspection.verify() {
             if let Some(io) = error.downcast_ref::<std::io::Error>() {
                 if io.kind() != std::io::ErrorKind::NotFound {
@@ -4735,6 +4860,9 @@ impl CheckService {
         let files = {
             let mut connection = reader.lock()?;
             let db = connection.transaction()?;
+            if let Some(reason) = crate::workflow::attempt_checkout_problem(&db, attempt)? {
+                bail!("{reason}")
+            }
             let raw: String = db.query_row(
                 "SELECT s.manifest_json FROM snapshots s JOIN attempts a ON a.id=s.attempt_id
                  JOIN workspaces w ON w.attempt_id=a.id AND w.path=?3 AND w.state='ready'
@@ -4756,6 +4884,56 @@ impl CheckService {
         Ok(files)
     }
 
+    fn check_storage(&self, folders: &CheckFolders) -> Result<PathBuf> {
+        let workspace = Path::new(&folders.workspace);
+        crate::workspace::require_isolated_worktree(&folders.project, workspace)?;
+        let checks = crate::workspace::isolated_path(&folders.project, &self.root)?;
+        let common = Path::new(
+            folders
+                .identity
+                .strip_prefix("git:")
+                .context("The check needs a registered Git project.")?,
+        );
+        if let Some(expected) = &folders.checkout {
+            let current = crate::workspace::checkout_identity_at(&folders.project, common)?;
+            if current.to_string() != *expected {
+                bail!("The registered project folder changed. Review Project settings.")
+            }
+        }
+        let artifacts = self
+            .root
+            .parent()
+            .context("Missing check storage.")?
+            .canonicalize()?;
+        if crate::workspace::isolated_path(common, &checks)? != checks
+            || crate::workspace::isolated_path(common, workspace)? != workspace
+            || checks != artifacts.join("checks")
+            || workspace.parent() != Some(artifacts.join("worktrees").as_path())
+        {
+            bail!("The task workspace or check folder moved. Check the data folder.")
+        }
+        Ok(checks)
+    }
+
+    fn check_directory(
+        &self,
+        attempt: &str,
+        workspace: &str,
+        name: &str,
+    ) -> Result<CheckDirectory> {
+        let folders = check_folders(&*self.store.lock()?, attempt)?;
+        if folders.workspace != workspace {
+            return Err(CheckChanged.into());
+        }
+        let checks = self.check_storage(&folders)?;
+        std::fs::create_dir_all(&checks)?;
+        let path = checks.join(name);
+        std::fs::create_dir(&path)?;
+        let directory = CheckDirectory::pin(&path)?;
+        directory.verify()?;
+        Ok(directory)
+    }
+
     fn verify_candidate(&self, snapshot: &str, workspace: &str, hash: &str) -> Result<()> {
         let reader = self.store.independent_reader()?;
         let (manifest, attempt) = {
@@ -4767,11 +4945,13 @@ impl CheckService {
             )?
         };
         let expected: SnapshotManifest = serde_json::from_str(&manifest)?;
-        let temp = self.root.join(format!("verify-{}", uuid::Uuid::new_v4()));
+        let name = format!("verify-{}", uuid::Uuid::new_v4());
+        let temp = self.check_directory(&attempt, workspace, &name)?;
         let (mut observed, _) =
-            crate::snapshot::capture_task(&self.store, &attempt, Path::new(workspace), &temp)?;
+            crate::snapshot::capture_task(&self.store, &attempt, Path::new(workspace), &temp.path)?;
         let binding = crate::review::bind_checkout_delta(&reader, &attempt, &mut observed);
-        std::fs::remove_dir_all(&temp)?;
+        temp.verify()?;
+        std::fs::remove_dir_all(&temp.path)?;
         let observed_hash = binding?;
         if observed_hash != hash || serde_json::to_vec(&observed)? != serde_json::to_vec(&expected)?
         {
@@ -4785,38 +4965,33 @@ impl CheckService {
         workspace: &str,
         executable: &Path,
         check_root: &Path,
+        files: &mut CandidateFiles,
     ) -> Result<Command> {
-        let (isolated, identity): (bool, String) = self
-            .store
-            .lock()?
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspace_setup_runs s WHERE s.workspace_id=w.id),
-                    w.repository_identity
-             FROM workspaces w JOIN attempts a ON a.id=w.attempt_id
-             JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
-             WHERE w.attempt_id=?1 AND w.path=?2 AND w.state='ready'
-               AND w.repository_identity=p.repository_identity",
-                params![attempt, workspace],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .context("Check workspace or repository changed before launch")?;
-        let managed = crate::workspace::branch::managed(&*self.store.lock()?, attempt)?;
-        let mut command = if isolated {
+        let folders = check_folders(&*self.store.lock()?, attempt)?;
+        if folders.workspace != workspace
+            || check_root.parent() != Some(self.check_storage(&folders)?.as_path())
+        {
+            return Err(CheckChanged.into());
+        }
+        files.bind_directory(&folders.project)?;
+        files.bind_directory(check_root)?;
+        let mut command = if folders.private_setup {
             let mut command =
                 crate::workspace::setup::check_command(Path::new(workspace), executable)?;
             configure_check_environment(&mut command, true);
             command
         } else {
-            local_check_command(
+            let command = local_check_command(
                 Path::new(workspace),
                 executable,
-                &identity,
-                managed.then_some(check_root),
-            )?
+                &folders.identity,
+                &folders.project,
+                check_root,
+            )?;
+            files.bind_directory(&check_root.join("tmp"))?;
+            command
         };
-        if managed || isolated {
-            crate::delivery::close_inherited_descriptors(&mut command)?;
-        }
+        crate::delivery::close_inherited_descriptors(&mut command)?;
         Ok(command)
     }
 
@@ -4871,10 +5046,12 @@ impl CheckService {
         if let Some(limit) = schedule_limit {
             limit.require_runtime()?;
         }
-        let attempt: String = admission.query_row(
-            "SELECT attempt_id FROM check_runs WHERE id=?1 AND check_id IS ?2",
+        let (attempt, reservation): (String, String) = admission.query_row(
+            &format!(
+                "SELECT attempt_id,{MARKER_BINDING} FROM check_runs WHERE id=?1 AND check_id IS ?2"
+            ),
             params![id, selected.map(|binding| &binding.check_id)],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let read = admission.transaction()?;
         verified.revalidate(&read, &attempt)?;
@@ -4922,6 +5099,13 @@ impl CheckService {
         }
         if crate::workflow::end::blocks_attempt(&tx, &attempt)? {
             bail!("End prevents launching a check for this task")
+        }
+        if let Some(reason) = crate::workflow::attempt_checkout_problem(&tx, &attempt)? {
+            return Err(CheckWorkspaceRetired {
+                reason,
+                reservation,
+            }
+            .into());
         }
         // For a selection, observed.current below already compares the
         // workspace, grant and policy together with the exact reservation.
@@ -4998,10 +5182,6 @@ impl CheckService {
         }
         files.verify()?;
         inspection.verify()?;
-        // A changed reservation cannot be settled by the previous marker owner.
-        const MARKER_BINDING: &str = "json_array(rowid,candidate_hash,selected_check_revision,
-            inputs_hash,cwd,executable,arguments_json,check_suite_version,acceptance_coverage_json,
-            freshness_state,created_at)";
         let (marker, marker_binding): (String, String) = tx
             .query_row(
                 &format!(
@@ -5129,6 +5309,11 @@ impl CheckService {
                 if let Some((_, executable, _, _)) = &reviewed {
                     executable_ready(executable).map_err(|error| anyhow!(error.to_string()))?;
                     marked.require_current(&connection, &attempt)?;
+                }
+                if let Some(reason) =
+                    crate::workflow::attempt_checkout_problem(&connection, &attempt)?
+                {
+                    return Err(CheckWorkspaceRetired { reason, reservation }.into());
                 }
                 Ok(())
             })
@@ -6173,23 +6358,25 @@ fn local_check_command(
     root: &Path,
     executable: &Path,
     identity: &str,
-    managed_root: Option<&Path>,
+    project: &Path,
+    check_root: &Path,
 ) -> Result<Command> {
+    crate::workspace::require_isolated_worktree(project, root)?;
     let repository = crate::workspace::inspect(root)?;
-    if repository.root != root.canonicalize()? || repository.identity != identity {
+    if repository.root != root || repository.identity != identity {
         bail!("Cannot protect Git administration for this check. Review the workspace.")
     }
     let mut command = Command::new("/usr/bin/sandbox-exec");
-    configure_check_environment(&mut command, managed_root.is_some());
-    let mut policy = if let Some(check_root) = managed_root {
+    configure_check_environment(&mut command, true);
+    let mut policy = {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
         if !cfg!(target_os = "macos")
-            || repository.root != root
+            || crate::workspace::isolated_path(project, check_root)? != check_root
             || !Path::new("/usr/bin/sandbox-exec").is_file()
         {
             bail!("Cannot isolate this check. Review the workspace.")
         }
-        let scratch = check_root.canonicalize()?.join("tmp");
+        let scratch = check_root.join("tmp");
         std::fs::DirBuilder::new().mode(0o700).create(&scratch)?;
         let mut bins = Vec::new();
         for bin in [
@@ -6248,8 +6435,6 @@ fn local_check_command(
             scratch = serde_json::to_string(&scratch)?,
             common = serde_json::to_string(&repository.common_directory)?,
         )
-    } else {
-        "(version 1)\n(allow default)\n".to_owned()
     };
     policy.push_str(&crate::workspace::git_write_denials(&repository)?);
     command.args(["-p", &policy]).arg(executable);
@@ -6695,6 +6880,17 @@ mod tests {
         let repository = crate::workspace::inspect(&root.join("source"))?;
         let worktree = root.join("task");
         crate::workspace::create_detached_worktree(&repository, &worktree, &repository.head)?;
+        let original = repository.root.join("untracked.txt");
+        std::fs::write(&original, "keep")?;
+        assert!(local_check_command(
+            &worktree,
+            Path::new("/bin/sh"),
+            &repository.identity,
+            &repository.root,
+            &repository.root,
+        )
+        .is_err());
+        assert!(!repository.root.join("tmp").exists());
         std::fs::write(root.join("account-fixture"), "synthetic")?;
         std::fs::write(
             worktree.join("check.sh"),
@@ -6710,6 +6906,7 @@ mod tests {
              if (exec 3>>.git) 2>/dev/null; then exit 2; fi\n\
              test -r ../source/.git/config\n\
              if (exec 3>>../source/.git/config) 2>/dev/null; then exit 7; fi\n\
+             if (printf changed >>../source/untracked.txt) 2>/dev/null; then exit 8; fi\n\
              if git update-ref refs/heads/owned HEAD 2>/dev/null; then exit 3; fi\n\
              if test \"$1\" = build; then\n\
              printf 'int answer(void) { return 42; }\\n' | clang -x c -c -o \"$TMPDIR/answer.o\" -\n\
@@ -6767,7 +6964,8 @@ mod tests {
                     &worktree,
                     Path::new("/bin/sh"),
                     &repository.identity,
-                    Some(&check_root),
+                    &repository.root,
+                    &check_root,
                 )?;
                 crate::delivery::close_inherited_descriptors(&mut command)?;
                 command
@@ -6793,6 +6991,7 @@ mod tests {
                 assert_eq!(result.status.success(), action == "build");
             }
             assert_eq!(std::fs::read(worktree.join(".git"))?, pointer);
+            assert_eq!(std::fs::read_to_string(&original)?, "keep");
             assert_eq!(
                 std::fs::read_to_string(worktree.join("build.txt"))?.trim(),
                 repository.head
@@ -6830,7 +7029,7 @@ mod tests {
         Ok(())
     }
 
-    fn seeded_check_project(root: &Path) -> (Store, CheckService) {
+    fn seeded_check_project(root: &Path, artifacts: PathBuf) -> (Store, CheckService) {
         std::fs::create_dir_all(root).unwrap();
         let store = Store::open(&root.join("state.sqlite3")).unwrap();
         {
@@ -6850,7 +7049,7 @@ mod tests {
             ).unwrap();
         }
         let supervisor = Supervisor::new(store.clone(), root.join("transcripts"));
-        let service = CheckService::new(store.clone(), supervisor, root.join("artifacts"));
+        let service = CheckService::new(store.clone(), supervisor, artifacts);
         (store, service)
     }
 
@@ -6871,7 +7070,7 @@ mod tests {
     }
 
     pub(crate) fn seeded_service(root: &Path, check_id: &str) -> (Store, CheckService) {
-        let (store, service) = seeded_check_project(root);
+        let (store, service) = seeded_check_project(root, root.join("artifacts"));
         let connection = store.lock().unwrap();
         seed_check_attempt(&connection).unwrap();
         let now = "2026-01-01T00:00:00Z";
@@ -6932,7 +7131,7 @@ mod tests {
             root.to_string_lossy().into_owned(),
             "candidate".into(),
             "unused-snapshot".into(),
-            root,
+            CheckDirectory::pin(&root.canonicalize()?)?,
             pid,
             start,
             pgid,
@@ -8357,7 +8556,10 @@ mod tests {
         lifetime: &str,
         scenario: FixtureChecks,
     ) -> Result<Application> {
-        let (store, _) = seeded_check_project(&root.join("instance/state"));
+        let (store, _) = seeded_check_project(
+            &root.join("instance/state"),
+            root.join("instance/artifacts"),
+        );
         let root = root.canonicalize()?;
         let paths = crate::config::InstancePaths::resolve(Some(root.join("instance")))?;
         paths.create()?;
@@ -8688,7 +8890,10 @@ mod tests {
             ("reusable", "ended", "end-spawning"),
         ] {
             let (root, _cleanup) = temp_root("concurrent-save");
-            let (store, service) = seeded_check_project(&root.join("instance/state"));
+            let (store, service) = seeded_check_project(
+                &root.join("instance/state"),
+                root.join("instance/artifacts"),
+            );
             let root = root.canonicalize()?;
             let delayed = matches!(
                 change,
@@ -8861,6 +9066,12 @@ mod tests {
             }
             assert!(selected_authorized_on(&other, "a", "local")?);
             if lifetime == "once" && outcome == "exit" && change == "comment" {
+                std::os::unix::fs::symlink(root.join("fixture-repository"), &service.root)?;
+                let error = service
+                    .verify_candidate("frozen", workspace, &candidate)
+                    .unwrap_err();
+                assert!(error.to_string().contains("outside the project"));
+                std::fs::remove_file(&service.root)?;
                 race_trip_check_selection(&store, &root)?;
             }
             if delayed {
@@ -8890,7 +9101,7 @@ mod tests {
                     change == "external-create"
                 );
             }
-            let handoff = CheckHandoff {
+            let mut handoff = CheckHandoff {
                 workspace: &verified,
                 files,
             };
@@ -9040,8 +9251,17 @@ mod tests {
             } else {
                 BEFORE_MARKER.set(Some(Box::new(mutate)));
             }
-            let mut command = if change == "private-file" && cfg!(target_os = "macos") {
-                service.check_command("a", workspace, &spec.executable, &root)?
+            let mut command = if cfg!(target_os = "macos")
+                && matches!(change, "private-file" | "ignored-build")
+            {
+                let output = service.check_directory("a", workspace, "prepared")?;
+                service.check_command(
+                    "a",
+                    workspace,
+                    &spec.executable,
+                    &output.path,
+                    &mut handoff.files,
+                )?
             } else {
                 Command::new(&spec.executable)
             };
@@ -10033,7 +10253,7 @@ mod tests {
                 root.to_string_lossy().into_owned(),
                 "candidate".into(),
                 "unused-snapshot".into(),
-                root,
+                CheckDirectory::pin(&root.canonicalize().unwrap()).unwrap(),
                 pid,
                 "exited-check".into(),
                 pgid,
@@ -10382,6 +10602,11 @@ mod tests {
             let store = app.store.clone();
             let last = window == RaceWindow::BeforeFinalFiles;
             let public_deny = change == "deny" && !single && window == RaceWindow::BeforeMarker;
+            let retired_before_marker = change == "retired" && window == RaceWindow::BeforeMarker;
+            let _marker_reset = retired_before_marker.then(|| {
+                AFTER_MARKER.set(Some(Box::new(|| {})));
+                HookReset(&AFTER_MARKER)
+            });
             let peer = app.clone();
             let _reset = HookReset(hook);
             hook.set(Some(Box::new(move || {
@@ -10412,6 +10637,11 @@ mod tests {
                         "INSERT INTO task_ends(task_id,end_id,version,choice,phase,reason,scope_hash,review_key,updated_at)
                                  VALUES('t','stop',1,'keep','held','End','scope','key','now');",
                     ).unwrap(),
+                    // Finished controls do not change the selected check's active controls.
+                    "retired" => writer.execute_batch(
+                        "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+                                 VALUES('prior','a','main_checkout_verify','finished',1,'{}','now','now');",
+                    ).unwrap(),
                     "delete" => std::fs::remove_file(input).unwrap(),
                     "edit" => std::fs::write(input, "different").unwrap(),
                     _ => unreachable!(),
@@ -10420,6 +10650,20 @@ mod tests {
             let result = crate::coordinator::tick(&app)?;
             assert!(hook.take().is_none(), "{single} {change} {result}");
             assert_eq!(SPAWN_ATTEMPTS.get(), 0, "{change}");
+            if retired_before_marker {
+                assert!(
+                    AFTER_MARKER.take().is_some(),
+                    "retired task reached the spawn marker"
+                );
+            }
+            if change == "retired" {
+                let reason: String = db.query_row(
+                    "SELECT launch_error FROM check_runs WHERE attempt_id='a'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(reason, crate::domain::ORIGINAL_FOLDER_RETIRED);
+            }
             assert_eq!(
                 db.query_row(
                     "SELECT count(*) FROM operation_receipts WHERE operation_id='deny-reserved'",
@@ -10532,6 +10776,21 @@ mod tests {
         }
 
         #[test]
+        fn trip_before_marker_retired() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::BeforeMarker, "retired")
+        }
+
+        #[test]
+        fn trip_after_marker_retired() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::AfterMarker, "retired")
+        }
+
+        #[test]
+        fn trip_before_final_files_retired() -> Result<()> {
+            selected_authority_is_rechecked(false, RaceWindow::BeforeFinalFiles, "retired")
+        }
+
+        #[test]
         fn single_before_marker_deny() -> Result<()> {
             selected_authority_is_rechecked(true, RaceWindow::BeforeMarker, "deny")
         }
@@ -10594,6 +10853,21 @@ mod tests {
         #[test]
         fn single_before_final_files_deny() -> Result<()> {
             selected_authority_is_rechecked(true, RaceWindow::BeforeFinalFiles, "deny")
+        }
+
+        #[test]
+        fn single_before_marker_retired() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::BeforeMarker, "retired")
+        }
+
+        #[test]
+        fn single_after_marker_retired() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::AfterMarker, "retired")
+        }
+
+        #[test]
+        fn single_before_final_files_retired() -> Result<()> {
+            selected_authority_is_rechecked(true, RaceWindow::BeforeFinalFiles, "retired")
         }
     }
 
@@ -10781,7 +11055,7 @@ mod tests {
                     root.to_string_lossy().into_owned(),
                     "candidate".into(),
                     "unused-snapshot".into(),
-                    root.clone(),
+                    CheckDirectory::pin(&root.canonicalize().unwrap()).unwrap(),
                     pid,
                     start,
                     pgid,
@@ -10878,7 +11152,7 @@ mod tests {
                 root.to_string_lossy().into_owned(),
                 "candidate".into(),
                 "unused-snapshot".into(),
-                root.clone(),
+                CheckDirectory::pin(&root.canonicalize().unwrap()).unwrap(),
                 pid,
                 start,
                 pgid,
@@ -11031,7 +11305,7 @@ mod tests {
                 root.to_string_lossy().into_owned(),
                 "candidate".into(),
                 "unused-snapshot".into(),
-                root.clone(),
+                CheckDirectory::pin(&root.canonicalize().unwrap()).unwrap(),
                 pid,
                 start,
                 pgid,
@@ -11326,7 +11600,7 @@ mod tests {
                     root.to_string_lossy().into_owned(),
                     "candidate".into(),
                     "unused-snapshot".into(),
-                    root.clone(),
+                    CheckDirectory::pin(&root.canonicalize().unwrap()).unwrap(),
                     pid,
                     start,
                     pgid,
@@ -11450,7 +11724,7 @@ mod tests {
                 root.to_string_lossy().into_owned(),
                 "candidate".into(),
                 "unused-snapshot".into(),
-                root.clone(),
+                CheckDirectory::pin(&root.canonicalize().unwrap()).unwrap(),
                 pid,
                 start,
                 pgid,
@@ -11611,7 +11885,7 @@ mod tests {
             root.to_string_lossy().into_owned(),
             "candidate".into(),
             "unused-snapshot".into(),
-            root.clone(),
+            CheckDirectory::pin(&root.canonicalize().unwrap()).unwrap(),
             pid,
             start.clone(),
             group,
@@ -11859,7 +12133,7 @@ mod tests {
                 timeout_seconds: 5, suite_version: 1, cwd: ".".into(),
             },
             None, root.to_string_lossy().into_owned(), "candidate".into(),
-            "unused-snapshot".into(), root.clone(), pid, start.clone(), group,
+            "unused-snapshot".into(), CheckDirectory::pin(&root.canonicalize()?)?, pid, start.clone(), group,
             child, stdout, stderr,
             || Ok(vec![ProcessInfo {
                 pid: original_pid, start: original_start.clone(), pgid: group, ppid: pid,
@@ -11992,7 +12266,7 @@ mod tests {
                 root.to_string_lossy().into_owned(),
                 "candidate".into(),
                 "unused-snapshot".into(),
-                root.clone(),
+                CheckDirectory::pin(&root.canonicalize().unwrap()).unwrap(),
                 pid,
                 start.clone(),
                 group,

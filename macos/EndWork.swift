@@ -111,7 +111,14 @@ struct TaskEnd {
         var lines = [task["title"].text, project["display_name"].text + " · " + project["repository_path"].text,
                      "Task · " + task.id]
         lines.append((task["workflow"]["family"] == "single_agent" ? "Single agent" : "TRIP team") +
-                     (task["workspace_mode"] == "main_checkout" ? " · Original folder" : " · Separate workspace"))
+                     (task.mainCheckout ? " · Original folder · Legacy" : " · Separate workspace"))
+        if task.isolatedTask {
+            let plan = state.workspacePlan(for: task)
+            let attempt = task["active_attempt"]
+            lines.append(task.taskConcurrency)
+            if plan["branch"].present { lines.append("Starting branch · " + plan["branch"].text) }
+            else if attempt["base_revision"].present { lines.append("Starting commit · " + attempt["base_revision"].text) }
+        }
         if row["attempt_id"].present {
             lines.append("Attempt · " + row["attempt_id"].text)
             let running = state["active_sessions"].items.filter {
@@ -261,6 +268,8 @@ extension DesktopRequest {
             let draft = latest.row("tasks", end.row["draft_id"].text)
             guard previous.row("tasks", draft.id).isNull, draft["project_id"] == task["project_id"],
                   draft["lifecycle"] == "backlog", draft["archived"] == false,
+                  original.isolatedTask, draft.isolatedTask,
+                  draft["workflow"]["allow_parallel"].flag == original["workflow"]["allow_parallel"].flag,
                   draft.fields["active_attempt"] == J.null, latest.startRequest(for: draft.id).isNull,
                   let dependencies = original.dependencyIDs, draft.dependencyIDs == dependencies,
                   draft["task_access"]["grant_id"].isNull, !draft["task_access"]["state"].oneOf("active", "blocked"),
@@ -274,7 +283,7 @@ extension DesktopRequest {
 extension J {
     func canChangeDependency(_ task: J, after end: TaskEnd) -> Bool {
         let old = row("tasks", end.row["task_id"].text)
-        return end.phase == .ended && taskEnd(for: old)?.row == end.row && old["project_id"] == task["project_id"] &&
+        return task.isolatedTask && end.phase == .ended && taskEnd(for: old)?.row == end.row && old["project_id"] == task["project_id"] &&
             task.dependencyIDs?.contains(old.id) == true &&
             task["lifecycle"].oneOf("backlog", "ready") && task["archived"] == false &&
             task.fields["active_attempt"] == J.null && task["attention"] != "run_next_requested" &&
@@ -454,22 +463,28 @@ struct EndConfirmation: View {
             .frame(minHeight: 54, idealHeight: 120, maxHeight: 152)
             .background(studio.colors.canvas, in: RoundedRectangle(cornerRadius: 9))
             .accessibilityLabel("Affected task and dependencies")
-            if !review.retryingEnd {
+            if !review.retryingEnd && model.task.isolatedTask {
                 Picker("After work stops", selection: $choice) {
                     Text("Keep workspace").tag(EndChoice.keep)
                     Text("Start over").tag(EndChoice.startOver)
                 }.pickerStyle(.radioGroup).fixedSize(horizontal: false, vertical: true)
-                Text("Keep workspace ends the task without a new draft. Start over creates one unstarted draft with the same dependencies and no permissions.")
+                Text("Keep workspace ends the task without a copy. Start over creates an unstarted draft with the same dependencies and no permissions. Review its starting branch and Run alone before queueing.")
                     .fixedSize(horizontal: false, vertical: true)
             } else if let choice = end?.choice {
                 Text(choice.summary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("End this task without a copy. To continue, create a new draft and choose a starting branch.")
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Divider()
             HStack {
                 Button("Cancel") { model.cancelConfirmation() }.keyboardShortcut(.defaultAction)
                 Spacer()
                 Button(review.title, role: .destructive) {
-                    guard model.confirmation?.id == review.id else { return }
+                    guard model.confirmation?.id == review.id, choice == .keep || model.task.isolatedTask else {
+                        model.showError(DesktopError.stale.localizedDescription)
+                        return
+                    }
                     model.confirm(endChoice: choice)
                 }.desktopAction(.destructive).disabled(model.busy || model.endEditBlock != nil)
             }
@@ -496,6 +511,8 @@ struct EndedDependency: View {
             Text("This dependency is stopping. Wait for a verified end before changing this link.")
         } else if state.endBlocksWork(task) {
             Text("This task’s dependencies are retained for inspection. Change them on the replacement draft if you chose Start over.")
+        } else if task.mainCheckout {
+            Text(retiredCheckoutNotice)
         } else if started == true || !task["active_attempt"].isNull {
             Text("This task has already started. Choose End task and Start over, then change the dependency on the new draft. Review access again before starting it.")
         } else if !state.startRequest(for: task.id).isNull {
@@ -503,7 +520,7 @@ struct EndedDependency: View {
         } else if task["task_access"]["state"].oneOf("active", "blocked") {
             Text("Review and revoke Full access on the task’s Overview before changing this dependency.")
         } else if task["workflow"]["checkout_authorized"].flag {
-            Text("This task has Original folder access. End the task and choose Start over to change the dependency on a draft without that permission.")
+            Text("Review the saved workspace and access before changing this dependency.")
         } else if state.canChangeDependency(task, after: end) {
             Text("The other task ended without acceptance. This task stays blocked until you release or redirect the dependency.")
             let targets = state.redirectTargets(for: task)

@@ -4,13 +4,14 @@ typealias WriterInspection = (version: String, installationKey: String, issue: S
 
 @MainActor
 func nextWriterPreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
+    guard scope.supportsWorkspace else { return .blocked(retiredCheckoutNotice) }
     let prepared = scope.replies["writer-refresh"] ?? scope.replies["writer-prepare"]
-    if !scope.main, !scope.paidTests, let writer = scope.writer, let prepared {
+    if !scope.paidTests, let writer = scope.writer, let prepared {
         let admission = scope.execution.row("admissions", prepared["result"]["entity_id"].text)
         if admission.fields["probe_task_id"] == .null {
             let (installation, check) = try await inspectSelection(writer.config, model: model)
             let inspection = try await writerInspection(installation, check: check, model: model,
-                                                        fullAccess: scope.fullAccess, main: false)
+                                                        fullAccess: scope.fullAccess)
             if let issue = inspection.issue { return .blocked(issue) }
             guard installation.mapsFirstUse("writer") else {
                 return .blocked("\(providerName(writer.provider)) has no local Single agent mapping for this installation. Check AI tools or select another agent. For a compatible version, review paid tests in Project setup.")
@@ -19,7 +20,7 @@ func nextWriterPreparation(_ scope: PreparationScope, model: DesktopModel) async
         }
     }
     return try await writerPreparation(scope) {
-        try await inspectWriterProbe($0, model: model, fullAccess: scope.fullAccess, main: scope.main)
+        try await inspectWriterProbe($0, model: model, fullAccess: scope.fullAccess)
     }
 }
 
@@ -45,8 +46,7 @@ private extension PreparationScope {
             !task["archived"].flag && task["active_attempt"].isNull &&
             selection["family"] == "single_agent" && selection["preset"] == "single_agent" &&
             selection["reviewer_profile_revision_id"].isNull && selection["run"].isNull &&
-            selection["workspace_mode"].text == (main ? "main_checkout" : "isolated_worktree") &&
-            task["workspace_mode"] == selection["workspace_mode"] &&
+            task.isolatedTask &&
             selection["execution_config_revision_id"].text == configuration &&
             selection["profile_revision_id"].text == profile
     }
@@ -55,7 +55,7 @@ private extension PreparationScope {
 @MainActor
 func writerPreparation(_ scope: PreparationScope, firstUse: Bool = false,
                        inspect: @MainActor (J) async throws -> WriterInspection) async throws -> PreparationStep {
-    guard !scope.main || (!scope.projectSetup && !scope.fullAccess) else { return .blocked(writerChanged) }
+    guard scope.supportsWorkspace else { return .blocked(retiredCheckoutNotice) }
     guard let execution = WriterScope.validatedExecution(scope.state, projectID: scope.project.id) else {
         return .blocked("Refresh the project to load its agent settings.")
     }
@@ -221,7 +221,7 @@ struct WriterControl {
     let inspection: WriterInspection
 
     func matches(_ scope: PreparationScope) -> Bool {
-        guard scope.project.id == owner.id,
+        guard scope.supportsWorkspace, scope.project.id == owner.id,
               ["repository_identity", "repository_path", "base_revision", "display_name", "archived",
                "version", "settings", "queue_paused"].allSatisfy({ scope.project[$0] == owner[$0] }),
               scope.task == parent,
@@ -345,7 +345,7 @@ private struct WriterTest {
         }
         if admission["probe_task_id"].isNull {
             guard !reviewedTest else { return .stop(.blocked(testChanged)) }
-            if firstUse && !scope.main && !scope.paidTests {
+            if firstUse && !scope.paidTests {
                 guard admission.fields["probe_task_id"] == .null, admission["prepared_scope_hash"].present,
                       admission.fields["first_use_id"] == nil else { return .stop(.blocked(testChanged)) }
                 return .local
@@ -357,7 +357,7 @@ private struct WriterTest {
             return .queue
         }
         let task = probe
-        guard !task.isNull, task.id != scope.task.id, task["workspace_mode"] == "isolated_worktree",
+        guard !task.isNull, task.id != scope.task.id, task.isolatedTask,
               !task["archived"].flag, task["version"].number != nil else { return .stop(.blocked(testChanged)) }
         let run = task["workflow"]["run"], attempt = task["active_attempt"]
         switch task["lifecycle"].text {
@@ -495,7 +495,7 @@ private struct WriterTest {
                 ["kind": "prepare_profile_admission", "profile_revision_id": writer["id"],
                  "execution_config_revision_id": config["id"]])
         case .verified:
-            if admission["first_use_id"].present && !scope.main && !scope.paidTests &&
+            if admission["first_use_id"].present && !scope.paidTests &&
                 scope.execution.localWriter(profile: writer.id, configuration: config.id) == admission {
                 return .writer(configuration: config.id, profile: writer.id)
             }
@@ -524,7 +524,7 @@ private struct WriterTest {
             }
             let warning = replaces ? " This replaces an earlier activation. Older tasks may be unable to resume." : ""
             let grant = PreparationGrant("local-" + key, "Enable Single agent for separate workspaces",
-                "\(details)\n\nCheck the tool and its permissions locally. No agent will start. The first real task can use provider credits and will pause if evidence is missing. Original folder access requires a separate check." + warning,
+                "\(details)\n\nCheck the tool and its permissions locally. No agent will start. The first real task can use provider credits and will pause if evidence is missing." + warning,
                 presentation: .init(heading: "Use this agent in a separate workspace?", button: "Check and enable",
                                     usage: "Free · No model requests"))
             return scope.writerCommand("writer-local", "Checking the agent locally",

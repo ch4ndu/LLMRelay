@@ -906,7 +906,8 @@ mod tests {
 
     #[test]
     fn guide_rejects_null_before_queueing_for_an_unbound_manager() -> anyhow::Result<()> {
-        let (root, app, manager, _) = server_test_application();
+        let (root, app, manager, _) =
+            crate::server::web_operation_tests::server_test_application_with_ready_worktree();
         effective(&app, &manager)?;
         let device = scope();
         let mut wire = json!({

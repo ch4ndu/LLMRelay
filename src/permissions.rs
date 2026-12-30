@@ -1869,7 +1869,21 @@ pub(crate) fn native_response(
 
 fn require_allow_in(store: &Store, connection: &Connection, request: &str) -> Result<()> {
     require_no_immediate_control(connection, request)?;
-    require_scheduled_allow_in(store, connection, request)
+    require_scheduled_allow_in(store, connection, request)?;
+    let session: String = connection
+        .query_row(
+            "SELECT s.id FROM permission_requests pr
+         JOIN sessions s ON s.id=pr.session_id AND s.role_generation_id=pr.role_generation_id
+         JOIN role_generations g ON g.id=s.role_generation_id AND g.attempt_id=pr.attempt_id
+         JOIN attempts a ON a.id=g.attempt_id AND a.task_id=pr.task_id
+         JOIN tasks t ON t.id=a.task_id AND t.project_id=pr.project_id
+         JOIN workspaces w ON w.attempt_id=a.id AND w.path=pr.cwd
+         WHERE pr.id=?1",
+            [request],
+            |row| row.get(0),
+        )
+        .context("The permission request no longer matches the task workspace.")?;
+    crate::store::require_session_worktree(connection, &session)
 }
 
 // Plain `paused` is allowed: cooperative pauses and setup sessions still run in it.
@@ -2010,6 +2024,16 @@ pub fn consume_actor_response(
         credential_context,
         None,
     )
+}
+
+fn require_approved_profile(provider: Provider, actor: &str, profile: &str) -> Result<()> {
+    if provider == Provider::Codex {
+        let actor = crate::domain::ExecutionActor::from_key(actor).map_err(anyhow::Error::msg)?;
+        if let Some(reason) = crate::providers::codex::task_writer_blocker(profile, actor) {
+            bail!(reason)
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn consume_permission(
@@ -2357,7 +2381,14 @@ pub(crate) fn consume_permission(
                     |r| r.get(0),
                 )?;
                 anyhow::ensure!(exact, "The original permission invocation changed");
-                require_allow_in(store, &transaction, request_id)
+                require_allow_in(store, &transaction, request_id)?;
+                require_approved_profile(
+                    credential_context.provider,
+                    &credential_context.actor,
+                    &profile,
+                )?;
+                // Switching branches in the same worktree keeps its repository identity.
+                crate::workspace::branch::verify(&transaction, &row.attempt)
             })();
             if let Err(error) = authorized {
                 expire_request(&transaction, request_id, &format!("{error:#}"), &now, None)?;
@@ -5339,6 +5370,22 @@ mod tests {
     };
     use crate::domain::{parse_runtime_role_report_args, Provider};
     use std::path::Path;
+
+    #[test]
+    fn pending_allow_rechecks_the_effective_task_writer_profile() {
+        use crate::providers::codex::{CATALOG_BRIDGE_VERSION, EXACT_CODEX_VERSION};
+
+        for actor in ["implementer", "single_agent"] {
+            let refusal =
+                super::require_approved_profile(Provider::Codex, actor, EXACT_CODEX_VERSION)
+                    .unwrap_err();
+            assert!(refusal.to_string().contains("leave the task folder"));
+            super::require_approved_profile(Provider::Codex, actor, CATALOG_BRIDGE_VERSION)
+                .unwrap();
+            super::require_approved_profile(Provider::Claude, actor, "2.1.325").unwrap();
+        }
+        super::require_approved_profile(Provider::Codex, "manager", EXACT_CODEX_VERSION).unwrap();
+    }
 
     #[test]
     fn only_immediate_controls_on_the_same_attempt_block_authorization() {

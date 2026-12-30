@@ -355,7 +355,10 @@ internal class Permission(
     val command: String,
     val workspace: String,
     val createdAt: Long,
+    val denyOnly: Boolean = false,
 ) {
+    val decisions: List<Decision> get() = if (denyOnly) listOf(Decision.DENY) else Decision.entries
+
     init {
         require(command.isNotBlank() && command.encodeToByteArray().size <= 8192)
         require(workspace.isNotBlank() && workspace.encodeToByteArray().size <= 1024)

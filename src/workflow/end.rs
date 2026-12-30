@@ -154,6 +154,7 @@ fn resume_conflicts(db: &Connection, task: &str, fenced: bool) -> Result<Vec<Res
 }
 
 pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
+    let original = super::uses_original_folder(db, task)?;
     let mut record = db.query_row(
         "WITH RECURSIVE accepted_branch AS (
             SELECT o.task_id FROM task_branch_owners o JOIN claims c ON c.attempt_id=o.attempt_id
@@ -206,9 +207,6 @@ pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
          SELECT t.version,e.phase,e.reason,e.choice,e.end_id,e.draft_id,
             (SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1),
             (SELECT count(*) FROM workspaces w JOIN attempts a ON a.id=w.attempt_id WHERE a.task_id=t.id),
-            EXISTS(SELECT 1 FROM task_workflow_selections WHERE task_id=t.id AND workspace_mode='main_checkout')
-             OR EXISTS(SELECT 1 FROM workspaces w JOIN attempts a ON a.id=w.attempt_id
-                       WHERE a.task_id=t.id AND w.path=p.repository_path),
             CASE WHEN p.internal_purpose IS NOT NULL OR EXISTS(SELECT 1 FROM profile_admissions WHERE probe_task_id=t.id)
                   OR EXISTS(SELECT 1 FROM single_agent_admission_challenges WHERE task_id=t.id)
                   OR EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id AND setup_operation_id IS NOT NULL)
@@ -245,7 +243,7 @@ pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
          FROM tasks t JOIN projects p ON p.id=t.project_id LEFT JOIN task_ends e ON e.task_id=t.id
          WHERE t.id=?1", [task], |r| {
             let stored = r.get::<_,Option<String>>(1)?;
-            let unavailable = r.get::<_,Option<String>>(9)?;
+            let unavailable = r.get::<_,Option<String>>(8)?;
             let phase = match stored.as_deref() {
                 Some("ended") => EndPhase::Ended,
                 Some("stopping") => EndPhase::Stopping,
@@ -255,7 +253,7 @@ pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
                 _ => EndPhase::Unavailable,
             };
             let reason = match phase {
-                EndPhase::Available if r.get::<_,bool>(10)? => "End releases the task's place. The accepted local result and task branch are kept.".into(),
+                EndPhase::Available if r.get::<_,bool>(9)? => "End releases the task's place. The accepted local result and task branch are kept.".into(),
                 EndPhase::Available => "End stops work without accepting a result. Any workspace is kept.".into(),
                 EndPhase::Unavailable => unavailable.unwrap_or_else(|| "Check task recovery before ending.".into()),
                 _ => r.get(2)?,
@@ -268,7 +266,7 @@ pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
                     _ => None,
                 },
                 end_id:r.get(4)?, draft_id:r.get(5)?, attempt_id:r.get(6)?,
-                workspace_count:r.get(7)?, original:r.get(8)?, dependents:Vec::new(),
+                workspace_count:r.get(7)?, original, dependents:Vec::new(),
             })
         })?;
     record.dependents = dependents(db, task)?;
@@ -361,6 +359,9 @@ pub(super) fn request(
         bail!(
             "The task, workspace, dependents or End status changed. Refresh and review End again."
         )
+    }
+    if selected == Some(EndChoice::StartOver) && current.original {
+        bail!("Start over cannot copy an original folder task. Choose Keep workspace, then create a new draft with a separate workspace.")
     }
     let choice = selected
         .or(current.choice)
@@ -1489,13 +1490,17 @@ fn advance(app: &Application, pending: &PendingEnd) -> Result<Option<Value>> {
 
 fn finish(tx: &Transaction<'_>, review: &TaskEndDto, now: &str) -> Result<Option<String>> {
     let task = &review.task_id;
-    let draft = if review.choice == Some(EndChoice::StartOver) {
+    // An older Start over can still finish stopping without copying its checkout authority.
+    let draft = if review.choice == Some(EndChoice::StartOver) && !review.original {
         Some(copy_draft(tx, task, now)?)
     } else {
         None
     };
     tx.execute(
-        "UPDATE task_ends SET phase='ended',reason=CASE WHEN EXISTS(
+        "UPDATE task_ends SET phase='ended',reason=CASE
+            WHEN choice='start_over' AND ?2 IS NULL
+            THEN 'Ended. Start over could not copy the original folder task. Create a new draft with a separate workspace.'
+            WHEN EXISTS(
             SELECT 1 FROM attempts WHERE task_id=?1 AND human_acceptance_at IS NOT NULL)
             THEN 'Ended. The accepted local result and task branch were kept.'
             ELSE 'Ended without accepting a result. Any workspace was kept.' END,
@@ -1591,6 +1596,7 @@ fn finish(tx: &Transaction<'_>, review: &TaskEndDto, now: &str) -> Result<Option
 }
 
 pub(crate) fn copy_draft(tx: &Transaction<'_>, task: &str, now: &str) -> Result<String> {
+    super::require_workspace_execution_supported(tx, task)?;
     let (project,title,description,criteria,priority):(String,String,String,String,i64) = tx.query_row(
         "SELECT project_id,title,description,acceptance_criteria_json,priority FROM tasks WHERE id=?1",
         [task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;

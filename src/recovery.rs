@@ -31,6 +31,7 @@ pub(crate) enum RestartGate {
     ReviewDeliveryMissing,
     QueueHeld,
     TaskAccessChanged,
+    OriginalFolderRetired,
     ExplicitResumeRequired,
     ControlHeld,
     AttentionHeld,
@@ -56,6 +57,7 @@ impl RestartGate {
             Self::ReviewDeliveryMissing => "restart.review_delivery_missing",
             Self::QueueHeld => "restart.project_queue_held",
             Self::TaskAccessChanged => "restart.task_access_changed",
+            Self::OriginalFolderRetired => "restart.original_folder_retired",
             Self::ExplicitResumeRequired => "restart.explicit_resume_required",
             Self::ControlHeld => "restart.control_held",
             Self::AttentionHeld => "restart.human_hold",
@@ -89,6 +91,7 @@ impl RestartGate {
             }
             Self::QueueHeld => "project queue does not permit resume",
             Self::TaskAccessChanged => "Full access no longer matches this task. Review it before resuming.",
+            Self::OriginalFolderRetired => crate::domain::ORIGINAL_FOLDER_RETIRED,
             Self::ExplicitResumeRequired => "Full access was revoked. Resume this session individually to continue with prompts.",
             Self::ControlHeld => "a manager stop or manager change still holds this attempt",
             Self::AttentionHeld => {
@@ -117,6 +120,7 @@ impl RestartGate {
             | Self::ControlHeld
             | Self::AttentionHeld
             | Self::TaskAccessChanged
+            | Self::OriginalFolderRetired
             | Self::ExplicitResumeRequired => DecisionOwner::Human,
             Self::CandidateUnavailable
             | Self::NativeBindingUnavailable
@@ -162,6 +166,7 @@ pub(crate) struct RestartSessionFacts {
     admission_review_authorized: bool,
     queue_open: bool,
     task_access_hold: Option<RestartGate>,
+    original_folder: bool,
     controls_clear: bool,
     active_restored_peer: bool,
     pub(crate) task_version: i64,
@@ -356,6 +361,9 @@ impl SessionProcessFacts {
 
 impl RestartSessionFacts {
     pub(crate) fn task_access_gate(&self, background: bool) -> Option<RestartGate> {
+        if self.original_folder {
+            return Some(RestartGate::OriginalFolderRetired);
+        }
         self.task_access_hold
             .filter(|gate| background || *gate != RestartGate::ExplicitResumeRequired)
     }
@@ -375,7 +383,9 @@ impl RestartSessionFacts {
     }
 
     fn frozen_identity_gate(&self) -> Option<RestartGate> {
-        if !self.native_history {
+        if self.original_folder {
+            Some(RestartGate::OriginalFolderRetired)
+        } else if !self.native_history {
             Some(RestartGate::NativeHistoryMissing)
         } else if !self.current_capability || !self.capability_identity {
             Some(RestartGate::CurrentCapabilityMissing)
@@ -923,6 +933,7 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
             && current_configuration
             && controls_clear;
         let admission_authority = static_authority
+            && crate::workflow::checkout_authorization_problem(&tx, &task)?.is_none()
             && generation_status == "exited"
             && attempt_status == "running"
             && task_attention == "none";

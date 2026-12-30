@@ -216,6 +216,7 @@ pub(crate) fn authorize_implementation_in(
 ) -> Result<OperationResult> {
     let (plan_id, _) =
         approved_implementation(tx, task_id, attempt_id, expected_version, plan_hash)?;
+    crate::workflow::require_workspace_execution_supported(tx, task_id)?;
     for mut profile in prepared.validate(tx, task_id, runtime)? {
         bind_checked_default(tx, attempt_id, &mut profile, now)?;
         let matches: bool = tx.query_row(

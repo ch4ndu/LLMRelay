@@ -336,10 +336,10 @@ struct ProjectSetupWizard: View {
                      "TRIP · Local checks saved for " + local.map { $0.roleTitle }.joined(separator: ", ") + ".")
             }
             Text("Real work can use provider credits. A local check leaves the first task result unconfirmed.")
-            Text(pending && execution.tripReady
-                 ? "New tasks still use the active team while you review its replacement."
-                 : "Original folder access needs its own check.")
-                .foregroundColor(studio.muted)
+            if pending && execution.tripReady {
+                Text("New tasks still use the active team while you review its replacement.")
+                    .foregroundColor(studio.muted)
+            }
             HStack {
                 Button(execution.singleAgentReady ? "Manage Single agent" : "Set up Single agent") { select(true) }
                 Button(pending ? "Continue TRIP setup" : execution.tripReady ? "Manage TRIP" : "Set up TRIP") { select(false) }

@@ -1,8 +1,9 @@
 use super::results::decidable_single_agent_result;
 use super::{
-    progression, require_schedule_knowledge_preview, require_supported_attempt_execution,
-    rework_basis, single_agent_quiescence, target_admission, task_access, task_family,
-    LineageChild, LineageScope, SingleAgentDecision, TerminalReplan, MAX_REWORK_FEEDBACK_BYTES,
+    activated_writer_identity, progression, require_schedule_knowledge_preview,
+    require_supported_attempt_execution, require_workspace_execution_supported, rework_basis,
+    single_agent_quiescence, target_admission, task_access, task_family, LineageChild,
+    LineageScope, SingleAgentDecision, TerminalReplan, MAX_REWORK_FEEDBACK_BYTES,
     TERMINAL_REPLAN_FENCES,
 };
 use crate::delivery::target::gate;
@@ -37,6 +38,7 @@ pub(crate) fn publication_rework(
         );
     }
     require_supported_attempt_execution(tx, parent)?;
+    require_workspace_execution_supported(tx, task)?;
     crate::delivery::round::require(tx, parent)?;
     ensure!(
         crate::store::provider_failure_hold_in_attempt(tx, parent)?.is_none(),
@@ -50,7 +52,7 @@ pub(crate) fn publication_rework(
             candidate_hash:&target.candidate_hash},feedback,true,&now)?
     }else{
         let scope=current_lineage_scope(tx,task,&base,config)?;
-        stage_rework_lineage(tx,&LineageChild{
+        stage_rework_lineage(tx,&store.compatibility_bundles,&LineageChild{
             task_id:task,parent_attempt_id:parent,operation_id:operation,phase:"planning",base_revision:&base,
             scope:&scope,carried_plan_hash:None,carry_plan_approval:false,accepted_snapshot_id:None,
             source_snapshot_id:&target.snapshot_id,feedback,continuation_kind:"trip_rework",
@@ -80,6 +82,7 @@ pub(super) fn stage_single_agent_rework(
     now: &str,
 ) -> Result<Option<String>> {
     require_supported_attempt_execution(transaction, decision.attempt_id)?;
+    require_workspace_execution_supported(transaction, decision.task_id)?;
     {
         let scheduled: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM recipe_schedule_fires WHERE task_id=?1 AND authorization_id IS NOT NULL)",
@@ -116,6 +119,23 @@ pub(super) fn stage_single_agent_rework(
             params![decision.attempt_id, result.snapshot_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).context("The Single agent result no longer matches its reserved workspace.")?;
+    if !store.compatibility_bundles.is_synthetic() {
+        let admission: Option<String> = transaction
+            .query_row(
+                "SELECT rp.admission_id FROM workflow_run_profiles rp
+             JOIN agent_profile_revisions r ON r.id=rp.profile_revision_id
+             WHERE rp.attempt_id=?1 AND rp.slot_key='single_agent' AND r.provider='codex'",
+                [decision.attempt_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(admission) = admission {
+            activated_writer_identity(transaction, &store.compatibility_bundles, &admission)?
+                .context(
+                    "The saved writer check is no longer available. Check this agent again.",
+                )?;
+        }
+    }
     let scope: (String, String, String) = transaction.query_row(
         "SELECT title,description,acceptance_criteria_json FROM tasks WHERE id=?1",
         params![decision.task_id],
@@ -306,10 +326,15 @@ pub(super) fn current_lineage_scope(
 /// intent ids.
 pub(super) fn stage_rework_lineage(
     transaction: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     child: &LineageChild<'_>,
     now: &str,
 ) -> Result<Option<(String, String)>> {
+    require_workspace_execution_supported(transaction, child.task_id)?;
     target_admission::same_base(transaction, child.parent_attempt_id)?;
+    if child.continuation_kind != "terminal_replan" {
+        crate::trip::require_attempt_writer(transaction, bundles, child.parent_attempt_id)?;
+    }
     let knowledge = match crate::knowledge::continuation_knowledge_in(
         transaction,
         child.task_id,
@@ -433,6 +458,7 @@ pub(super) fn has_rework_continuation(
 /// not changed. Returns the child and its immutable provenance.
 pub(super) fn stage_terminal_replan(
     transaction: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     runtime: Option<&crate::trip::CapabilityRuntime>,
     operation_id: &str,
     request: &TerminalReplan<'_>,
@@ -587,6 +613,7 @@ pub(super) fn stage_terminal_replan(
     }
     let (child, intent) = stage_rework_lineage(
         transaction,
+        bundles,
         &LineageChild {
             task_id: request.task_id,
             parent_attempt_id: request.attempt_id,
@@ -638,6 +665,7 @@ pub(super) fn stage_terminal_replan(
             .context("Review the team on the task before starting the new planning attempt.")?;
         }
     }
+    crate::trip::require_attempt_writer(transaction, bundles, &child)?;
     let child_profiles: String = transaction.query_row(
         "SELECT json_group_array(json_object('role',role,'settings_revision',settings_revision,
            'profile_hash',profile_hash))

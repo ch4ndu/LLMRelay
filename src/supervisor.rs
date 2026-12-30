@@ -1572,80 +1572,77 @@ impl Supervisor {
         session: &str,
         epoch: &str,
         owner: &SessionOwner,
-        cwd: &std::path::Path,
+        launch_cwd: Option<&std::path::Path>,
     ) -> Result<Vec<std::path::PathBuf>> {
         use rusqlite::OptionalExtension;
         use std::path::Path;
         if matches!(owner, SessionOwner::ProviderValidationInvocation(_)) {
             return Ok(Vec::new());
         }
-        let root = cwd.canonicalize()?;
-        let db = self.store.lock()?;
-        let row = db.query_row(
-            "SELECT a.id,p.repository_path,p.repository_identity,w.path,w.repository_identity,
-                    json_extract(s.launch_config_json,'$.cwd'),w.policy_json,
+        let mut connection = self.store.admission_connection()?;
+        let db = connection.transaction()?;
+        let status = if launch_cwd.is_some() {
+            "launch_reserved"
+        } else {
+            "running"
+        };
+        let (attempt, task, path, recorded, setup, agy, has_lane, checkout) = db.query_row(
+            "SELECT a.id,t.id,w.path,json_extract(s.launch_config_json,'$.cwd'),
+                    p.internal_purpose IS 'trip_setup_fixture',s.provider='agy',
                     EXISTS(SELECT 1 FROM implementation_lanes l WHERE l.id=g.lane_id AND l.attempt_id=a.id),
-                    a.status='capability_validation' AND s.validation_cell IS NOT NULL
+                    b.checkout_json
              FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
              JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
-             JOIN projects p ON p.id=t.project_id LEFT JOIN workspaces w ON w.attempt_id=a.id
-             WHERE s.id=?1 AND s.transcript_epoch=?2 AND s.status='launch_reserved' AND g.id=?3
-               AND (w.id IS NULL OR w.state='ready')",
-            [session,epoch,owner.id()], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
-                r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,
-                r.get::<_,Option<String>>(6)?,r.get::<_,bool>(7)?,r.get::<_,bool>(8)?)),
+             JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id
+             LEFT JOIN project_starting_branches b ON b.project_id=p.id
+             WHERE s.id=?1 AND s.transcript_epoch=?2 AND g.id=?3 AND s.status=?4",
+            [session, epoch, owner.id(), status], |r| Ok((
+                r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+                r.get::<_,String>(3)?,r.get::<_,bool>(4)?,r.get::<_,bool>(5)?,
+                r.get::<_,bool>(6)?,r.get::<_,Option<String>>(7)?)),
         ).optional()?.context("The task session or its workspace changed.")?;
-        let (attempt, project, identity, path, registered, recorded, policy, has_lane, standalone) =
-            row;
+        crate::store::require_session_worktree(&db, session)?;
+        if agy && launch_cwd.is_some() {
+            crate::workflow::require_supported_attempt_execution(&db, &attempt)?;
+            if !crate::workflow::task_access::can_advance_in(&db, &attempt)?
+                || db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND interrupt_requested_at IS NOT NULL)
+                      OR EXISTS(SELECT 1 FROM controls WHERE attempt_id=?2 AND kind IN
+                        ('cancel','pause_now','manager_stop','manager_change','setup_manager_change')
+                        AND state IN ('requested','draining','held'))",
+                    [session, &attempt],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                bail!("Task access or the AGY launch changed. Refresh the task.")
+            }
+        }
         crate::workspace::branch::verify(&db, &attempt)?;
-        drop(db);
-        if Path::new(&recorded) != cwd {
+        let (original, _) = crate::workspace::reservation::project(&db, &task)?;
+        let root = Path::new(&recorded);
+        if launch_cwd.is_some_and(|cwd| cwd != root) {
             bail!("The task launch folder changed.")
         }
-        if path.is_none() && !identity.starts_with("git:") {
-            // Standalone validation stores the canonical common directory without the git: prefix.
-            if !root.join(".git").try_exists()?
-                && (!Path::new(&identity).is_absolute() || Path::new(&identity) == root)
-            {
-                return Ok(Vec::new());
+        if let Some(expected) = checkout {
+            if crate::workspace::checkout_identity(&original)?.to_string() != expected {
+                bail!("The registered project folder changed. Review Project settings.")
             }
-            let repo = crate::workspace::inspect_for_registration(&root)?;
-            if !standalone
-                || Path::new(&project) != repo.root
-                || Path::new(&identity) != repo.common_directory
-            {
-                bail!("The validation folder or its Git registration changed.")
-            }
-            return Ok(crate::workspace::git_protected_paths(&repo)?.to_vec());
         }
-        let policy: serde_json::Value =
-            serde_json::from_str(&policy.context("Missing workspace policy")?)?;
-        let main =
-            crate::workspace::policy_mode(&policy)? == crate::domain::WorkspaceMode::MainCheckout;
-        let worktree = crate::workspace::inspect_for_registration(Path::new(
-            &path.context("Missing task workspace")?,
-        ))?;
-        let original = crate::workspace::inspect_for_registration(Path::new(&project))?;
-        if !policy.is_object()
-            || original.identity != identity
-            || worktree.identity != identity
-            || main != (original.root == worktree.root)
-            || (main && policy["workspace_ownership"] != "borrowed_checkout")
-            || (!main
-                && policy
-                    .get("workspace_ownership")
-                    .is_some_and(|v| v != "owned_worktree"))
-            || registered.as_ref() != Some(&identity)
-        {
+        let path = Path::new(&path);
+        crate::scheduler::verify_task_worktree(&original, path)?;
+        crate::workspace::isolated_path(&original.common_directory, path)?;
+        let worktree = crate::workspace::inspect_for_registration(path)?;
+        if worktree.root != path || worktree.identity != original.identity {
             bail!("The task Git registration changed.")
         }
         let mut protected = crate::workspace::git_protected_paths(&worktree)?.to_vec();
         if root != worktree.root {
-            let lane = crate::workspace::inspect_for_registration(&root)?;
+            crate::scheduler::verify_task_worktree(&original, root)?;
+            crate::workspace::isolated_path(&original.common_directory, root)?;
+            crate::workspace::isolated_path(path, root)?;
+            let lane = crate::workspace::inspect_for_registration(root)?;
             if !has_lane
-                || main
-                || lane.identity != identity
-                || root == original.root
+                || lane.identity != original.identity
                 || lane.root != root
                 || lane.branch.is_some()
             {
@@ -1653,14 +1650,40 @@ impl Supervisor {
             }
             protected.extend(crate::workspace::git_protected_paths(&lane)?);
         }
-        if !main {
-            protected.push(original.root);
+        if setup {
+            protected.extend(crate::trip::setup_write_denials(
+                &db, &attempt, &original, root,
+            )?);
         }
-        if protected
-            .iter()
-            .any(|path| path.starts_with(&root) && !path.starts_with(root.join(".git")))
-        {
-            bail!("The task workspace overlaps protected project or Git files.")
+        db.commit()?;
+        protected.push(original.root);
+        let mut scratch = vec![
+            self.transcripts_root.clone(),
+            self.transcripts_root.join(".launch-anchors"),
+        ];
+        if agy {
+            let instance = self
+                .transcripts_root
+                .parent()
+                .context("Missing AGY instance root")?;
+            let area = instance.join("run/agy");
+            scratch.push(area.join(session));
+            scratch.push(area.join(format!("{epoch}-scratch")));
+            scratch.push(area);
+        }
+        for folder in &scratch {
+            for boundary in protected.iter().map(|p| p.as_path()).chain([root, path]) {
+                if crate::workspace::isolated_path(boundary, folder)? != *folder {
+                    bail!("The task scratch folder changed. Check the application data directory.")
+                }
+            }
+        }
+        if launch_cwd.is_some() {
+            use std::os::unix::fs::MetadataExt;
+            let transcript = self.transcripts_root.join(format!("{session}.jsonl"));
+            if transcript.try_exists()? && transcript.symlink_metadata()?.nlink() != 1 {
+                bail!("The task transcript is linked to another file. Check the application data directory.")
+            }
         }
         Ok(protected)
     }
@@ -1729,25 +1752,50 @@ impl Supervisor {
         }
         self.require_launch_slot(session_id)
             .map_err(SpawnFailure::proven)?;
-        let git_denials = self.task_git_denials(session_id,transcript_epoch,&owner,launch.cwd)
+        let task_cwd = launch.cwd;
+        let git_denials = self.task_git_denials(session_id, transcript_epoch, &owner, Some(task_cwd))
             .context("Cannot verify task Git protection. Review the workspace and run the project checks again.")
             .map_err(SpawnFailure::proven)?;
+        let require_profile = || -> Result<()> {
+            if matches!(owner, SessionOwner::RoleGeneration(_)) {
+                let mut connection = self.store.admission_connection()?;
+                let db = connection.transaction()?;
+                launch.require_task_profile(
+                    &db,
+                    &self.store.compatibility_bundles,
+                    session_id,
+                    transcript_epoch,
+                    self.transcripts_root
+                        .parent()
+                        .context("Missing instance root")?,
+                )?;
+            }
+            Ok(())
+        };
+        let recheck = |boot: Option<&str>| -> Result<()> {
+            let current =
+                self.task_git_denials(session_id, transcript_epoch, &owner, Some(task_cwd));
+            self.check_spawn_target(session_id, transcript_epoch, boot)?;
+            if current? != git_denials {
+                bail!("The task's protected folders changed before launch.")
+            }
+            if monotonic_deadline.is_some_and(|limit| std::time::Instant::now() >= limit)
+                || dispatch_enabled
+                    .is_some_and(|enabled| !enabled.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                bail!("The service or scheduled runtime stopped before launch.")
+            }
+            Ok(())
+        };
         let mut managed = None;
         self.process_inventory(Stage::SessionInventory)
             .map_err(SpawnFailure::inventory_unavailable)?;
         let boot_identity = system_boot_identity().map_err(SpawnFailure::proven)?;
+        require_profile().map_err(SpawnFailure::proven)?;
         let mut agy_permit = None;
         let native_launch;
         let launch = if launch.provider == Provider::Agy {
             // Reserving the conversation starts a child before the PTY launch.
-            crate::providers::require_session_profile(
-                &*self.store.lock().map_err(SpawnFailure::proven)?,
-                &self.store.compatibility_bundles,
-                session_id,
-                transcript_epoch,
-                launch.provider,
-            )
-            .map_err(SpawnFailure::proven)?;
             let record = self
                 .store
                 .session_json(session_id)
@@ -1767,11 +1815,7 @@ impl Supervisor {
                 .ok_or_else(|| SpawnFailure::proven("Missing reserved AGY prompt"))?
                 .1
                 .clone();
-            let prior = launch
-                .arguments
-                .windows(2)
-                .find(|pair| pair[0] == "--conversation")
-                .map(|pair| pair[1].as_str());
+            let prior = launch.agy_conversation();
             let scope = self
                 .store
                 .agy_session_scope(session_id, transcript_epoch, prior.is_some())
@@ -1793,7 +1837,7 @@ impl Supervisor {
                         .map_err(|error| SpawnFailure::admission(error, false))?,
                 );
             }
-            let role = crate::providers::agy_launch::prepare(
+            let role = crate::providers::agy_launch::prepare_task(
                 launch,
                 &self.store.compatibility_bundles,
                 root,
@@ -1803,6 +1847,11 @@ impl Supervisor {
                 scope,
                 prompt,
                 prior,
+                &git_denials,
+                || {
+                    require_profile()?;
+                    recheck(agy_permit.as_ref().map(|_| boot_identity.as_str()))
+                },
             )
             .map_err(|error| {
                 match error.downcast::<crate::providers::agy::UnresolvedHelper>() {
@@ -1840,16 +1889,6 @@ impl Supervisor {
         } else {
             launch
         };
-        if agy_permit.is_none() && matches!(owner, SessionOwner::RoleGeneration(_)) {
-            crate::providers::require_session_profile(
-                &*self.store.lock().map_err(SpawnFailure::proven)?,
-                &self.store.compatibility_bundles,
-                session_id,
-                transcript_epoch,
-                launch.provider,
-            )
-            .map_err(SpawnFailure::proven)?;
-        }
         if agy_permit.is_none() {
             self.store
                 .begin_spawn(
@@ -1913,7 +1952,10 @@ impl Supervisor {
                 )?;
             }
             if matches!(owner, SessionOwner::RoleGeneration(_)) {
-                self.check_spawn_target(session_id, transcript_epoch, Some(&boot_identity))?;
+                if matches!(launch.provider, Provider::Codex | Provider::Agy) {
+                    require_profile()?;
+                }
+                recheck(Some(&boot_identity))?;
             }
             Ok(())
         })();
@@ -4585,7 +4627,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
 
         let (root, app, manager, explorer) =
-            crate::server::web_operation_tests::server_test_application();
+            crate::server::web_operation_tests::server_test_application_with_ready_worktree();
         let writer =
             crate::server::web_operation_tests::seed_binding(&app, "implementer", 3, "writer");
         let store = app
@@ -4635,11 +4677,21 @@ mod tests {
             let refusal = if target_held {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
-                tx.execute_batch(
-                    "INSERT INTO workspaces VALUES('w','attempt','server-boundary-project',
-                       '/workspace','base','base','{}','reserved','now','now');
-                     INSERT INTO task_branch_owners VALUES(
-                       'attempt','task','w',NULL,'task','base','owner','reserved');",
+                assert_eq!(
+                    tx.execute(
+                        "UPDATE workspaces SET state='reserved'
+                         WHERE id='workspace' AND attempt_id='attempt' AND state='ready'
+                           AND repository_identity='server-boundary-project' AND path='/worktree'
+                           AND json_extract(policy_json,'$.workspace_mode')='isolated_worktree'
+                           AND json_extract(policy_json,'$.workspace_ownership')='owned_worktree'",
+                        [],
+                    )?,
+                    1
+                );
+                tx.execute(
+                    "INSERT INTO task_branch_owners VALUES(
+                       'attempt','task','workspace',NULL,'task','base','owner','reserved')",
+                    [],
                 )?;
                 crate::operations::target_admission::spawn(&tx, id, epoch).unwrap_err()
             } else {

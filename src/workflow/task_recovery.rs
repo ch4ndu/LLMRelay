@@ -1,6 +1,7 @@
 use super::{
-    bump_task, require_current_unfinished_attempt, require_quiescent_session_boundary, result,
-    UNCONFIRMED_GUIDANCE_STATES, UNRECORDED_LIVE_PROCESSES,
+    attempt_checkout_problem, bump_task, require_current_unfinished_attempt,
+    require_quiescent_session_boundary, result, UNCONFIRMED_GUIDANCE_STATES,
+    UNRECORDED_LIVE_PROCESSES,
 };
 use crate::domain::{
     OperationResult, RestartCandidateResult, StaleRestartCandidateCancellation,
@@ -112,16 +113,17 @@ pub(super) fn require_settled_for_exact_cancel(
     Ok(())
 }
 
-/// Why a failed step would fail again for a known, unchanged cause. A failed
-/// guidance delivery cannot succeed while the attempt's reviewed instruction
-/// files are still not ready, so that prerequisite blocks Retry in the
-/// projection, the handler and automatic release alike. Restoring or
-/// reauthorizing the files removes it; other causes stay retryable.
+/// Shared by the retry projection, the handler and automatic release.
 pub(crate) fn failed_step_prerequisite(
     connection: &Connection,
     attempt_id: &str,
     operation: Option<&str>,
 ) -> Option<String> {
+    match attempt_checkout_problem(connection, attempt_id) {
+        Ok(Some(reason)) => return Some(reason),
+        Err(error) => return Some(format!("{error:#}")),
+        Ok(None) => {}
+    }
     if operation != Some("guidance_delivery") {
         return None;
     }

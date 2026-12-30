@@ -156,6 +156,75 @@ pub fn create_detached_worktree(
 #[error("Another Git operation is active. The workspace has not started.")]
 pub(crate) struct BeforeAddBusy;
 
+// Resolve the existing prefix before creating any of the missing directories.
+pub(crate) fn isolated_path(project: &Path, target: &Path) -> Result<PathBuf> {
+    if !target.is_absolute()
+        || target
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || project.canonicalize()? != project
+    {
+        bail!("Check the physical project and workspace folders.")
+    }
+    let mut existing = target;
+    loop {
+        match existing.symlink_metadata() {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                existing = existing.parent().context("Missing workspace parent.")?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut physical = existing.canonicalize()?;
+    physical.extend(target.strip_prefix(existing)?.components());
+    if [target, physical.as_path()]
+        .into_iter()
+        .any(|path| path.starts_with(project) || project.starts_with(path))
+    {
+        bail!(
+            "Choose a workspace folder outside the project. Neither folder can contain the other."
+        )
+    }
+    Ok(physical)
+}
+
+pub(crate) fn require_isolated_worktree(project: &Path, root: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if isolated_path(project, root)? != root
+        || !root.join(".git").symlink_metadata()?.is_file()
+        || root.metadata()?.uid() != unsafe { libc::geteuid() }
+    {
+        bail!("The task needs its own linked worktree. Review the workspace.")
+    }
+    require_probe_storage(project)
+}
+
+// Attribute probes inside a linked worktree cannot infer the original project path.
+fn require_probe_storage(project: &Path) -> Result<()> {
+    if std::env::temp_dir().canonicalize()?.starts_with(project) {
+        bail!("Choose a temporary folder outside the project.")
+    }
+    Ok(())
+}
+
+pub(crate) fn linked_admin(root: &Path, common: &Path) -> Result<PathBuf> {
+    let pointer = root.join(".git");
+    let bytes = crate::delivery::regular(&pointer, 4096)?;
+    let target = std::str::from_utf8(&bytes)?
+        .trim_end()
+        .strip_prefix("gitdir: ")
+        .context("Cannot confirm checkout registration")?;
+    let admin = root.join(target).canonicalize()?;
+    if admin.parent() != Some(common.join("worktrees").as_path())
+        || crate::delivery::regular(&admin.join("gitdir"), 4096)?
+            != format!("{}\n", pointer.display()).as_bytes()
+    {
+        bail!("The task worktree registration changed. Review the workspace.")
+    }
+    Ok(admin)
+}
+
 pub(crate) fn create_worktree(
     repository: &RepositoryInfo,
     destination: &Path,
@@ -163,17 +232,37 @@ pub(crate) fn create_worktree(
     inspect_editor: bool,
 ) -> Result<()> {
     validate_git_path(destination)?;
+    let target = isolated_path(&repository.root, destination)?;
+    if isolated_path(&repository.common_directory, destination)? != target {
+        bail!("The workspace folder changed before creation.")
+    }
+    require_probe_storage(&repository.root)?;
+    let original = checkout_identity(repository)?;
     require_no_gitlinks(&repository.root, &[base])?;
     reservation::check_checkout(repository, base, &[], inspect_editor)?;
-    if destination.exists() {
+    if target.try_exists()? {
         bail!(
             "worktree destination already exists: {}",
             destination.display()
         )
     }
-    let parent = destination
+    let parent = target
         .parent()
         .context("worktree destination has no parent")?;
+    if destination.parent().is_some_and(|path| {
+        path.ends_with("artifacts/worktrees")
+            && (path.is_symlink() || repository.root.starts_with(parent))
+    }) {
+        bail!("Keep the project and the task worktrees folder separate.")
+    }
+    let source = inspect_for_registration(&repository.root)?;
+    if source.root != repository.root
+        || source.identity != repository.identity
+        || source.common_directory != repository.common_directory
+        || checkout_identity(&source)? != original
+    {
+        bail!("The project changed before workspace creation.")
+    }
     std::fs::create_dir_all(parent)?;
     resolve_commit(repository, base)?;
     let _write =
@@ -191,6 +280,12 @@ pub(crate) fn create_worktree(
                     error
                 }
             })?;
+    if checkout_identity(repository)? != original
+        || isolated_path(&repository.root, destination)? != target
+        || target.try_exists()?
+    {
+        bail!("The project or workspace folder changed before creation.")
+    }
     command(
         &repository.root,
         &[
@@ -199,25 +294,46 @@ pub(crate) fn create_worktree(
             "--detach",
             "--no-checkout",
             "--",
-            destination
+            target
                 .to_str()
                 .context("worktree destination must be UTF-8")?,
             base,
         ],
     )?;
     let created = inspect_for_registration(destination)?;
-    if created.identity != repository.identity || created.head != base || created.branch.is_some() {
+    require_isolated_worktree(&repository.root, &created.root)?;
+    if created.root != target
+        || created.identity != repository.identity
+        || created.head != base
+        || created.branch.is_some()
+    {
         bail!("created worktree identity/base does not match reservation")
     }
+    let identity = checkout_identity(&created)?;
+    let admin = linked_admin(&created.root, &created.common_directory)?;
+    let verify_roots = || -> Result<()> {
+        if destination.canonicalize()? != target
+            || checkout_identity(repository)? != original
+            || checkout_identity(&created)? != identity
+            || linked_admin(&created.root, &created.common_directory)? != admin
+        {
+            bail!("The project or workspace folder changed during checkout.")
+        }
+        Ok(())
+    };
     crate::service::ownership::remember_worktree(repository, destination);
     // Conditional Git configuration can change in a linked worktree. Verify it before
     // checkout and never force replacement of a file that appeared in the meantime.
     reservation::git_settings(&created)?;
+    verify_roots()?;
     command(&created.root, &["read-tree", base])?;
     reservation::require_safe_checkout(&created, base, &[])?;
+    verify_roots()?;
     command(&created.root, &["checkout-index", "--all", "-u"])?;
     let checked = inspect(destination)?;
-    if checked.identity != created.identity
+    verify_roots()?;
+    if checked.root != target
+        || checked.identity != created.identity
         || checked.head != base
         || checked.branch.is_some()
         || checked.dirty
@@ -267,9 +383,13 @@ pub(crate) fn policy_mode(policy: &serde_json::Value) -> Result<crate::domain::W
 }
 
 pub(crate) fn checkout_identity(repository: &RepositoryInfo) -> Result<serde_json::Value> {
+    checkout_identity_at(&repository.root, &repository.common_directory)
+}
+
+pub(crate) fn checkout_identity_at(root: &Path, common: &Path) -> Result<serde_json::Value> {
     use std::os::unix::fs::MetadataExt;
-    let root = repository.root.metadata()?;
-    let common = repository.common_directory.metadata()?;
+    let root = root.metadata()?;
+    let common = common.metadata()?;
     Ok(
         serde_json::json!({"root":{"device":root.dev(),"inode":root.ino()},"common":{"device":common.dev(),"inode":common.ino()}}),
     )
@@ -1069,6 +1189,11 @@ mod preparation_tests {
         let alias = root.join("alias");
         std::os::unix::fs::symlink(&checkout, &alias).unwrap();
         prepare(&repository, &alias, &repository.head, &policy).unwrap();
+        let nested = alias.join("artifacts/worktrees/task");
+        let error = create_detached_worktree(&repository, &nested, &repository.head).unwrap_err();
+        assert!(error.to_string().contains("outside the project"));
+        assert!(!checkout.join("artifacts").exists());
+        assert!(isolated_path(&repository.root, &root).is_err());
         std::fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&isolated, &alias).unwrap();
         assert_eq!(inspect(&alias).unwrap().identity, repository.identity);

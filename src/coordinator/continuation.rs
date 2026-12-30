@@ -296,8 +296,10 @@ fn finish_continue_with_restart_hold(
         tx.commit()?;
         return Ok(Some(ContinueRefusal::Ownership(disposition)));
     }
+    let retired = crate::workflow::checkout_authorization_problem(&tx, task)?.is_some();
     let restart = access.manual_restart_allowed(&tx)?;
-    let eligible = version == expected_version + 1
+    let eligible = !retired
+        && version == expected_version + 1
         && !archived
         && latest_attempt
         && match (&rework, &materialization) {
@@ -335,7 +337,11 @@ fn finish_continue_with_restart_hold(
                 && status == "needs_input"
                 && lifecycle == "in_progress"));
     if !eligible {
-        let reason = "Continue control is stale or no longer eligible for this attempt";
+        let reason = if retired {
+            crate::domain::ORIGINAL_FOLDER_RETIRED
+        } else {
+            "Continue control is stale or no longer eligible for this attempt"
+        };
         tx.execute(
             "UPDATE controls SET state='rejected',payload_json=json_set(payload_json,'$.reason',?1),updated_at=?2 WHERE id=?3",
             params![reason, now, id],

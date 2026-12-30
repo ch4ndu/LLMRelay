@@ -8,6 +8,7 @@ use crate::domain::{
 };
 use crate::operations::{Application, ReworkPreparation, ReworkSource};
 use crate::scheduler::run_controls::{checks_held, ChecksHeld};
+use crate::scheduler::ReworkAdmission;
 use crate::store::ProviderFailureHeld;
 use crate::workflow::task_access;
 use anyhow::{anyhow, bail, Context, Result};
@@ -972,15 +973,61 @@ pub(crate) fn read_only_decisions(
     bundles: &crate::provider_compatibility::BundleSet,
     read: DecisionRead,
 ) -> Result<Vec<DecisionExplanation>> {
+    let mut rework = ReworkAdmission::read_only(connection, bundles);
     let mut decisions = attempts_from_connection(connection, true)?
         .into_iter()
-        .map(|attempt| Ok(evaluate_attempt_for(connection, &attempt, read)?.explanation))
+        .map(|attempt| {
+            let decision = evaluate_attempt_for(connection, &attempt, read)?;
+            explain_rework_wait(&mut rework, &attempt, decision)
+        })
         .collect::<Result<Vec<_>>>()?;
-    decisions.extend(single_agent_decisions(connection, bundles, read)?);
+    decisions.extend(single_agent_decisions(
+        connection,
+        bundles,
+        read,
+        &mut rework,
+    )?);
     decisions.extend(crate::recovery::read_only_restart_decisions(
         connection, bundles,
     )?);
     Ok(decisions)
+}
+
+fn explain_rework_wait(
+    admission: &mut ReworkAdmission<'_>,
+    attempt: &Attempt,
+    decision: AttemptDecision,
+) -> Result<DecisionExplanation> {
+    if attempt.status != "materialization_pending"
+        || !matches!(
+            decision.explanation.reason_code.as_str(),
+            "workflow.rework_materialization_pending" | "workflow.single_agent.preparing_workspace"
+        )
+    {
+        return Ok(decision.explanation);
+    }
+    let Some(wait) = admission.wait(&attempt.id)? else {
+        return Ok(decision.explanation);
+    };
+    Ok(blocked_attempt_decision(
+        attempt,
+        &wait.code,
+        if wait.state == DecisionEvidenceState::Pending {
+            DecisionDisposition::Waiting
+        } else {
+            DecisionDisposition::Held
+        },
+        wait.state,
+        wait.owner,
+        wait.evidence,
+        wait.message,
+        Vec::new(),
+        decision.legacy,
+        AttemptDecisionFlow::Skip,
+        None,
+        decision.explanation.control_policy.allowed_controls,
+    )
+    .explanation)
 }
 
 /// The current decision of each Single agent run: the step the coordinator
@@ -990,6 +1037,7 @@ fn single_agent_decisions(
     connection: &Connection,
     bundles: &crate::provider_compatibility::BundleSet,
     read: DecisionRead,
+    rework: &mut ReworkAdmission<'_>,
 ) -> Result<Vec<DecisionExplanation>> {
     let attempts = {
         let mut statement = connection.prepare(
@@ -1035,7 +1083,7 @@ fn single_agent_decisions(
         )?;
         let mut decision = single_agent_decision(connection, bundles, &attempt, &controls, read)?;
         decision.explanation.control_policy.allowed_controls = controls;
-        decisions.push(decision.explanation);
+        decisions.push(explain_rework_wait(rework, &attempt, decision)?);
     }
     Ok(decisions)
 }
@@ -1136,6 +1184,13 @@ fn single_agent_decision(
             Vec::new(),
         )
     };
+    if attempt.status == "held"
+        && attempt.attention == "paused"
+        && human_action.is_none()
+        && crate::workflow::checkout_authorization_problem(connection, &attempt.task_id)?.is_some()
+    {
+        return Ok(retired_workspace_decision(attempt, Vec::new()));
+    }
     match attempt.status.as_str() {
         "running" if attempt.attention == "pause_requested" => {
             return Ok(waiting(
@@ -1221,6 +1276,10 @@ fn single_agent_decision(
         SingleAgentStep::ChecksHeld => held_check_decision(attempt, Vec::new()),
         SingleAgentStep::CompleteChecks => ready("coordinator.single_agent.checks_passed"),
         SingleAgentStep::SettleProbe => ready("coordinator.single_agent.settle_probe"),
+        SingleAgentStep::WorkspaceRetired if human_action == Some("accept_result") => {
+            waiting_on_person("workflow.single_agent.awaiting_decision", stage_reason)
+        }
+        SingleAgentStep::WorkspaceRetired => retired_workspace_decision(attempt, Vec::new()),
         SingleAgentStep::Hold { reason } => {
             waiting_on_person("workflow.single_agent.needs_person", Some(reason))
         }
@@ -1250,6 +1309,26 @@ fn single_agent_decision(
             _ => waiting_on_person("workflow.single_agent.awaiting_decision", stage_reason),
         },
     })
+}
+
+fn retired_workspace_decision(
+    attempt: &Attempt,
+    prerequisites: Vec<DecisionPrerequisite>,
+) -> AttemptDecision {
+    blocked_attempt_decision(
+        attempt,
+        "workflow.original_folder_retired",
+        DecisionDisposition::Held,
+        DecisionEvidenceState::Stale,
+        DecisionOwner::Human,
+        serde_json::json!({"task_id":attempt.task_id}),
+        Some(crate::domain::ORIGINAL_FOLDER_RETIRED.into()),
+        prerequisites,
+        serde_json::json!({"action":"held","for":"original_folder_retired","attempt_id":attempt.id}),
+        AttemptDecisionFlow::Skip,
+        None,
+        Vec::new(),
+    )
 }
 
 fn evaluate_attempt(connection: &Connection, attempt: &Attempt) -> Result<AttemptDecision> {
@@ -1350,6 +1429,11 @@ fn evaluate_attempt_owner(
             serde_json::json!({"action":"held","for":"review_budget_exhausted","attempt_id":attempt.id}),
             AttemptDecisionFlow::Skip, None, Vec::new(),
         ));
+    }
+    if attempt.attention == "paused"
+        && crate::workflow::checkout_authorization_problem(connection, &attempt.task_id)?.is_some()
+    {
+        return Ok(retired_workspace_decision(attempt, prerequisites));
     }
     if attempt.attention != "none" {
         let owner = if attempt.attention == "queued_capacity" {
@@ -1577,6 +1661,10 @@ fn evaluate_attempt_owner(
         read
     };
     if read.access_blocked(connection, &attempt.id)? {
+        if crate::workflow::checkout_authorization_problem(connection, &attempt.task_id)?.is_some()
+        {
+            return Ok(retired_workspace_decision(attempt, prerequisites));
+        }
         return Ok(blocked_attempt_decision(
             attempt, "workflow.task_access_stale", DecisionDisposition::Held,
             DecisionEvidenceState::Stale, DecisionOwner::Human, serde_json::json!({}),
@@ -5108,6 +5196,7 @@ enum SingleAgentStep {
         reason: String,
     },
     ReportedHold(WriterReport),
+    WorkspaceRetired,
     Wait,
 }
 
@@ -5183,6 +5272,9 @@ fn single_agent_step_for(
         return Ok(SingleAgentStep::Wait);
     }
     if read.access_blocked(connection, attempt_id)? {
+        if crate::workflow::attempt_checkout_problem(connection, attempt_id)?.is_some() {
+            return Ok(SingleAgentStep::WorkspaceRetired);
+        }
         // The pause control owns this attempt until the grant is resolved.
         return Ok(SingleAgentStep::Wait);
     }
@@ -5473,7 +5565,9 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
             )
         };
         match step {
-            SingleAgentStep::Wait | SingleAgentStep::ChecksHeld => continue,
+            SingleAgentStep::Wait
+            | SingleAgentStep::ChecksHeld
+            | SingleAgentStep::WorkspaceRetired => continue,
             SingleAgentStep::Dispatch => match app.dispatch_single_agent(&attempt_id) {
                 Ok(value) => return Ok(Some(value)),
                 Err(error) if gate::held(&error) => continue,
@@ -5840,9 +5934,17 @@ fn retry_one_rework(
         candidates.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut eligible = Vec::new();
-    for (candidate, repository) in candidates {
-        if !deferred_attempts.contains(&candidate) && !app.store.cleanup.removing(&repository)? {
-            eligible.push((candidate, repository));
+    if !candidates.is_empty() {
+        let mut connection = app.store.admission_connection()?;
+        let transaction = connection.transaction()?;
+        let mut admission = app.scheduler.rework_admission(&transaction);
+        for (candidate, repository) in candidates {
+            if !deferred_attempts.contains(&candidate)
+                && !app.store.cleanup.removing(&repository)?
+                && admission.wait(&candidate)?.is_none()
+            {
+                eligible.push((candidate, repository));
+            }
         }
     }
     let id = {
@@ -6941,6 +7043,7 @@ fn run_control(
                 |row| row.get(0),
             )?;
             let saved: serde_json::Value = serde_json::from_str(&saved)?;
+            crate::workflow::require_workspace_execution_supported(&tx, task)?;
             crate::checks::apply_retry(&tx, attempt, saved["prelaunch_run"].as_str())?;
             finish_control_in_transaction(
                 &tx,
@@ -9649,6 +9752,9 @@ fn finish_control_in_transaction(
         params![id, attempt],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    if status == "running" {
+        crate::workflow::require_workspace_execution_supported(tx, task)?;
+    }
     let failure_fence = crate::store::failure_stop_fence(tx, attempt)?;
     if matches!(kind.as_str(), "continue" | "run_next") && failure_fence.is_some() {
         crate::store::require_failure_stop_continuation_ready(tx, attempt)?;

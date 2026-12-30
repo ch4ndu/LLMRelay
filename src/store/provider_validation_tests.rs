@@ -503,6 +503,40 @@ fn agy_worker_preview_does_not_require_a_manager_or_writer_mapping() {
 }
 
 #[test]
+fn legacy_codex_preview_keeps_readers_and_holds_both_task_writers() {
+    let bundles = BundleSet::embedded();
+    let mut local = inspection(&bundles, Provider::Codex, Some("chatgpt:fixture"));
+    local.installation.as_mut().unwrap().executable.sha256 = Some("a".repeat(64));
+    let selection = select(Provider::Codex, "model-a");
+    let preview = provider_validation_preview_in(&bundles, &[selection], &[local]).unwrap();
+    let cli = &preview.installations[0];
+    let check = &preview.checks[0];
+    assert!(cli.ready && cli.trip_unavailable_reason.is_none());
+    assert!(check.trip_profile_issue.is_none());
+    assert!(trip_role(check, RoleKind::Manager).manager_terminal_supported);
+    assert!(trip_role(check, RoleKind::Explorer).issue.is_none());
+    let implementer = trip_role(check, RoleKind::Implementer);
+    assert!(!implementer.task_access && !cli.writer_task_access);
+    for issue in [&implementer.issue, &cli.writer_unavailable_reason] {
+        let reason = issue.as_deref().unwrap();
+        assert!(
+            reason.contains("Approved commands") && reason.contains("can leave the task folder")
+        );
+        assert!(reason.contains("qualified structured Codex") && reason.contains("macOS"));
+        assert!(reason.contains("gpt-6.3-astra at Medium or High"));
+    }
+    assert!(cli
+        .first_use_mapping_scopes
+        .iter()
+        .any(|scope| scope == "trip:explorer"));
+    assert!(!cli
+        .first_use_mapping_scopes
+        .iter()
+        .any(|scope| matches!(scope.as_str(), "writer" | "trip:implementer")));
+    assert_eq!(preview.model_calls_required, 0);
+}
+
+#[test]
 fn structured_writer_preview_separates_version_account_and_profile() {
     let bundles = BundleSet::embedded();
     let mut local = inspection(&bundles, Provider::Codex, Some("chatgpt:fixture"));
@@ -592,7 +626,7 @@ fn structured_writer_preview_separates_version_account_and_profile() {
     assert!(signed_in.installations[0].writer_task_access);
     assert_eq!(
         signed_in.installations[0].writer_supported_versions,
-        versions
+        versions[1..]
     );
     assert_eq!(
         signed_in.installations[0].trip_requires_worktree,
@@ -720,6 +754,7 @@ fn codex_trip_preview_checks_package_helpers_without_a_writer_mapping() -> Resul
         .is_some());
     let check = &complete.checks[0];
     assert!(trip_role(check, RoleKind::Manager).issue.is_some());
+    assert!(trip_role(check, RoleKind::Implementer).issue.is_none());
     let explorer = trip_role(check, RoleKind::Explorer);
     assert!(explorer.issue.is_none() && explorer.task_access && explorer.requires_worktree);
     assert!(!explorer.manager_terminal_supported);

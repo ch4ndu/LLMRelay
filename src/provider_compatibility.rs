@@ -1552,6 +1552,35 @@ mod tests {
         let version = "codex-cli 0.177.4";
         let release = BundleSet::embedded();
         let fixture = BundleSet::provisional_native_fixture(version).unwrap();
+        let provider = Provider::Codex;
+        let legacy = crate::providers::codex::EXACT_CODEX_VERSION;
+        assert!(release
+            .writer_supported_versions(provider)
+            .iter()
+            .any(|v| v == legacy));
+        let unknown = release
+            .resolve_policy(
+                provider,
+                "codex-cli 0.178.0-beta.1",
+                PolicyMode::SingleAgentWriter,
+            )
+            .unwrap_err();
+        let advice = &unknown.explanation().message;
+        assert!(advice.contains(version) && !advice.contains(legacy));
+        assert!(fixture.task_writer_versions(provider).is_empty());
+        let mapped = "codex-cli 0.179.0";
+        let catalog = release
+            .clone()
+            .with_catalog(crate::catalog::Catalog::for_tests(
+                provider,
+                mapped,
+                crate::providers::codex::CATALOG_BRIDGE_VERSION,
+                "writer",
+            ));
+        assert!(catalog
+            .task_writer_versions(provider)
+            .iter()
+            .any(|v| v == mapped));
         let writer = |bundles: &BundleSet| {
             bundles.resolve_policy(Provider::Codex, version, PolicyMode::SingleAgentWriter)
         };

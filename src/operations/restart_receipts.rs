@@ -68,12 +68,24 @@ fn valid_restart_id(value: &serde_json::Value) -> bool {
         .is_some_and(|id| !id.trim().is_empty() && id.len() <= 512 && !id.contains('\0'))
 }
 
+pub(super) fn restart_access_gate(
+    db: &rusqlite::Connection,
+    facts: &crate::recovery::RestartSessionFacts,
+    background: bool,
+) -> Result<Option<crate::recovery::RestartGate>> {
+    if !crate::store::session_workspace_supported(db, &facts.session_id)? {
+        return Ok(Some(crate::recovery::RestartGate::OriginalFolderRetired));
+    }
+    Ok(facts.task_access_gate(background))
+}
+
 // The same refusal blocks direct admission but omits a member of an existing queue.
 fn restart_admission_refusal(code: &str) -> bool {
     use crate::recovery::RestartGate;
 
     let gates = [
         RestartGate::FreshOnlyRole,
+        RestartGate::OriginalFolderRetired,
         RestartGate::ReplacementLimitReached,
         RestartGate::NativeBindingUnavailable,
         RestartGate::NativeHistoryMissing,

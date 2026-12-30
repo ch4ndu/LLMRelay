@@ -1544,6 +1544,8 @@ private struct TaskNotes: View {
         if !preparation["hold_reason"].isNull { noteText(preparation["hold_reason"].text) }
         if retired {
             Text("This older workflow or automatic run can’t take new notes. You can still review saved notes and task history.")
+        } else if task.mainCheckout && !attempt.isNull {
+            Text(retiredCheckoutNotice)
         } else if task["archived"].flag || !notes["preview_user_text"].digest {
             Text(task["archived"].flag ? "Archived tasks can’t take new notes. Review the saved versions below."
                  : "A note preview is unavailable. Open the task and check its current status.")

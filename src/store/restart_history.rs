@@ -1,6 +1,7 @@
 use super::{
-    cleanup_member_evidence, hold_uncertain_validation_session_in, session_owner_in, PriorCapture,
-    RestartAdmissionBinding, ResumeConflict, ResumeHold, ResumeRefusal, Store,
+    cleanup_member_evidence, hold_uncertain_validation_session_in, require_session_worktree,
+    session_owner_in, PriorCapture, RestartAdmissionBinding, ResumeConflict, ResumeHold,
+    ResumeRefusal, Store,
 };
 use crate::domain::{RestartCandidateResult, SessionOwner};
 use anyhow::{anyhow, bail, Context, Result};
@@ -630,15 +631,22 @@ pub(crate) fn require_restart_role_authority(
     attempt: &str,
     generation: &str,
 ) -> Result<()> {
-    let explorer: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM role_generations WHERE id=?1 AND role='explorer')",
-        [generation],
-        |row| row.get(0),
-    )?;
+    let (explorer, session): (bool, String) = db
+        .query_row(
+            "SELECT g.role='explorer',s.id FROM role_generations g
+         JOIN sessions s ON s.role_generation_id=g.id
+         JOIN restart_candidates c ON c.session_id=s.id AND c.attempt_id=g.attempt_id
+         JOIN attempts a ON a.id=c.attempt_id AND a.task_id=c.task_id
+         WHERE g.id=?1 AND g.attempt_id=?2 GROUP BY g.id HAVING count(*)=1",
+            params![generation, attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .context("The restart candidate changed. Refresh the task.")?;
     if explorer {
         require_explorer_resume(db, attempt, generation)?;
     }
-    Ok(())
+    require_session_worktree(db, &session)
 }
 
 pub(super) fn require_explorer_resume(

@@ -1,5 +1,5 @@
-use super::{result, task_access, task_execution_retirement_problem, task_workspace_mode};
-use crate::domain::{OperationResult, WorkspaceMode};
+use super::{result, task_access, task_execution_retirement_problem};
+use crate::domain::OperationResult;
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
@@ -33,6 +33,7 @@ pub(crate) fn require_editable(db: &Connection, task: &str) -> Result<()> {
 // A missing plan would make prepare_queue create a new review without
 // validating the one bound to the link.
 pub(super) fn require_queue(db: &Connection, task: &str) -> Result<()> {
+    super::require_workspace_execution_supported(db, task)?;
     if !held_draft(db, task)? {
         return Ok(());
     }
@@ -234,9 +235,7 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn current(&self, db: &Connection, task: &str, version: i64) -> Result<bool> {
-        if self.version != version
-            || task_workspace_mode(db, task)? != WorkspaceMode::IsolatedWorktree
-        {
+        if self.version != version || super::uses_original_folder(db, task)? {
             return Ok(false);
         }
         let (available, unreserved): (bool, bool) = db.query_row(

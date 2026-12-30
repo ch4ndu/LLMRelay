@@ -2523,6 +2523,7 @@ private struct SessionFailures: View {
         let failure = session["native_turn"]["failure"]
         let stop = session["failed_session_stop"]
         let pause = session["failure_stop_pause"]
+        let canContinue = agent.task.isolatedTask && !agent.task["workflow"]["checkout_authorized"].flag
         if !failure.isNull {
             remedy(failure["kind"])
             Text("Check the saved output and any changes before continuing. Nothing was retried here.")
@@ -2538,9 +2539,12 @@ private struct SessionFailures: View {
             }
         }
         if !pause.isNull {
-            Text(pause["state"] == "finished"
-                 ? "The failed session stopped. Review Continue or Run next in Needs you. Provider holds still apply."
-                 : "Task advancement is paused while the service checks the stop. Open Needs you for recovery.")
+            if pause["state"] == "finished" {
+                Text(canContinue ? "The failed session stopped. Review Continue or Run next in Needs you. Provider holds still apply."
+                     : "The failed session stopped. You can review its saved output.")
+            } else {
+                Text("Task advancement is paused while the service checks the stop. Open Needs you for recovery.")
+            }
         }
         if !agent.isSetup && agent.currentTask && session["status"] == "running" && stop.identifiesRun(session)
             && stop["expected_task_version"] == agent.task["version"] && !stop["process_identity"].isNull
@@ -2574,12 +2578,17 @@ private struct SessionFailures: View {
                 if hold.containsText("expires_at") {
                     Text(verbatim: "Argus Prime will wait until \(hold["expires_at"].localTime). Your provider may reset earlier or later.")
                 }
-                Text("Check your provider’s limit first. Lifting this app hold won’t reset your quota. Approved work may continue and use credits.")
-                if session.stopped && hold.identifiesRun(session) && hold.containsText("id")
-                    && hold["task_version"].revisionValid && (agent.task.isNull || hold["task_version"] == agent.task["version"]) {
-                    Button("Lift Argus Prime hold…") { release(hold) }.desktopAction(.secondary)
+                if canContinue || agent.isSetup {
+                    Text("Check your provider’s limit first. Lifting this app hold won’t reset your quota. Approved work may continue and use credits.")
+                    if canRelease(hold) {
+                        Button("Lift Argus Prime hold…") { release(hold) }.desktopAction(.secondary)
+                    } else if agent.isSetup {
+                        Text("Wait for the session to stop and choose Check again. The hold must still match the current project setup.")
+                    } else {
+                        Text("Wait for the session to stop and choose Check again. The hold must still match this task.")
+                    }
                 } else {
-                    Text("Wait for the session to stop and choose Check again. The hold must still match this task.")
+                    Text(retiredCheckoutNotice)
                 }
                 StudioDisclosure("Hold details") {
                     Text(verbatim: "\(hold.id) · \(hold["created_at"].localTime) · \(hold["attribution"].label)\n\(hold["source"].label) \(hold["failure_hook_event_id"].text)\(hold["history_observation_id"].text)")
@@ -2611,11 +2620,20 @@ private struct SessionFailures: View {
         }
     }
 
+    private func canRelease(_ hold: J) -> Bool {
+        session.stopped && hold.identifiesRun(session) && hold.containsText("id") && hold["task_version"].revisionValid
+            && (agent.isSetup || hold["task_version"] == agent.task["version"])
+            && scope.state.permitsHoldRelease(releaseCommand(hold))
+    }
+
+    private func releaseCommand(_ hold: J) -> J {
+        ["kind": "release_provider_failure_hold", "task_id": hold["task_id"],
+         "attempt_id": hold["attempt_id"], "session_id": hold["session_id"],
+         "hold_id": hold["id"], "expected_task_version": hold["task_version"]]
+    }
+
     private func release(_ hold: J) {
-        let command: J = ["kind": "release_provider_failure_hold", "task_id": hold["task_id"],
-                          "attempt_id": hold["attempt_id"], "session_id": hold["session_id"],
-                          "hold_id": hold["id"], "expected_task_version": hold["task_version"]]
-        scope.command(command, "Lift Argus Prime hold", "Remove this hold in Argus Prime only. Your provider’s limit won’t change. Approved work may continue and use credits.\n\(agent.details)\nHold \(hold.id)",
+        scope.command(releaseCommand(hold), "Lift Argus Prime hold", "Remove this hold in Argus Prime only. Your provider’s limit won’t change. Approved work may continue and use credits.\n\(agent.details)\nHold \(hold.id)",
                       entity: "provider_failure_hold", id: hold.id) { result in
             let version = result["version"]
             guard result["state"] == "released" ? version.isNext(after: hold["task_version"]) : version == hold["task_version"]
@@ -2675,7 +2693,8 @@ private struct SessionContinuation: View {
         let binding = action["binding"]
         guard action["enabled"].flag, action["owner"] == "human", binding.belongsTo(session),
               session.containsText("transcript_epoch"), session["role"] != "final_verifier",
-              agent.currentTask, !agent.isSetup else { return nil }
+              agent.currentTask, !agent.isSetup, task.isolatedTask, !task["workflow"]["checkout_authorized"].flag
+        else { return nil }
         switch (action["kind"].text, action["operation"].text) {
         case ("exact_resume", "restart_resume"):
             guard agent.currentTask, binding["expected_task_version"] == task["version"],
@@ -2737,7 +2756,8 @@ private struct SessionContinuation: View {
         let workflow = task["workflow"]
         let run = workflow["run"]
         let resume = run["resume"]
-        if resume["session_id"] == session["id"] && run["attempt_id"] == session["attempt_id"] {
+        if task.isolatedTask && !workflow["checkout_authorized"].flag
+            && resume["session_id"] == session["id"] && run["attempt_id"] == session["attempt_id"] {
             if session["role"] == "single_agent" && session.stopped && session["generation_status"] == "exited"
                 && session.containsText("native_session_id", "transcript_epoch") && resume["resume_count"] == session["resume_count"]
                 && resume.epoch == session.epoch && resume["available"].flag && run["available_actions"].items.contains("resume_run")
@@ -3163,6 +3183,12 @@ struct PermissionCard: View {
             && (scope.sessionID.isEmpty || scope.sessionID == session.id)
             && scope.includes(project: project.id, task: request["task_id"].text)
     }
+    private var workspaceAllowsApproval: Bool {
+        let ownerID = agent.ownerTaskID
+        if ownerID.isEmpty { return agent.isSetup }
+        let owner = scope.state.row("tasks", ownerID)
+        return owner.isolatedTask && !owner["workflow"]["checkout_authorized"].flag
+    }
     private var scopes: [String] {
         guard !agent.isSetup else { return [] }
         return ["session", "project"].filter { key in
@@ -3206,7 +3232,7 @@ struct PermissionCard: View {
             Text(verbatim: subject).font(.headline).accessibilityAddTraits(.isHeader)
             if request["actionable"].flag {
                 StudioBadge("Command permission", .pending)
-                Text("Allow this command?").font(.title3.bold())
+                Text(workspaceAllowsApproval ? "Allow this command?" : "Review this command").font(.title3.bold())
                 if request["deadline_at"].timestampDate != nil {
                     Text(verbatim: "Answer by " + request["deadline_at"].localTime).font(.callout)
                 }
@@ -3343,14 +3369,17 @@ struct PermissionCard: View {
     }
 
     @ViewBuilder private var decisions: some View {
+        let canApprove = workspaceAllowsApproval
         let reviewable = permissionCommand(request) != nil && !sensitive
-        Text("Allow once permits this command one time. Deny refuses it. Continuing may use credits.")
+        Text(canApprove ? "Allow once permits this command one time. Deny refuses it. Continuing may use credits." : retiredCheckoutNotice)
         if !request["native_correlation_available"].flag {
             Text("Argus Prime can’t confirm an answer given in the terminal. If you already answered, check the result before deciding here.")
         }
         HStack {
-            Button("Allow once…") { decide("approve_once", "Allow once") }
-                .desktopAction(.primary).disabled(!reviewable)
+            if canApprove {
+                Button("Allow once…") { decide("approve_once", "Allow once") }
+                    .desktopAction(.primary).disabled(!reviewable)
+            }
             Button("Deny…") { decide("deny", "Deny") }.desktopAction(.secondary)
             DesktopHelp("Command permission", "Review the command and all targets. A working folder doesn’t limit every effect. The provider can still refuse a command. This decision doesn’t approve a plan or accept changes.")
             if let openedSession {
@@ -3364,8 +3393,8 @@ struct PermissionCard: View {
         }
         if reviewable && !scopes.isEmpty {
             Divider()
-            StudioDisclosure("Allow matching commands in future…", isExpanded: $showingRule) {
-                rulePreview
+            StudioDisclosure(canApprove ? "Allow matching commands in future…" : "Review matching commands", isExpanded: $showingRule) {
+                rulePreview(canApprove: canApprove)
             }
         } else if reviewable && !agent.isSetup {
             Text("No lasting permission is available for this command.").foregroundColor(studio.muted)
@@ -3377,10 +3406,12 @@ struct PermissionCard: View {
         }
     }
 
-    private var rulePreview: some View {
+    private func rulePreview(canApprove: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("A rule allows this command now and future matches without asking again. The executable can change. All arguments, flags and targets can change, including files outside this folder.")
-            Picker("Allow for", selection: $lifetime) {
+            if canApprove {
+                Text("A rule allows this command now and future matches without asking again. The executable can change. All arguments, flags and targets can change, including files outside this folder.")
+            }
+            Picker(canApprove ? "Allow for" : "Review scope", selection: $lifetime) {
                 Text("Choose a scope").tag("")
                 ForEach(scopes, id: \.self) { key in
                     Text(key == "project" ? "This project" : "This session").tag(key)
@@ -3405,9 +3436,11 @@ struct PermissionCard: View {
                         showingRule = false
                     }.desktopAction(.secondary)
                     Spacer()
-                    Button(lifetime == "project" ? "Allow now and save project rule…" : "Allow now and save session rule…") {
-                        decide("always_approve", lifetime == "project" ? "Allow and save project rule" : "Allow and save session rule")
-                    }.desktopAction(.secondary)
+                    if canApprove {
+                        Button(lifetime == "project" ? "Allow now and save project rule…" : "Allow now and save session rule…") {
+                            decide("always_approve", lifetime == "project" ? "Allow and save project rule" : "Allow and save session rule")
+                        }.desktopAction(.secondary)
+                    }
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
@@ -3428,7 +3461,8 @@ struct PermissionCard: View {
     }
 
     private func decide(_ decision: String, _ title: String) {
-        guard eligible, unexpired, decision == "deny" || (permissionCommand(request) != nil && !sensitive) else { return }
+        guard eligible, unexpired,
+              decision == "deny" || (workspaceAllowsApproval && permissionCommand(request) != nil && !sensitive) else { return }
         var input: J = ["kind": "decide_permission", "request_id": request["id"], "expected_revision": request["revision"],
                         "decision": .string(decision), "reason": ""]
         // The shared confirmation is journaled. Keep raw commands and provider input in the on-screen preview.
@@ -3531,6 +3565,9 @@ private struct ServiceCheckPermission: View {
     private var preview: J { authorization["family_preview"] }
     private var project: J { scope.state["projects"].items.first { $0["id"] == task["project_id"] } ?? .null }
     private var sensitive: Bool { sensitivePermissionText(permissionFields(check["command"])) }
+    private var workspaceAllowsApproval: Bool {
+        check["attempt_id"].present && task.isolatedTask && !task["workflow"]["checkout_authorized"].flag
+    }
     private var revocation: String {
         "In Sessions, clear any filters with All sessions. Open Needs you → Service checks. Choose Revoke service-check rule on a matching check."
     }
@@ -3575,20 +3612,29 @@ private struct ServiceCheckPermission: View {
                 }
             }
             if bound && authorization["action_state"] == "actionable" && authorization["state"] == "pending" {
-                Text("Allow one check lets Argus Prime run this command once on this version. Deny blocks this check. Neither grants agent access.")
+                let canApprove = workspaceAllowsApproval
+                Text(canApprove
+                     ? "Allow one check lets Argus Prime run this command once on this version. Deny blocks this check. Neither grants agent access."
+                     : retiredCheckoutNotice)
                 HStack {
-                    Button("Allow one check…") { decide("approved", "once", "Allow one check") }
-                        .desktopAction(.primary).disabled(authorization["authorized"].flag || sensitive)
+                    if canApprove {
+                        Button("Allow one check…") { decide("approved", "once", "Allow one check") }
+                            .desktopAction(.primary).disabled(authorization["authorized"].flag || sensitive)
+                    }
                     Button("Deny check…") { decide("denied", "once", "Deny check") }
                         .desktopAction(.secondary)
                 }
                 if reusable && !sensitive {
-                    StudioDisclosure("Allow future checks in this project…", isExpanded: $previewing) {
-                        Text("This covers future selected checks using this executable until revoked. Arguments and targets can change.")
+                    StudioDisclosure(canApprove ? "Allow future checks in this project…" : "Review check rule", isExpanded: $previewing) {
+                        if canApprove {
+                            Text("This covers future selected checks using this executable until revoked. Arguments and targets can change.")
+                        }
                         Text(verbatim: permissionBoundary(preview)).textSelection(.enabled)
                         Text(verbatim: revocation)
-                        Button("Allow now and save project check rule…") { decide("approved", "family", "Allow and save project check rule") }
-                            .desktopAction(.secondary)
+                        if canApprove {
+                            Button("Allow now and save project check rule…") { decide("approved", "family", "Allow and save project check rule") }
+                                .desktopAction(.secondary)
+                        }
                     }
                 }
             } else if authorization["action_state"] == "actionable" && authorization["state"] == "pending" {
@@ -3608,7 +3654,7 @@ private struct ServiceCheckPermission: View {
 
     private func decide(_ decision: String, _ lifetime: String, _ title: String) {
         guard bound, authorization["action_state"] == "actionable", authorization["state"] == "pending",
-              decision == "denied" || (!sensitive && !authorization["authorized"].flag),
+              decision == "denied" || (workspaceAllowsApproval && !sensitive && !authorization["authorized"].flag),
               lifetime == "once" || (reusable && previewing) else { return }
         let input: J = ["kind": "trip", "action": "authorize_check", "attempt_id": check["attempt_id"],
                         "check_id": check["check_id"], "selected_revision": check["selected_revision"],

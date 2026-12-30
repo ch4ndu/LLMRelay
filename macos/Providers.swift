@@ -257,7 +257,7 @@ func writerProbeTask(_ state: J, project: J, admission: J, writer: J, config: J)
           task["project_id"].text == project.id else { return .null }
     let selection = task["workflow"], run = selection["run"]
     guard selection["family"] == "single_agent", selection["preset"] == "single_agent",
-          selection["workspace_mode"] == "isolated_worktree",
+          task.isolatedTask,
           selection["profile_revision_id"].text == writer.id, selection["execution_config_revision_id"].text == config.id,
           run.isNull || (run["probe_admission_id"].text == admission.id &&
               run["profile_revision_id"].text == writer.id && run["execution_config_revision_id"].text == config.id)
@@ -774,7 +774,7 @@ private struct ProviderInspection: View {
             }.desktopAction(.primary).disabled(model.readOnly || inspections.checking.count == providerIDs.count)
         }
         facts("Single agent uses one writer. TRIP uses a Manager and a team. Project setup checks the exact model, effort and permissions for each role.")
-        facts("Eligible roles can start in a separate workspace from a saved commit without a paid test. Original folder uses your working files and requires separate verification. Starting a task or approving a live test can use provider credits.")
+        facts("Eligible roles can start in a separate workspace from a saved commit without a paid test. Starting a task or approving a live test can use provider credits.")
         ForEach(providerIDs, id: \.self) { provider in
             ProviderRow(model: model, provider: provider)
         }
@@ -838,15 +838,16 @@ func inspectSelection(_ selection: J, model: DesktopModel) async throws -> (J, J
 
 @MainActor
 func inspectWriterProbe(_ profile: J, model: DesktopModel, fullAccess: Bool, main: Bool = false) async throws -> WriterInspection {
+    guard !main else { return ("", "", retiredCheckoutNotice) }
     let (installation, check) = try await inspectSelection(profile, model: model)
-    return try await writerInspection(installation, check: check, model: model, fullAccess: fullAccess, main: main)
+    return try await writerInspection(installation, check: check, model: model, fullAccess: fullAccess)
 }
 
 @MainActor
-func writerInspection(_ installation: J, check: J, model: DesktopModel, fullAccess: Bool, main: Bool) async throws -> WriterInspection {
+func writerInspection(_ installation: J, check: J, model: DesktopModel, fullAccess: Bool) async throws -> WriterInspection {
     let version = installation["executable_version"].text
     let key = installation["writer_installation_key"].text
-    let issue = try main ? mainCheckoutIssue(installation, check: check, single: true) : writerProbeIssue(installation, check: check)
+    let issue = try writerProbeIssue(installation, check: check)
     if let issue { return (version, key, issue) }
     if fullAccess, let issue = taskAccessProfileIssue(installation, single: true) { return (version, key, issue) }
     return (version, key, try await checkAgySignIn(installation, model: model))
@@ -877,7 +878,7 @@ func preflightTripProbe(_ probe: TripSessionProbe?, model: DesktopModel, submit:
         model.showError("Couldn’t confirm the session’s role, folder or access. Refresh and review the task.")
         return
     }
-    let project = model.projectID, revision = model.state["revision"], identity = model.identity, page = model.page
+    let origin = model.binding, identity = model.identity
     Task {
         do {
             let local = try await RuntimeInspection.inspect([probe.profile], model: model)
@@ -885,8 +886,7 @@ func preflightTripProbe(_ probe: TripSessionProbe?, model: DesktopModel, submit:
                 model.showError(probe.role.roleTitle + " · " + reason)
                 return
             }
-            guard project == model.projectID, revision == model.state["revision"],
-                  identity == model.identity, page == model.page else { throw DesktopError.stale }
+            guard origin == model.binding, identity == model.identity else { throw DesktopError.stale }
             submit()
         } catch is CancellationError {
             return
@@ -898,6 +898,12 @@ func preflightTripProbe(_ probe: TripSessionProbe?, model: DesktopModel, submit:
 
 @MainActor
 func preflightTripResume(_ profile: J, model: DesktopModel, expectedVersion: String, submit: @escaping (String) -> Void) {
+    let session = model.state.row("active_sessions", model.sessionID)
+    let task = model.taskID.isEmpty ? model.state.row("tasks", session["task_id"].text) : model.task
+    guard task.isolatedTask else {
+        model.showError(task.mainCheckout ? retiredCheckoutNotice : DesktopError.stale.localizedDescription)
+        return
+    }
     guard !expectedVersion.isEmpty else {
         preflightTripProbe(TripSessionProbe(unversionedLaunch: profile), model: model) { submit("") }
         return
@@ -928,21 +934,6 @@ func tripVersionIssue(_ installation: J, expectedVersion: String) -> String? {
         return "Prepared with \(expectedVersion). The service now sees \(version). Return to Project setup and check the team again."
     }
     return nil
-}
-
-func mainCheckoutIssue(_ installation: J, check: J, single: Bool) throws -> String? {
-    let mode = single ? "writer" : "trip"
-    if let issue = try versionIssue(installation, mode: mode) { return issue }
-    if installation[mode + "_requires_worktree"].flag {
-        return separateWorkspaceIssue(installation, single: single)
-    }
-    return try profileIssue(installation, check: check, mode: mode)
-}
-
-func separateWorkspaceIssue(_ installation: J, single: Bool) -> String {
-    let provider = providerName(installation["provider"].text)
-    let feature = single ? "Single agent" : "TRIP"
-    return "Argus Prime can’t verify original folder access for \(provider) \(installation["executable_version"].text) in \(feature). Choose a different agent or Separate workspace."
 }
 
 private func versionIssue(_ installation: J, mode: String) throws -> String? {
@@ -1110,7 +1101,7 @@ private extension ProviderObservation {
     func modeStatus(_ mode: String, choice: ModelChoice) -> String {
         if let issue = modeIssue(mode, choice: choice) { return issue }
         let support = checkedLocally(mode) ? "Checked on this Mac" : "Listed version"
-        return support + (installation[mode + "_requires_worktree"].flag ? " · Separate workspace only" : " · Original folder needs separate verification")
+        return support + " · Separate workspace"
     }
 
     @ViewBuilder func modeDetails(_ choice: ModelChoice) -> some View {

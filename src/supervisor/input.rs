@@ -587,7 +587,14 @@ impl Supervisor {
             .lock()
             .map_err(|_| anyhow!("AGY turn state poisoned"))?;
         if let Some(turn) = agy.as_mut().filter(|turn| !turn.submitted) {
+            let folders = self.task_git_denials(
+                &binding.session_id,
+                &binding.transcript_epoch,
+                &handle.owner,
+                None,
+            );
             self.check_spawn_target(&binding.session_id, &binding.transcript_epoch, None)?;
+            folders?;
             // A failed or partial PTY write is ambiguous. Never replay the marker.
             turn.submitted = true;
             let mut input = handle

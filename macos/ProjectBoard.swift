@@ -66,11 +66,10 @@ struct ProjectQueue {
         self.tickets = tickets
         waiting = tickets.filter { $0.task["lifecycle"] == "ready" }
         underway = tickets.filter { $0.column == .progress || $0.column == .review }
-        let active = underway.filter { !$0.parked && !$0.task["active_attempt"].id.isEmpty }
-        // An original-folder task also waits for an earlier parallel workspace
-        // that is still running or under review after the first task finishes.
-        let originalWaiting = waiting.contains { $0.originalFolder }
-        occupying = active.first(where: { $0.originalFolder }) ?? (originalWaiting ? active.first : nil)
+        occupying = underway.first {
+            $0.task.isolatedTask && !$0.task["workflow"]["allow_parallel"].flag &&
+                !$0.parked && !$0.task["active_attempt"].id.isEmpty
+        }
     }
 
     var summary: String {
@@ -83,14 +82,16 @@ struct ProjectQueue {
     }
 
     func earlierTask(for ticket: WorkspaceTicket, decisions: [J]) -> WorkspaceTicket? {
-        guard ticket.originalFolder, ticket.task["lifecycle"] == "ready" else { return nil }
+        guard ticket.task.isolatedTask, ticket.task["lifecycle"] == "ready" else { return nil }
         let decision = TicketQueueState(task: ticket.task, project: ticket.project, decisions: decisions).decision
         let blocker = decision["primary_blocker"]
         let id = blocker["evidence"]["task_id"].text
-        guard decision["reason_code"] == "scheduler.original_queue_wait",
+        guard decision["reason_code"].oneOf("scheduler.repository_claim_active", "scheduler.original_queue_wait"),
               blocker["code"] == decision["reason_code"], !id.isEmpty, id != ticket.id else { return nil }
-        // A task that needs a folder recheck can still hold its place in this queue.
-        return tickets.first { $0.id == id && $0.project.id == ticket.project.id && $0.originalFolder && $0.column == .todo }
+        return tickets.first {
+            $0.id == id && $0.project.id == ticket.project.id && $0.task["lifecycle"] == "ready" &&
+                $0.task.isolatedTask && !$0.task["workflow"]["allow_parallel"].flag
+        }
     }
 }
 
@@ -132,7 +133,6 @@ struct ProjectBoard: View {
         let tickets = all.filter { matches($0, query: query) }
         let notices = model.workspaceIndex.notices.filter { $0["target"]["project_id"].text == project.id }
         let reviews = tickets.filter { $0.column == .review }
-        let original = all.contains { $0.originalFolder && $0.column == .todo }
         return VStack(alignment: .leading, spacing: studio.gap) {
             header(queue, canAddTask: canAddTask)
             if activeProject && !canAddTask && !all.isEmpty {
@@ -145,7 +145,7 @@ struct ProjectBoard: View {
                     }
                 }.frame(maxHeight: 116)
             } else if let review = model.folderReview, review.key == TicketFolderReview.binding(project, model.identity),
-                      let issue = review.change(in: project, isolated: !original) {
+                      let issue = review.change(in: project, isolated: true) {
                 HStack {
                     Label(issue, systemImage: "exclamationmark.triangle").foregroundColor(studio.colors.warning)
                     Spacer()
@@ -155,7 +155,7 @@ struct ProjectBoard: View {
             } else if let review = reviews.first {
                 reviewBanner(review, count: reviews.count)
             } else if let occupant = queue.occupying {
-                queueBanner(queue, occupant: occupant)
+                queueBanner(occupant: occupant)
             }
             if all.isEmpty && !activeProject {
                 VStack(alignment: .leading, spacing: studio.gap) {
@@ -330,7 +330,7 @@ struct ProjectBoard: View {
             .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(searching ? studio.colors.accent : studio.border))
     }
 
-    private func queueBanner(_ queue: ProjectQueue, occupant: WorkspaceTicket) -> some View {
+    private func queueBanner(occupant: WorkspaceTicket) -> some View {
         let revision = revision
         return HStack(spacing: studio.gap) {
             Image(systemName: "square.stack.3d.up").font(.title2).foregroundColor(.accentColor)
@@ -338,15 +338,8 @@ struct ProjectBoard: View {
                 Text(verbatim: occupant.task["title"].text).fontWeight(.semibold).lineLimit(1)
                 Text(verbatim: occupant.workflow + " · " + occupant.location + " · " + occupant.task.prioritySummary)
                     .font(studio.secondary).foregroundColor(studio.muted)
-                if let next = queue.waiting.first(where: { $0.originalFolder }) {
-                    let first = queue.earlierTask(for: next, decisions: model.state["decisions"].items) ?? next
-                    Text(verbatim: project["queue_paused"].flag ? "Original folder tasks need Automatic starts." :
-                         (model.state.taskWait(next.task) ?? "Waiting for the project to be idle · " + first.task["title"].text))
-                        .font(studio.secondary).foregroundColor(studio.muted)
-                } else {
-                    Text("Other tasks in this folder will wait until this one finishes.")
-                        .font(studio.secondary).foregroundColor(studio.muted)
-                }
+                Text("Run alone · Other tasks in this repository wait until this task releases its place.")
+                    .font(studio.secondary).foregroundColor(studio.muted)
             }
             Spacer()
             Button("Open task") { model.openBoardTicket(occupant, revision: revision) }
@@ -403,8 +396,9 @@ struct ProjectBoard: View {
     }
 
     private func progress(_ ticket: WorkspaceTicket, attention: TaskAttention) -> String {
+        if ticket.originalFolder && ticket.column == .todo { return "Original folder · Choose a separate workspace to start." }
         let start = model.state.startRequest(for: ticket.id)
-        if ticket.lane == .queued, start["version"] == ticket.task["version"], start["reason"].present { return ticket.status }
+        if ticket.lane == .queued, start["version"] == ticket.task["version"], start["reason"].present { return start["reason"].text }
         if let reason = attention.reason(for: ticket) { return reason }
         if model.state.endBlocksWork(ticket.task) { return ticket.status }
         guard ticket.task["lifecycle"] == "ready" || (ticket.lane == .draft && model.teamAccess(ticket.project, ticket: ticket.task).folderChanged) else {
@@ -544,7 +538,7 @@ private struct UpNext: View {
             Text(verbatim: ticket.teamLabel + " · " + ticket.location + " · " + ticket.task.prioritySummary)
             WorkspacePlanSummary(model: model, task: row.task)
             if ticket.originalFolder {
-                Text(originalFolderWarning).foregroundColor(studio.colors.warning)
+                Text("New work requires a separate workspace.").foregroundColor(studio.colors.warning)
             } else if model.state.workspaceRunIssue(for: row.task) != nil {
                 Text("Open the task to check any pending Start or revoke Full access.")
             } else if row.task["task_access"]["state"] == "active" {
@@ -644,6 +638,9 @@ private struct BoardCard: View {
             }
             Label(ticket.teamLabel, systemImage: ticket.boardWorkflow == "trip" ? "person.2" : "terminal")
             Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
+            if ticket.task.isolatedTask && ticket.column == .todo {
+                Text(verbatim: ticket.task.taskConcurrency)
+            }
             if ticket.task["task_access"]["state"] == "active" {
                 Label("Full access on", systemImage: "lock.open")
                     .foregroundColor(studio.colors.accent)

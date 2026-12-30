@@ -1146,19 +1146,18 @@ private struct ProjectWorktrees: View {
         VStack(alignment: .leading, spacing: studio.gap) {
             Label("Task workspaces", systemImage: "folder").font(.title3.bold())
             Text("Choose ignored files and setup commands for a saved task before queueing it. Each task has its own approval.")
-            Text("Original folder tasks need Automatic starts and wait for other tasks to finish. To run another task alongside one, choose Separate workspace and allow parallel work on that task.")
+            Text("Each task uses a separate Git worktree. Run alone waits for other work in this repository and keeps other tasks from starting while it runs.")
             TextField("Filter tasks by title or ID", text: $filter).desktopFind()
             if tasks.isEmpty {
-                Text(filter.isEmpty ? "No tasks yet. Create a task to choose where the agent works." : "No tasks match this filter.")
+                Text(filter.isEmpty ? "No tasks yet. Create a task to choose a starting branch." : "No tasks match this filter.")
             }
             ForEach(tasks, id: \.id) { task in
                 let attempt = task["active_attempt"]
-                let mode = task["workflow"]["workspace_mode"].isNull ? task["workspace_mode"] : task["workflow"]["workspace_mode"]
                 VStack(alignment: .leading, spacing: studio.gap) {
                     Text(verbatim: task["title"].text).font(.headline)
                     let end = context.state.taskEnd(for: task)
                     let status = end.flatMap { $0.hasIntent ? $0.phase.label : nil } ?? task["lifecycle"].text.words
-                    Text("\(task.id) · \(mode == "main_checkout" ? "Original folder" : "Separate workspace") · \(status)")
+                    Text("\(task.id) · \(task.mainCheckout ? "Original folder · Legacy" : "Separate workspace") · \(status)")
                     WorkspacePlanSummary(model: context.model, task: task)
                     if !attempt.id.isEmpty {
                         Text("Attempt \(attempt.id) · \(attempt["status"].text.words)\nBase \(attempt["base_revision"].text)").textSelection(.enabled)
@@ -1761,11 +1760,11 @@ extension RuntimeInspection {
         return RuntimeInspection(preview: preview, agyStatus: status)
     }
 
-    func writerIssue(_ profile: J, main: Bool) throws -> String? {
+    func writerIssue(_ profile: J) throws -> String? {
         guard let tool = preview["installations"].items.first, tool["provider"] == profile["provider"],
               let check = preview["checks"].items.first, check.matches(profile, "provider", "model", "effort")
         else { throw DesktopError.invalid }
-        return try main ? mainCheckoutIssue(tool, check: check, single: true) : writerProbeIssue(tool, check: check)
+        return try writerProbeIssue(tool, check: check)
     }
 
     var writerAccessIssue: String? {
@@ -1773,7 +1772,7 @@ extension RuntimeInspection {
     }
 
     @MainActor
-    static func authorizationIssue(_ admission: J, model: DesktopModel, main: Bool, fullAccess: Bool) async throws -> String? {
+    static func authorizationIssue(_ admission: J, model: DesktopModel, fullAccess: Bool) async throws -> String? {
         let probes = admission["probes"].items
         let requested = probes.filter { ["pending_approval", "authorized"].contains($0["state"].text) }
         guard !requested.isEmpty, admission["fresh_call_count"].number == Int64(requested.count),
@@ -1787,7 +1786,7 @@ extension RuntimeInspection {
         for probe in probes {
             let role = probe["role"].text
             if let issue = local.issue(probe["profile"], role: role, expectedVersion: probe["executable_version"].text,
-                                       main: main, fullAccess: fullAccess) {
+                                       fullAccess: fullAccess) {
                 return role.roleTitle + " · " + issue
             }
         }

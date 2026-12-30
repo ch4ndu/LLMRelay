@@ -1397,7 +1397,10 @@ struct NativeClient: Sendable {
     }
 
     fileprivate func sendReviewed(_ request: DesktopRequest) async throws -> J {
-        if !request.isRead { try request.validateMutation() }
+        if !request.isRead {
+            try request.validateMutation()
+            guard !request.needsWorkspaceSelection else { throw DesktopError.stale }
+        }
         let input = try request.encoded(for: identity)
         try Task.checkCancellation()
         let output = try await exchange(input, request.commandTimeout)
@@ -2871,7 +2874,185 @@ enum DesktopRecovery: String, Codable {
     case provider, resend, inspect
 }
 
+extension J {
+    fileprivate var isolatedForWork: Bool { isolatedTask && !self["workflow"]["checkout_authorized"].flag }
+    var stopsTaskWork: Bool { oneOf("pause_now", "pause_after_role", "stop_manager", "cancel") }
+    var nonExecutingProgression: Bool { oneOf("accept", "refresh", "retire", "revoke") }
+
+    var permittedOnOriginal: Bool {
+        switch self["kind"].text {
+        case "control": return self["action"].stopsTaskWork
+        case "end_task": return self["choice"] == "keep"
+        case "resolve_recovery": return self["decision"].oneOf("cancel", "confirm_quiescent")
+        case "human_review": return self["decision"] == "accept"
+        case "progression": return self["action"].nonExecutingProgression && !self["accept_saved_bytes"].flag
+        case "authorize_check": return self["decision"] == "denied"
+        case "trip":
+            return self["action"] == "revoke_check_permission_rule" ||
+                (self["action"] == "authorize_check" && self["decision"] == "denied")
+        case "retry_end_task", "withdraw_start", "revoke_task_access", "cancel_workspace_reservation",
+             "retry_graceful_stop", "force_stop_exact_process", "stop_failed_session", "cleanup_workspace",
+             "cancel_guidance", "abandon_unconfirmed_guidance", "cancel_stale_restart_candidate",
+             "accept_result", "add_task_comment", "archive", "restore", "delete_draft_task",
+             "dismiss_native_prompt":
+            return true
+        default: return false
+        }
+    }
+
+    func permitsHoldRelease(_ command: J) -> Bool {
+        let sessions = self["active_sessions"].items.filter { $0["id"] == command["session_id"] }
+        guard let session = sessions.first, !session["setup_operation_id"].isNull else {
+            return row("tasks", command["task_id"].text).isolatedForWork
+        }
+        return sessions.count == 1 && permitsSetupHoldRelease(command, session: session)
+    }
+
+    fileprivate func permitsRoleResume(_ command: J, projectID: String?) -> Bool {
+        let sessions = self["active_sessions"].items.filter { $0["id"] == command["session_id"] }
+        guard let session = sessions.first else { return false }
+        guard !session["setup_operation_id"].isNull else {
+            return row("tasks", session["task_id"].text).isolatedForWork
+        }
+        return sessions.count == 1 && permitsSetupResume(command, session: session, projectID: projectID)
+    }
+
+    private func permitsSetupResume(_ command: J, session: J, projectID: String?) -> Bool {
+        guard command.has("session_id", "expected_epoch"), command["prompt"] == "",
+              command["expected_epoch"] == session["transcript_epoch"],
+              session["role"].present, session["role"] != "final_verifier",
+              session["resume_count"] == 0,
+              session["has_newer_generation"] == 0 || session["has_newer_generation"] == false,
+              let owner = stoppedSetupOwner(of: session),
+              projectID == nil || owner.project.id == projectID,
+              owner.project["trip"]["setup_operation_id"] == session["setup_operation_id"] else { return false }
+        let member = owner.setup.row("sessions", session.id)
+        guard member["has_native_session"].flag, member["launch_error"].text.isEmpty,
+              member["resume_count"] == 0, member["process_group_quiescent"].flag else { return false }
+        switch owner.setup["state"].text {
+        case "discovery":
+            return session["validation_cell"] == "trip_setup_discovery" && session["attempt_id"] == owner.setup["discovery_attempt_id"]
+        case "probing":
+            return session["validation_cell"] == "trip_setup_probe" && session["attempt_id"] == owner.setup["probe_attempt_id"]
+        default: return false
+        }
+    }
+
+    // Setup runs on a hidden task, so its identity must come from the setup record.
+    private func stoppedSetupOwner(of session: J) -> AgentSession? {
+        let setups = self["trip_setups"].items.filter { $0["setup_operation_id"] == session["setup_operation_id"] }
+        guard setups.count == 1, let setup = setups.first,
+              session.has("task_id", "attempt_id", "role_generation_id", "transcript_epoch"),
+              row("tasks", session["task_id"].text).isNull,
+              session["status"] == "exited",
+              session["process_group_quiescent"].flag || session["process_group_quiescent"].number == 1 else { return nil }
+        let members = setup["sessions"].items.filter { $0["id"] == session["id"] }
+        let project = row("projects", setup["project_id"].text)
+        let agent = AgentSession(session: session, task: .null, setup: setup, project: project,
+                                 currentSetup: matchesTripSetup(session["setup_operation_id"], for: project))
+        guard members.count == 1, members[0].matches(session, "generation"), agent.currentOwner else { return nil }
+        return agent
+    }
+
+    private func permitsSetupHoldRelease(_ command: J, session: J) -> Bool {
+        let holds = session["provider_failure_holds"].items.filter { $0["id"] == command["hold_id"] }
+        guard holds.count == 1, let hold = holds.first,
+              command.has("hold_id", "session_id", "task_id", "attempt_id"),
+              hold.matches(command, "session_id", "task_id", "attempt_id"),
+              hold.matches(session, "task_id", "attempt_id", "role_generation_id", "transcript_epoch"),
+              hold["task_version"] == command["expected_task_version"],
+              hold["task_version"].nonnegative, hold["task_version"].number != Int64.max,
+              let agent = stoppedSetupOwner(of: session),
+              !agent.setup["state"].oneOf("aborted", "superseded") else { return false }
+        let setup = agent.setup, project = agent.project
+        guard let admission = agent.runtimeOwner else {
+            return session["attempt_id"] == setup["discovery_attempt_id"] || session["attempt_id"] == setup["probe_attempt_id"]
+        }
+        guard !admission["task_id"].isNull else { return true }
+        let owner = row("tasks", admission["task_id"].text)
+        return owner["project_id"] == project["id"] && owner.isolatedForWork
+    }
+}
+
 extension DesktopRequest {
+    private var workspaceCommand: J? {
+        guard let body, path == "/api/command" || path == "/api/operation",
+              !body["kind"].oneOf("history_pane_open", "provider_validation_start", "provider_validation_cancel",
+                                 "provider_validation_reconcile") else { return nil }
+        return kind == "workflow" ? body["command"] : body
+    }
+
+    // Old journals still need their original payload for status and proof lookup.
+    fileprivate var needsWorkspaceSelection: Bool {
+        guard let command = workspaceCommand else { return false }
+        let selection = command["selection"]
+        if command["kind"] == "verify_main_checkout" || command.mainCheckout || selection.mainCheckout ||
+            body?["checkout_authorization"].isNull == false || !command["checkout_authorization"].isNull ||
+            !selection["checkout_authorization"].isNull { return true }
+        if command["kind"] == "set_task_workflow" {
+            return !selection.validIdeaSelection || selection["workspace_mode"] != "isolated_worktree"
+        }
+        if let creationCommand, !creationCommand["starting_branch"].validStartingBranch { return true }
+        if command["kind"] == "save_ideas" {
+            return command["ideas"].items.contains { $0["selection"].mainCheckout }
+        }
+        return false
+    }
+
+    // A saved request passes its own project, which the current selection may no longer match.
+    func blocksWorkspaceEffect(in snapshot: J, taskID: String = "", projectID: String? = nil) -> Bool {
+        guard let command = workspaceCommand else { return false }
+        if needsWorkspaceSelection { return true }
+        if command["kind"].oneOf("convert_idea", "convert_chat_idea") {
+            return snapshot.ideaRow(command["idea_id"].text)["selection"].mainCheckout
+        }
+        if command["kind"] == "role_resume" { return !snapshot.permitsRoleResume(command, projectID: projectID) }
+        if command["kind"] == "restart_resume" {
+            return command["session_ids"].items.contains { id in
+                let session = snapshot.row("active_sessions", id.text)
+                return !snapshot.row("tasks", session["task_id"].text).isolatedForWork
+            }
+        }
+        if command.permittedOnOriginal { return false }
+        if command["kind"] == "release_provider_failure_hold" { return !snapshot.permitsHoldRelease(command) }
+        if command["kind"] == "set_task_workflow" {
+            let task = snapshot.row("tasks", command["task_id"].text)
+            guard task.workspaceCurrent else { return true }
+            return task.mainCheckout && (!task["lifecycle"].oneOf("backlog", "ready") || task["archived"].flag ||
+                task.fields["active_attempt"] != J.null || !task["workflow"]["run"].isNull)
+        }
+        if command["kind"].oneOf("check_run", "switch_role_request", "snapshot_freeze") ||
+            (command["kind"] == "trip" && command["action"] == "authorize_check") {
+            return !snapshot["tasks"].items.contains {
+                command["attempt_id"].present && $0["active_attempt"]["id"] == command["attempt_id"] && $0.isolatedForWork
+            }
+        }
+        if command["kind"] == "set_task_knowledge" {
+            let task = snapshot.row("tasks", command["request"]["consumer"]["task_id"].text)
+            return task["lifecycle"] == "ready" && !task.isolatedForWork
+        }
+        var owners = [command["task_id"], command["probe_task_id"]]
+        if command["kind"] == "prepare_next_run_knowledge" { owners.append(command["request"]["task_id"]) }
+        if command["kind"].oneOf("runtime_probe_launch", "runtime_probe_resume") ||
+            (command["kind"] == "trip" && command["action"].oneOf("authorize_runtime_admission", "publish_runtime_proof")) {
+            let admission = command["admission_id"].text
+            owners += snapshot["trip_setups"].items.map { $0.row("runtime_admissions", admission)["task_id"] }
+            owners.append(.string(taskID))
+        } else if command["kind"].oneOf("prepare_profile_admission", "probe_profile_admission",
+                                        "activate_profile_admission", "activate_first_use") ||
+            (command["kind"] == "trip" && command["action"].oneOf("prepare_runtime_admission", "check_runtime_locally")) {
+            owners.append(.string(taskID))
+        }
+        return owners.contains { $0.present && !snapshot.row("tasks", $0.text).isolatedForWork }
+    }
+
+    func workspaceResendNotice(in snapshot: J) -> String {
+        guard kind == "role_resume", let session = body?["session_id"], session.present,
+              snapshot["trip_setups"].items.contains(where: { !$0.row("sessions", session.text).isNull })
+        else { return retiredCheckoutNotice }
+        return "Delivery is unconfirmed. Check the setup session before continuing. This request cannot be resent."
+    }
+
     var recovery: DesktopRecovery {
         guard let body, !isRead else { return .inspect }
         switch path {
@@ -3191,16 +3372,13 @@ private extension DesktopRequest {
             }
             if queuesTask {
                 let queue = TicketQueueState(task: ticket, project: project, decisions: snapshot["decisions"].items)
-                guard queue.canQueue, ticket.savedRunIssue(in: snapshot, project: project) == nil else { return nil }
-                if ticket["workspace_mode"] == "main_checkout" {
-                    let scope = ticket["workflow"]["checkout_scope"]["scope_hash"]
-                    guard scope.present, command["checkout_authorization"]["scope_hash"] == scope else { return nil }
-                } else if !command["checkout_authorization"].isNull { return nil }
+                guard ticket.isolatedTask, command["checkout_authorization"].isNull, queue.canQueue,
+                      ticket.savedRunIssue(in: snapshot, project: project) == nil else { return nil }
             }
             if let startAction {
                 let active = snapshot.startRequest(for: taskID)
                 guard snapshot["start_requests"].isArray, ticket["id"].matchesIdentifier(command["task_id"]),
-                      ticket["workspace_mode"] == "isolated_worktree", ticket["archived"] == false,
+                      ticket.isolatedTask, ticket["archived"] == false,
                       ticket.fields["active_attempt"] == J.null,
                       !snapshot.agentCheckTaskIDs.contains(taskID) else { return nil }
                 switch startAction {
@@ -3597,11 +3775,7 @@ struct SavedMutation: Codable, Equatable {
     var recovery: DesktopRecovery {
         guard let request else { return .inspect }
         if request.decidesPlan && !hasDecisionPin { return .inspect }
-        // Earlier separate drafts did not pin a branch. Resending could pick today's default.
-        if let command = request.ticketCommand, command["kind"] == "create_task",
-           command["selection"]["workspace_mode"] != "main_checkout", command.fields["starting_branch"] == nil {
-            return .inspect
-        }
+        if request.needsWorkspaceSelection { return .inspect }
         if (request.ticketCommand != nil || request.draftIntake) && ticketReview == nil { return .inspect }
         if request.kind == "create_draft_from_recipe" && draftVersion == nil { return .inspect }
         if request.kind == "upsert_recipe_schedule" && schedulePaused == nil { return .inspect }
@@ -4727,7 +4901,7 @@ struct DesktopConfirmation: Identifiable {
             cleanupPreview != nil || commitPreview != nil || reviewsStartingBranch || reviewsDelivery || authorizesTaskAccess { return true }
         switch action {
         case .send(let request, let saved, _, _, _):
-            return saved.planThread != nil || request.setsCapacity || request.setsRepository || (request.kind == "make_ready" && request.body?["checkout_authorization"].isNull == true) ||
+            return saved.planThread != nil || request.setsCapacity || request.setsRepository || request.kind == "make_ready" ||
                 request.kind == "set_queue_paused"
         case .recover(let saved):
             return saved.planThread != nil || saved.request?.startAction == .start || saved.request?.queuesTask == true ||
@@ -4917,7 +5091,6 @@ final class DesktopModel: ObservableObject {
 
     let awayHistory = AwayHistory()
     @Published var preparation: TaskPreparation?
-    @Published var queuedFolderChecks: [String: TaskPreparation] = [:]
     var preparingCreation: (origin: DesktopIdentity, project: String, task: String, version: J,
                             selection: J, startingBranch: J?, fullAccess: Bool)?
     @Published var folderReview: TicketFolderReview?
@@ -5211,6 +5384,10 @@ final class DesktopModel: ObservableObject {
     }
 
     var resendBlock: String? {
+        if let pending, pending.recovery == .resend, let request = pending.request,
+           request.blocksWorkspaceEffect(in: state, taskID: pending.taskID, projectID: pending.projectID) {
+            return request.workspaceResendNotice(in: state)
+        }
         if let pending, let thread = pending.planThread {
             guard planClient != nil, !workspaceIndex.restoreHeld, formsAvailable, terminalOwner.isEmpty,
                   ChangesWindow.editing == nil, visibleProjectID.isEmpty || visibleProjectID == thread["project_id"].text else {
@@ -5281,6 +5458,7 @@ final class DesktopModel: ObservableObject {
                 return "We couldn’t verify the linked draft. Review it before removing the request."
             }
             let scope = form.scope
+            if scope.kind == .ticket && form.fields["main"].flag { return retiredCheckoutNotice }
             guard scope.projectID == projectID else { return "Select the original project to review this request." }
             guard project["repository_identity"].text == scope.repository, project["repository_path"].text == scope.path,
                   project["base_revision"].text == scope.baseRevision else {
@@ -5738,7 +5916,6 @@ final class DesktopModel: ObservableObject {
         ledgerCitation = nil
         preparation?.cancel()
         preparation = nil
-        queuedFolderChecks.removeAll()
         preparingCreation = nil
         creatingTicket = false
         generation = UUID()
@@ -5806,7 +5983,6 @@ final class DesktopModel: ObservableObject {
         } else {
             preparation?.pauseForRefresh()
         }
-        for run in queuedFolderChecks.values { run.pauseForRefresh() }
     }
 
     private func clearState(_ error: DesktopError?) {
@@ -7276,6 +7452,7 @@ final class DesktopModel: ObservableObject {
         if !terminalOwner.isEmpty { return keyboardWarning }
         if hasOpenWork || ChangesWindow.editing != nil { return "Finish your open edits first." }
         guard action == .start else { return nil }
+        if task.mainCheckout { return retiredCheckoutNotice }
         if preparation != nil || preparingCreation != nil { return "Finish or stop the current checks first." }
         if workspaceIndex.restoreHeld { return "Review the restore hold in Diagnostics first." }
         if let issue = teamAccess(project, ticket: task).folderIssue { return issue }
@@ -7336,6 +7513,7 @@ final class DesktopModel: ObservableObject {
         }
         guard flushForms(), formsAvailable, formStatus(form) == .saved,
               let current = originals[form.id], current.scope == form.scope,
+              current.scope.kind != .ticket || !current.fields["main"].flag,
               (current.scope.kind == .ticket ? (page == .tickets && taskID == current.scope.taskID) : page == .projects),
               current.matches(DesktopRequest(path: path, body: body)) else {
             showError("Check the saved draft, its project and any previous request before submitting.")
@@ -7736,6 +7914,9 @@ final class DesktopModel: ObservableObject {
                   snapshot.offers(target, attentionID: targetAttentionID) && snapshot.resolves(target))
         else { throw DesktopError.stale }
         let scope = SessionScope(self)
+        if body["decision"] != "deny", !owner.ownerTaskID.isEmpty {
+            guard snapshot.row("tasks", owner.ownerTaskID).isolatedForWork else { throw DesktopError.stale }
+        }
         if owner.isSetup {
             guard snapshot["revision"] == state["revision"], owner.session == previous.session,
                   scope.setupDecision(original, decision: body["decision"].text) else { throw DesktopError.stale }
@@ -7766,10 +7947,7 @@ final class DesktopModel: ObservableObject {
                   !request.setsRepository || deliveryClient != nil,
                   !workspaceIndex.restoreHeld else { throw DesktopError.stale }
         }
-        if let command = request.ticketCommand, command["kind"] == "create_task",
-           command["selection"]["workspace_mode"] != "main_checkout", !command["starting_branch"].validStartingBranch {
-            throw DesktopError.stale
-        }
+        guard !request.blocksWorkspaceEffect(in: state) else { throw DesktopError.stale }
         if request.approvesWorkspace {
             guard let draft = workspaceSetup, draft.matches(request, model: self) else { throw DesktopError.stale }
         }
@@ -8129,7 +8307,8 @@ final class DesktopModel: ObservableObject {
                           let body = request.body, body["action"] == "fresh_plan", owner["project_id"].text == saved.projectID,
                           snapshot.workspacePlan(for: owner)["fresh_plan_parent"].matchesIdentifier(body["attempt_id"]) {
                     message = "The task shows a fresh plan from this run. Check History for the decision before clearing the request. Nothing was resent."
-                } else if saved.request?.ideaOutcomeVisible(in: snapshot) == true {
+                } else if saved.recovery == .resend, saved.request?.ideaOutcomeVisible(in: snapshot) == true,
+                          saved.request?.blocksWorkspaceEffect(in: snapshot) == false {
                     message = "The original version is no longer available. Resend the saved request to check its receipt. No task will start."
                 } else if saved.request?.startAction == .start, owner["project_id"].text == saved.projectID,
                    active["start_id"].matchesIdentifier(.string(saved.operationID)) {
@@ -8401,7 +8580,9 @@ final class DesktopModel: ObservableObject {
                         run.requestID = nil
                         return
                     }
-                    guard !request.conflictsWithEnd(in: current), saved.replacementCurrent(in: current), saved.localCheckCurrent(in: current),
+                    guard !request.blocksWorkspaceEffect(in: current, taskID: saved.taskID, projectID: saved.projectID),
+                          !request.conflictsWithEnd(in: current),
+                          saved.replacementCurrent(in: current), saved.localCheckCurrent(in: current),
                           saved.writerActivationCurrent(in: current),
                           saved.teamGuidesCurrent(in: current), review.replacementRemoteRetry == request.replacementRemoteRetry(in: current),
                           review.setupPermission == self.setupPermissionReview(request, in: current) else {
@@ -8617,7 +8798,9 @@ final class DesktopModel: ObservableObject {
                     if saved.recovery == .resend {
                         let current = try await client.read("/api/state")
                         guard self.binding == review.binding, current["revision"].text == self.checkedRevision,
-                              self.canRecover, !request.conflictsWithEnd(in: current), saved.replacementCurrent(in: current),
+                              self.canRecover,
+                              !request.blocksWorkspaceEffect(in: current, taskID: saved.taskID, projectID: saved.projectID),
+                              !request.conflictsWithEnd(in: current), saved.replacementCurrent(in: current),
                               saved.writerActivationCurrent(in: current, reconciling: true),
                               saved.localCheckCurrent(in: current, reconciling: true),
                               saved.ticketRetryBlock(in: current, replay: true) == nil, !Task.isCancelled else {

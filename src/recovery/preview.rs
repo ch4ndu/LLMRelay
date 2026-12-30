@@ -270,6 +270,17 @@ fn recorded_restart_decision(
             "wait_for_service",
             false,
         )
+    } else if facts.original_folder {
+        let gate = RestartGate::OriginalFolderRetired;
+        (
+            gate.reason_code(),
+            DecisionDisposition::Held,
+            DecisionEvidenceState::Stale,
+            gate.owner(),
+            gate.message(),
+            "refresh_and_reconcile",
+            false,
+        )
     } else if state == "queued_capacity"
         && facts.task_access_hold.is_none()
         && due.is_some_and(|due| due > now)
@@ -810,6 +821,7 @@ fn preview_gate_outcome(
             RestartPreviewClassification::FreshOnly
         }
         RestartGate::CandidateUnavailable
+        | RestartGate::OriginalFolderRetired
         | RestartGate::AttemptNotRunning
         | RestartGate::WorkflowPhaseUnsupported
         | RestartGate::MetadataMalformed

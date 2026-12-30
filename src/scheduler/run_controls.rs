@@ -196,8 +196,34 @@ pub(crate) fn settle_places(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn wait_reason(db: &Connection, task: &str) -> Result<Option<String>> {
+// Only a recorded, owned separate worktree proves that its occupant accepts parallel work.
+pub(super) const CLAIM_PERMITS_OVERLAP: &str = "(claim.state='running' AND EXISTS(
+    SELECT 1 FROM workspaces w
+    WHERE w.id=claim.separate_workspace AND w.attempt_id=claim.attempt_id
+      AND w.repository_identity=claim.repository_identity AND w.state='ready'
+      AND json_extract(CASE WHEN json_valid(w.policy_json) THEN w.policy_json END,
+        '$.workspace_mode')='isolated_worktree'
+      AND json_extract(CASE WHEN json_valid(w.policy_json) THEN w.policy_json END,
+        '$.workspace_ownership')='owned_worktree'))";
+
+const REPOSITORY_WAIT: &str = "Wait for Run alone or active repository work to finish.";
+
+// The task_place_waits view still accepts an occupant in the project's own folder.
+fn exclusive_occupant(db: &Connection, task: &str) -> Result<bool> {
     Ok(db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id
+               JOIN occupied_claims claim ON claim.repository_identity=p.repository_identity
+               WHERE t.id=?1 AND NOT {CLAIM_PERMITS_OVERLAP})
+             AND NOT EXISTS(SELECT 1 FROM occupied_claims WHERE task_id=?1)"
+        ),
+        [task],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn wait_reason(db: &Connection, task: &str) -> Result<Option<String>> {
+    let recorded: Option<String> = db.query_row(
         "SELECT CASE WHEN EXISTS(SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id
           JOIN delivery_holds h ON h.repository_identity=p.repository_identity OR h.repository_identity IS NULL
           WHERE t.id=?1) THEN 'Resolve the pending publication or merge first.'
@@ -205,7 +231,11 @@ pub(crate) fn wait_reason(db: &Connection, task: &str) -> Result<Option<String>>
         THEN NULL ELSE reason END FROM task_place_waits WHERE task_id=?1",
         [task],
         |r| r.get(0),
-    )?)
+    )?;
+    if recorded.is_none() && exclusive_occupant(db, task)? {
+        return Ok(Some(REPOSITORY_WAIT.into()));
+    }
+    Ok(recorded)
 }
 
 // A consumed replacement can itself be replaced. Every earlier source in
@@ -266,6 +296,12 @@ pub(crate) fn reacquire(tx: &Transaction<'_>, attempt: &str) -> Result<()> {
             "Check the parked source before cancelling the replacement."
         );
     }
+    let parked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM parked_claims WHERE attempt_id=?1 AND task_id=?2)",
+        params![attempt, task],
+        |row| row.get(0),
+    )?;
+    ensure!(!parked || !exclusive_occupant(tx, &task)?, REPOSITORY_WAIT);
     tx.execute(
         "UPDATE claims SET parked_generation=NULL WHERE attempt_id=?1 AND task_id=?2
         AND state='running' AND parked_generation IS NOT NULL",

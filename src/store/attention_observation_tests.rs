@@ -380,8 +380,10 @@ fn original_folder_keyboard() -> Result<(ObservedSession, AttachmentBinding)> {
     session.execute(
         "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,
             worktree_head,policy_json,state,created_at,updated_at)
-         VALUES('w','a','attention-fixture','/tmp/agentpane-attention','base','base',
-            json_object('workspace_mode','main_checkout'),'ready','now','now');
+         VALUES('w','a','attention-fixture','/tmp/agentpane-worktrees/a','base','base',
+            json_object('workspace_mode','isolated_worktree','workspace_ownership','owned_worktree'),
+            'ready','now','now');
+         UPDATE sessions SET launch_config_json=json_object('cwd','/tmp/agentpane-worktrees/a') WHERE id='s';
          INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
          VALUES('b','p','other','in_progress','now','now');",
     );
@@ -442,6 +444,31 @@ fn original_folder_keyboard_return_allows_unrelated_progress() -> Result<()> {
 }
 
 #[test]
+fn original_folder_keyboard_refuses_stale_input_but_allows_handback() -> Result<()> {
+    for change in [
+        "UPDATE workspaces SET policy_json=json_set(policy_json,'$.workspace_ownership','borrowed_checkout')",
+        "UPDATE sessions SET launch_config_json=json_set(launch_config_json,'$.security_policy.checkout_scope',json('{}'))",
+    ] {
+        let (session, binding) = original_folder_keyboard()?;
+        session.execute(change);
+        let store = &session.store;
+        let error = store
+            .write_keyboard_submission(&binding, "lease", || {
+                panic!("sent input to a retired workspace")
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::domain::ORIGINAL_FOLDER_RETIRED);
+        store.return_helper_input(&binding, "lease", None)?;
+        assert!(store.active_input_lease_owner("s")?.is_none());
+        let error = store
+            .acquire_input_lease("s", "new", "viewer", PROCESS, "g", "9999-01-01T00:00:00Z")
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::domain::ORIGINAL_FOLDER_RETIRED);
+    }
+    Ok(())
+}
+
+#[test]
 fn original_folder_keyboard_refuses_exit_during_inspection() -> Result<()> {
     for submit in [false, true] {
         let (session, binding) = original_folder_keyboard()?;
@@ -472,7 +499,7 @@ fn original_folder_keyboard_rechecks_grant_and_helper_lease() -> Result<()> {
     session.execute(
         "INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,attempt_id,
            folder,scope_hash,state,created_at)
-         VALUES('grant','t',1,'a','a','main_checkout','scope','active','now');",
+         VALUES('grant','t',1,'a','a','/tmp/agentpane-worktrees/a','scope','active','now');",
     );
     let other = session.store.clone();
     AFTER_INPUT_INSPECTION.set(Some(Box::new(move || {
@@ -2028,6 +2055,20 @@ fn report_reminder_queue_rechecks_authority_after_concurrent_commits() -> Result
 #[test]
 fn report_reminder_admission_allows_other_tasks_and_rechecks_settings() -> Result<()> {
     let session = ObservedSession::codex_capacity();
+    fs::write(session.root.join("fixture"), serde_json::to_vec("fixture")?)?;
+    let policy = serde_json::json!({
+        "workspace_mode":"isolated_worktree","workspace_ownership":"owned_worktree",
+        "kind":"setup_fixture","target_files_copied":false,"workflow_id":crate::trip::WORKFLOW_ID,
+        "upstream_source_hash":crate::trip::source_hash(),"overlay_hash":crate::trip::overlay_hash(),
+        "files":{"fixture":json_hash(&"fixture")?}
+    });
+    session.store.lock()?.execute(
+        "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,
+            worktree_head,policy_json,state,created_at,updated_at)
+         VALUES('w','a','attention-fixture',?1,'base','base',?2,'ready','now','now')",
+        params![session.root.to_str(), policy.to_string()],
+    )?;
+    session.execute("UPDATE projects SET repository_path='/tmp/agentpane-attention' WHERE id='p'");
     session.enable_report_reminders();
     session.execute(
         "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)

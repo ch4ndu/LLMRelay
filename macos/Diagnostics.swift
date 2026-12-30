@@ -2160,6 +2160,7 @@ private struct RecoveryRecord: View {
     }
 
     private func retryBlock(_ binding: J) -> String? {
+        guard task.isolatedTask, !task["workflow"]["checkout_authorized"].flag else { return retiredCheckoutNotice }
         if model.state.retiredExecution(for: task) { return "This older workflow can’t run again." }
         if !record["retry_prerequisite"].isNull || !binding["retry_prerequisite"].isNull {
             return "Review changed instruction files in Decisions. Keep approved edits and check the required approvals before retrying."
@@ -2216,11 +2217,14 @@ private struct RecoveryRecord: View {
     @ViewBuilder private var ownership: some View {
         let action = offered("recover_ownership", "resolve_recovery")
         let retry = kind == "rework_materialization"
+        let blockedRetry = retry && (!task.isolatedTask || task["workflow"]["checkout_authorized"].flag)
         let restore = kind == "database_restore_claim" || kind == "database_restore_freeze"
         if action.isNull || !canReconcile {
             unavailable
         } else {
-            if retry {
+            if blockedRetry {
+                Text(retiredCheckoutNotice)
+            } else if retry {
                 Text("Prepare the workspace again or cancel both the requested changes and the original task.")
             } else if restore {
                 Text("Check the interrupted work. The restore hold still needs to be released offline.")
@@ -2230,15 +2234,17 @@ private struct RecoveryRecord: View {
             }
             annotation
             VStack(alignment: .leading, spacing: 8) {
-                let label = retry ? "Retry workspace preparation" : restore ? "Verify record" : "Check recovery and continue"
-                Button(label + "…") {
-                    resolve(retry ? "retry_materialization" : "confirm_quiescent", title: label, action: action,
-                            effect: retry ? "Reserve another attempt to prepare the rework files." :
-                                restore ? "Verify this record. The restore hold stays in place and paused tasks stay paused." :
-                                "Verify the record. Eligible work can continue and use provider quota once all holds clear.")
-                }.desktopAction(.primary)
+                if !blockedRetry {
+                    let label = retry ? "Retry workspace preparation" : restore ? "Verify record" : "Check recovery and continue"
+                    Button(label + "…") {
+                        resolve(retry ? "retry_materialization" : "confirm_quiescent", title: label, action: action,
+                                effect: retry ? "Reserve another attempt to prepare the rework files." :
+                                    restore ? "Verify this record. The restore hold stays in place and paused tasks stay paused." :
+                                    "Verify the record. Eligible work can continue and use provider quota once all holds clear.")
+                    }.desktopAction(.primary)
+                    if !restore { Divider() }
+                }
                 if !restore {
-                    Divider()
                     Button("Verify and cancel task…", role: .destructive) {
                         resolve("cancel", title: "Verify and cancel task", action: action,
                                 effect: "Cancel the task and any related rework after the service checks all affected processes.")
@@ -2520,7 +2526,13 @@ private struct ProviderFailures: View {
                 .disabled(model.pending != nil || !canRelease(hold, session: session))
                 .accessibilityLabel("Lift Argus Prime hold \(hold.id)")
             if !canRelease(hold, session: session) {
-                Text("Refresh after the service confirms that this session and its process group have stopped.")
+                if session["setup_operation_id"].recorded {
+                    Text("Refresh after the service confirms the stop. The hold must still match the current project setup.")
+                } else if model.task.mainCheckout {
+                    Text(retiredCheckoutNotice)
+                } else {
+                    Text("Refresh after the service confirms that this session and its process group have stopped.")
+                }
             }
         }
     }
@@ -2529,7 +2541,8 @@ private struct ProviderFailures: View {
         guard session["status"] == "exited", session["process_group_quiescent"].asserted,
               hold["id"].recorded, hold["session_id"] == session["id"], hold["task_version"].number != nil,
               hold.agrees(with: session, on: "task_id", "attempt_id", "role_generation_id", "transcript_epoch"),
-              session["provider_failure_holds"].items.contains(hold) else { return false }
+              session["provider_failure_holds"].items.contains(hold),
+              model.state.permitsHoldRelease(releaseCommand(hold)) else { return false }
         if session["setup_operation_id"].recorded {
             return model.state.matchesTripSetup(session["setup_operation_id"], for: model.project)
         }
@@ -2538,11 +2551,15 @@ private struct ProviderFailures: View {
             && (hold["attempt_id"] == attempt["id"] || hold["attempt_id"] == attempt["parent_attempt_id"])
     }
 
+    private func releaseCommand(_ hold: J) -> J {
+        ["kind": "release_provider_failure_hold", "task_id": hold["task_id"], "attempt_id": hold["attempt_id"],
+         "session_id": hold["session_id"], "hold_id": hold["id"], "expected_task_version": hold["task_version"]]
+    }
+
     private func release(_ hold: J, session: J) {
         guard sessions.contains(session), canRelease(hold, session: session) else { return model.changedSelection() }
-        let command: J = ["kind": "release_provider_failure_hold", "operation_id": .string(UUID().uuidString),
-                          "task_id": hold["task_id"], "attempt_id": hold["attempt_id"], "session_id": hold["session_id"],
-                          "hold_id": hold["id"], "expected_task_version": hold["task_version"]]
+        var command = releaseCommand(hold)
+        command["operation_id"] = .string(UUID().uuidString)
         let detail = """
         Remove this provider restriction. Approved work can continue later and use provider quota. This won’t restart the agent, send it anything or discard existing changes.
         \(model.project["display_name"].text) · \(session["provider"].text) · \(session["role"].words)

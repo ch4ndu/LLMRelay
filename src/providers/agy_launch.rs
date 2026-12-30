@@ -235,7 +235,9 @@ pub(crate) fn require_candidate(id: &crate::domain::CapabilityIdentity) -> Resul
     Ok(())
 }
 
-pub(crate) fn prepare(
+// The offline macOS qualification rebuilds the policy of an existing conversation.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn prepare(
     launch: &ProviderProcess<'_>,
     bundles: &crate::provider_compatibility::BundleSet,
     root: &Path,
@@ -245,6 +247,35 @@ pub(crate) fn prepare(
     scope: ToolScope,
     prompt: String,
     prior_native: Option<&str>,
+) -> Result<ManagedRole> {
+    let prior = prior_native.context("Policy inspection needs an existing AGY conversation")?;
+    prepare_task(
+        launch,
+        bundles,
+        root,
+        session_id,
+        epoch,
+        actor,
+        scope,
+        prompt,
+        Some(prior),
+        &[],
+        || Ok(()),
+    )
+}
+
+pub(crate) fn prepare_task(
+    launch: &ProviderProcess<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
+    root: &Path,
+    session_id: &str,
+    epoch: &str,
+    actor: ExecutionActor,
+    scope: ToolScope,
+    prompt: String,
+    prior_native: Option<&str>,
+    task_denials: &[PathBuf],
+    recheck: impl Fn() -> Result<()>,
 ) -> Result<ManagedRole> {
     ensure!(
         cfg!(target_os = "macos"),
@@ -301,6 +332,7 @@ pub(crate) fn prepare(
         "Install AgentPane outside the test checkout"
     );
     let area = root.join("run/agy");
+    recheck()?;
     directory(&area)?;
     let workspace = area.join(session_id);
     directory(&workspace)?;
@@ -323,8 +355,14 @@ pub(crate) fn prepare(
             &workspace,
             &scratch,
             &denials,
+            task_denials,
+            &recheck,
         )?,
     };
+    if prior_native.is_none() {
+        recheck()?;
+        directory(&config)?;
+    }
     let db = home
         .join(".gemini/antigravity-cli/conversations")
         .join(format!("{native_id}.db"));

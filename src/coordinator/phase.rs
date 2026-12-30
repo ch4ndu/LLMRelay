@@ -6,10 +6,10 @@ use super::{
     evaluate_attempt, file_wait_message, implementation_lane_waiting, latest_rework_feedback,
     planning_explorer_evidence_notice, provider_hold_wait, publish_check_hold,
     publish_check_safety_hold, queue_manager_notice, queue_manager_notice_on,
-    quiesce_manager_for_obligation, settle_selected_check_result, waiting, Attempt, AttemptAdvance,
-    AttentionHold, ChecksSelection, HandoffSelection, ImplementationSelection, PlanningSelection,
-    TaskApproval, YieldedLaneWriterState, CANDIDATE_FROZEN_NOTICE, CONFORMANCE_NOTICE,
-    FINAL_EXPLORER_NOTICE, INTEGRATION_READY_NOTICE,
+    quiesce_manager_for_obligation, retired_workspace_decision, settle_selected_check_result,
+    waiting, Attempt, AttemptAdvance, AttentionHold, ChecksSelection, HandoffSelection,
+    ImplementationSelection, PlanningSelection, TaskApproval, YieldedLaneWriterState,
+    CANDIDATE_FROZEN_NOTICE, CONFORMANCE_NOTICE, FINAL_EXPLORER_NOTICE, INTEGRATION_READY_NOTICE,
 };
 use crate::checks::{CheckChanged, CheckFilesUnavailable};
 use crate::domain::RoleKind;
@@ -501,6 +501,26 @@ pub(super) fn advance_checks(
                     else {
                         return Err(error);
                     };
+                    if let (Some(retired), Some(candidate)) = (
+                        error.downcast_ref::<crate::checks::CheckWorkspaceRetired>(),
+                        attempt.candidate_hash.as_deref(),
+                    ) {
+                        let mut db = app.store.lock()?;
+                        let read = db.transaction()?;
+                        let proven = retired.matches_trip_refusal(
+                            &read,
+                            &attempt.id,
+                            candidate,
+                            &check_id,
+                            &launch.0,
+                            &observed,
+                        )?;
+                        read.commit()?;
+                        if proven {
+                            // Publishing a retry prompt would require live access to the retired workspace.
+                            return Ok(retired_workspace_decision(attempt, Vec::new()).legacy);
+                        }
+                    }
                     let blocked = {
                         let db = app.store.lock()?;
                         blocked_check_on(

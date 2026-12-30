@@ -574,9 +574,19 @@ mod tests {
 
     const NOTICE: &str = "Implementation candidate is frozen. Inspect the evidence and propose phase code_review. Current candidate candidate.";
 
-    fn manager(store: &Store, resumed: bool) -> Result<RoleContext> {
+    fn manager(store: &Store, root: &std::path::Path, resumed: bool) -> Result<RoleContext> {
+        let workspace = root.canonicalize()?.join("worktree");
+        std::fs::create_dir(&workspace)?;
+        let guide = b"Manager notice fixture";
+        std::fs::write(workspace.join("guide"), guide)?;
+        let policy = json!({
+            "workspace_mode":"isolated_worktree", "workspace_ownership":"owned_worktree",
+            "workflow_id":crate::trip::WORKFLOW_ID, "upstream_source_hash":crate::trip::source_hash(),
+            "overlay_hash":crate::trip::overlay_hash(), "kind":"setup_fixture", "target_files_copied":false,
+            "files":{"guide":hex::encode(Sha256::digest(guide))}
+        });
         let launch = json!({
-            "provider":"codex", "role":"manager", "model":MODEL, "effort":"high",
+            "provider":"codex", "role":"manager", "model":MODEL, "effort":"high", "cwd":workspace,
             "argv":[crate::providers::CODEX_TRIP_BRIDGE], "executable_version":CATALOG_BRIDGE_VERSION,
             "security_policy":{"transport":TRIP_TRANSPORT, "manager_terminal":MANAGER_TERMINAL,
                 "denied_read_floor":{"additional_denied_roots":[]}}
@@ -600,6 +610,12 @@ mod tests {
                 crate::trip::WORKFLOW_ID,
                 crate::workflow_resources::workflow_hash()
             ],
+        )?;
+        db.execute(
+            "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
+               policy_json,state,created_at,updated_at)
+             VALUES('workspace','a','identity',?1,'base','base',?2,'ready','now','now')",
+            params![workspace.to_str(), policy.to_string()],
         )?;
         db.execute_batch(
             "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,
@@ -657,14 +673,22 @@ mod tests {
             params![NOTICE],
         )?;
         drop(db);
-        store.role_context("notice")
+        let context = store.role_context("notice")?;
+        let db = store.lock()?;
+        crate::trip::require_attempt_ready(&db, &context.attempt_id, None)?;
+        assert!(ready(&db, &context)?);
+        assert_eq!(
+            crate::coordinator::current_manager_notice(&db, &context.attempt_id)?.as_deref(),
+            Some(NOTICE)
+        );
+        Ok(context)
     }
 
     #[test]
     fn manager_notice_requires_current_idle_authority_and_yields_to_keyboard_control() -> Result<()>
     {
         let (root, _, store) = running_attempt_store("manager-claim");
-        let context = manager(&store, false)?;
+        let context = manager(&store, &root, false)?;
         for stale in [
             RoleContext {
                 credential_id: "revoked".into(),
@@ -692,12 +716,15 @@ mod tests {
              VALUES('pause','a','manager_stop','requested',1,'{}','now','now')",
             "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
              VALUES('unsettled','a','main_checkout_verify','failed',1,'{}','now','now')",
+            "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+             VALUES('prior','a','main_checkout_verify','failed',1,
+               json_object('actor','explorer','launch_disposition','not_started'),'now','now')",
             "INSERT INTO permission_requests(id,hook_invocation_nonce,connection_nonce,provider,
                project_id,task_id,attempt_id,session_id,role_generation_id,role,service_boot_id,
                native_session_id,cwd,policy_fingerprint,tool_name,input_digest,input_json,
                created_at,deadline_at,state,updated_at)
              VALUES('permission','hook','connection','codex','p','t','a','s','g','manager','boot',
-               'thread','/project','policy','tool','digest','{}','now','later','pending','now')",
+               'thread',(SELECT path FROM workspaces WHERE attempt_id='a'),'policy','tool','digest','{}','now','later','pending','now')",
             "INSERT INTO input_leases(session_id,lease_id_hash,owner_kind,owner_id,role_generation_id,
                process_identity_json,expires_at,created_at,updated_at)
              VALUES('s','hash','human','owner','g','{}','2999-01-01','now','now')",
@@ -711,12 +738,6 @@ mod tests {
             );
             tx.rollback()?;
         }
-        store.lock()?.execute(
-            "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
-             VALUES('prior','a','main_checkout_verify','failed',1,
-               json_object('actor','explorer','launch_disposition','not_started'),'now','now')",
-            [],
-        )?;
         assert_eq!(
             store.claim_codex_manager_notice(&context)?.as_deref(),
             Some(NOTICE)
@@ -729,7 +750,7 @@ mod tests {
     #[test]
     fn resumed_manager_claims_once_and_only_a_matching_submit_confirms_delivery() -> Result<()> {
         let (root, _, store) = running_attempt_store("manager-submit");
-        let context = manager(&store, true)?;
+        let context = manager(&store, &root, true)?;
         assert_eq!(
             store.claim_codex_manager_notice(&context)?.as_deref(),
             Some(NOTICE)

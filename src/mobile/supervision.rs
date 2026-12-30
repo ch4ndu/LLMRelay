@@ -196,6 +196,7 @@ fn task_state(db: &Connection, project: &str, task: &str) -> Result<Value> {
     } = summary::current_attempt(db, task, row, 3)?;
     let pending = attempt.is_some() && row.get::<_, bool>(8)?;
     let recovery = attempt.is_some() && row.get::<_, bool>(9)?;
+    let isolated = workflow::checkout_authorization_problem(db, task)?.is_none();
     let mut can_pause = false;
     let mut can_resume = false;
     let mut resolutions = Vec::new();
@@ -223,7 +224,8 @@ fn task_state(db: &Connection, project: &str, task: &str) -> Result<Value> {
                 && attention == "none"
                 && controls.iter().any(|action| action == "pause_after_role");
             // Continue can also release Prepare only. Only resume existing dispatch authority.
-            can_resume = status.as_deref() == Some("held")
+            can_resume = isolated
+                && status.as_deref() == Some("held")
                 && attention == "paused"
                 && controls.iter().any(|action| action == "continue")
                 && workflow::workspace_automatic_dispatch_allowed(db, id)?;
@@ -234,7 +236,7 @@ fn task_state(db: &Connection, project: &str, task: &str) -> Result<Value> {
         "attention":summary::title(attention),"attempt":attempt,"status":status.map(summary::title),
         "phase":phase.map(summary::title),"startPending":row.get::<_,bool>(7)?,
         "controlPending":pending,"needsRecovery":recovery,"recoveries":resolutions,"tokens":tokens,
-        "isolated":workflow::task_workspace_mode(db,task)?.is_isolated_worktree(),
+        "isolated":isolated,
         "canPause":can_pause,"canResume":can_resume}),
     ))
 }

@@ -231,13 +231,8 @@ private struct TaskPage: View {
                     if context.beforeStart && !context.terminal {
                         Label("Task queue", systemImage: "list.number").font(.headline)
                         queueState
-                    } else if context.writerAccessFailed && !context.terminal {
-                        Label("The agent couldn’t verify access to the original folder. Open Decisions to cancel this task, then review Project setup before creating a new one.", systemImage: "exclamationmark.triangle")
-                        Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)
-                    } else if context.main && !context.single && context.phase == "planning" && !context.terminal &&
-                        (task["workflow"]["completed_checkout_checks"].items.isEmpty == false ||
-                            context.matching("controls").contains(where: { $0["kind"] == "main_checkout_verify" })) {
-                        TaskQueueControls(model: model)
+                    } else if context.main && !context.terminal && !context.reviewingResult {
+                        Text(retiredCheckoutNotice)
                     }
                     nextActions
                 }
@@ -286,6 +281,8 @@ private struct TaskPage: View {
                 .font(.headline)
             if access["reason"].present {
                 Text(verbatim: access["reason"].text).fixedSize(horizontal: false, vertical: true)
+            } else if context.main {
+                Text("This access record can’t authorize new work in the original folder.")
             } else if paused {
                 Text("This task is paused. Full access is still on. Resume in Decisions.")
                 Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)
@@ -301,7 +298,7 @@ private struct TaskPage: View {
                 HStack {
                     if !paused && context.live && context.allows("pause_now") {
                         Button("Pause…") {
-                            context.control("pause_now", "Pause now", "Ask all agents on this task to stop. Wait for confirmation before you resume.")
+                            context.control("pause_now", "Pause now", "Ask all agents on this task to stop. Wait for confirmation that they’ve stopped.")
                         }
                     }
                     Button("Revoke full access…", role: .destructive) { context.revokeTaskAccess() }
@@ -314,11 +311,8 @@ private struct TaskPage: View {
     private var queueState: some View {
         let queue = ProjectQueue(model.workspaceIndex.byProject[ticket.project.id] ?? [])
         return VStack(alignment: .leading, spacing: studio.gap) {
-            if let place = queue.position(ticket.id) {
+            if !ticket.originalFolder, let place = queue.position(ticket.id) {
                 Text("Queue position \(place) of \(queue.waiting.count)").fontWeight(.semibold)
-                if ticket.originalFolder, let occupant = queue.occupying {
-                    Text(verbatim: "Waiting for “\(occupant.task["title"].text)” · " + occupant.location)
-                }
                 if let earlier = queue.earlierTask(for: ticket, decisions: context.decisions) {
                     let snapshot = revision
                     Button("Open earlier task") {
@@ -446,7 +440,7 @@ private struct TaskPage: View {
     @ViewBuilder private var nextActions: some View {
         WaitingRequests(context: context)
         if !context.beforeStart && attention.isEmpty && context.sessionRequests.isEmpty && context.waitingSessions.isEmpty {
-            if !context.terminal && task.automaticTaskStep == nil && !task["progress"]["waiting_reason"].text.isEmpty {
+            if !context.main && !context.terminal && task.automaticTaskStep == nil && !task["progress"]["waiting_reason"].text.isEmpty {
                 if context.reviewingResult || ["checks", "awaiting_checks"].contains(context.phase) {
                     StudioDisclosure("Review details") {
                         Text(verbatim: task["progress"]["waiting_reason"].text).textSelection(.enabled)

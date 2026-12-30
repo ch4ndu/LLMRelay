@@ -6,7 +6,8 @@ import androidx.compose.runtime.setValue
 
 private fun Permission.matches(other: Permission) =
     target == other.target && command == other.command && workspace == other.workspace &&
-        provider == other.provider && role == other.role && createdAt == other.createdAt
+        provider == other.provider && role == other.role && createdAt == other.createdAt &&
+        denyOnly == other.denyOnly
 
 internal fun Detail.canGuide() = manager != null && when (summary.wait) {
     // Watch can belong to another worker while the Manager's verified question still accepts a reply.
@@ -52,7 +53,7 @@ internal class Review(
         ) return null
         if (kind == Kind.DECIDE) {
             if (Feature.PERMISSION !in original.features || Feature.PERMISSION !in current.features ||
-                permission == null || decision == null ||
+                permission == null || decision == null || decision !in permission.decisions ||
                 before.permissions.none { permission.matches(it) } ||
                 detail.permissions.none { permission.matches(it) }
             ) return null

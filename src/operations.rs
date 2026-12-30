@@ -24,7 +24,6 @@ use rusqlite::{OptionalExtension, Transaction};
 use sha2::Digest;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock, Weak};
 
@@ -1887,11 +1886,6 @@ impl Application {
         &self,
         request: ValidationLaunchRequest,
     ) -> Result<ValidationLaunchResult> {
-        self.store.require_execution_unheld("validation launches")?;
-        if !self.dispatch_enabled() {
-            bail!("service is draining; new provider dispatch is disabled")
-        }
-        validate_request(&request)?;
         let request_hash = json_hash(&request)?;
         if let Some(receipt) = self.store.operation_receipt(
             &request.operation_id,
@@ -1917,109 +1911,12 @@ impl Application {
             }
             return Ok(serde_json::from_value(receipt)?);
         }
-        let repository = resolve_repository(&request.project_path)?;
-        let project_id = uuid::Uuid::new_v4().to_string();
-        let task_id = format!(
-            "FEAS-{}-{}",
-            request.cell.to_ascii_uppercase(),
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        );
-        let attempt_id = uuid::Uuid::new_v4().to_string();
-        let context_id = uuid::Uuid::new_v4().to_string();
-        let config_id = uuid::Uuid::new_v4().to_string();
-        let role_generation_id = uuid::Uuid::new_v4().to_string();
-        let credential_id = uuid::Uuid::new_v4().to_string();
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let transcript_epoch = uuid::Uuid::new_v4().to_string();
-        let role_token = auth::issue_secret();
-        let launch = providers::prepare_role_launch_with_bundles(
-            request.provider,
-            request.role,
-            &request.model,
-            &request.effort,
-            &repository.root,
-            &request.prompt,
-            &self.paths.role_socket,
-            &role_token,
-            &role_generation_id,
-            &session_id,
-            None,
-            &self.hooks,
-            &self.executable,
-            &self.store.compatibility_bundles,
-        )?;
-        self.store.reserve_validation(
-            &request,
-            &request_hash,
-            &project_id,
-            &repository.root.to_string_lossy(),
-            &repository.identity.to_string_lossy(),
-            &repository.base_revision,
-            &task_id,
-            &attempt_id,
-            &context_id,
-            &config_id,
-            &role_generation_id,
-            &credential_id,
-            &auth::hash_secret(&role_token),
-            &session_id,
-            &transcript_epoch,
-            &launch.config,
-        )?;
-        self.store
-            .bind_invocation_input(&session_id, &request.prompt, None)?;
-        let process = match self.supervisor.spawn(
-            &session_id,
-            &SessionOwner::RoleGeneration(role_generation_id.clone()),
-            &transcript_epoch,
-            &launch,
-        ) {
-            Ok(process) => process,
-            Err(error) => {
-                let (delivery_unknown, retryable) = self.store.finish_spawn_failure(
-                    &session_id,
-                    &role_generation_id,
-                    &transcript_epoch,
-                    &error,
-                    false,
-                )?;
-                self.store.finalize_validation_receipt(
-                    &request.operation_id,
-                    &serde_json::json!({"state":if delivery_unknown{"delivery_unknown"}else if retryable{"launch_failed"}else{"provider_nondelivery_cleanup_unknown"},"session_id":session_id,"reason":error.reason()}),
-                )?;
-                return Err(error.into());
-            }
-        };
-        if let Err(error) = self.store.update_session_running(
-            &session_id,
-            &transcript_epoch,
-            &serde_json::to_string(&process)?,
-        ) {
-            self.supervisor.hold_started_invocation(
-                &session_id,
-                &transcript_epoch,
-                &process,
-                &format!("{error:#}"),
-            )?;
-            self.store.finalize_validation_receipt(
-                &request.operation_id,
-                &serde_json::json!({"state":"delivery_unknown","session_id":session_id,"reason":format!("{error:#}")}),
-            )?;
-            return Err(error.context("provider spawned but durable running state is ambiguous"));
+        self.store.require_execution_unheld("validation launches")?;
+        if !self.dispatch_enabled() {
+            bail!("service is draining; new provider dispatch is disabled")
         }
-        self.retain_synthetic_role_token(session_id.clone(), role_token)?;
-        let result = ValidationLaunchResult {
-            session_id: session_id.clone(),
-            task_id,
-            attempt_id,
-            role_generation_id,
-            launch: launch.config,
-            process,
-            status: "running_unverified".to_owned(),
-        };
-        self.store
-            .finalize_validation_receipt(&request.operation_id, &serde_json::to_value(&result)?)?;
-        Ok(result)
+        validate_request(&request)?;
+        bail!(STANDALONE_VALIDATION_RETIRED)
     }
 
     pub fn resume_validation(
@@ -2075,7 +1972,10 @@ impl Application {
                 "The saved profile changed; exact resume requires a fresh accounted session",
             ));
         }
-        providers::inspect_pinned_role(bundles, prior.provider, prior.role, &identity).map(Some)
+        let selected =
+            providers::inspect_pinned_role(bundles, prior.provider, prior.role, &identity)?;
+        crate::trip::require_protected_implementer(bundles, &identity)?;
+        Ok(Some(selected))
     }
 
     fn prepare_exact_role_resume(
@@ -2132,6 +2032,17 @@ impl Application {
             bail!("Session output changed. Refresh and select the session again.")
         }
         let is_runtime_probe = record["validation_cell"].as_str() == Some("trip_runtime_probe");
+        if self.store.is_isolated_validation_session(session_id)? {
+            bail!(STANDALONE_VALIDATION_RETIRED)
+        }
+        if !record["launch_config"]["checkout_scope"].is_null()
+            || !record["launch_config"]["security_policy"]["checkout_scope"].is_null()
+        {
+            bail!(crate::domain::ORIGINAL_FOLDER_RETIRED)
+        }
+        if let Some(attempt) = record["attempt_id"].as_str() {
+            self.require_attempt_workspace(attempt)?;
+        }
         if is_runtime_probe && !runtime_probe {
             bail!("ordinary runtime probe sessions resume only through resume_runtime_probe")
         }
@@ -2163,19 +2074,15 @@ impl Application {
                 .get("prompt")
                 .and_then(|value| value.as_str())
                 .ok_or_else(|| anyhow!("validation session has no persisted prompt"))?;
-            if !self.store.is_isolated_validation_session(session_id)? {
-                let original = persisted
-                    .split("\n\nReview request:")
-                    .next()
-                    .unwrap_or(persisted)
-                    .split("\n\nPersisted human-approved checkpoint switch handoff:")
-                    .next()
-                    .unwrap_or(persisted);
-                if prompt != persisted && prompt != original {
-                    bail!("workflow validation resume input differs from its immutable invocation")
-                }
-            } else if prompt != persisted {
-                bail!("isolated validation resume input differs from its immutable invocation")
+            let original = persisted
+                .split("\n\nReview request:")
+                .next()
+                .unwrap_or(persisted)
+                .split("\n\nPersisted human-approved checkpoint switch handoff:")
+                .next()
+                .unwrap_or(persisted);
+            if prompt != persisted && prompt != original {
+                bail!("workflow validation resume input differs from its immutable invocation")
             }
             self.store.validate_resume_input(session_id, &invocation)?;
             persisted.to_owned()
@@ -2402,6 +2309,20 @@ impl Application {
             return Ok(serde_json::from_value(receipt)?);
         }
         self.reject_internal_setup_validation_target(&request.task_id)?;
+        crate::workflow::require_workspace_execution_supported(
+            &*self.store.lock()?,
+            &request.task_id,
+        )?;
+        if request.launch.role == crate::domain::RoleKind::Implementer {
+            crate::trip::require_installed_implementer(
+                &self.store.compatibility_bundles,
+                &crate::domain::RoleOverride {
+                    provider: request.launch.provider,
+                    model: request.launch.model.clone(),
+                    effort: request.launch.effort.clone(),
+                },
+            )?;
+        }
         let attempt = match request.attempt_id.as_deref() {
             Some(id) => id.to_owned(),
             None => {
@@ -2501,13 +2422,70 @@ impl Application {
         Ok(result)
     }
 
+    fn inspect_validation_checkout(
+        &self,
+        task: &str,
+        supplied: &Path,
+        workspace: &Path,
+    ) -> Result<crate::workspace::RepositoryInfo> {
+        // Full inspection can write a temporary Git index. Establish the protected root first.
+        let metadata = crate::workspace::inspect_for_registration(supplied)
+            .context("Workflow validation requires the registered project folder.")?;
+        Self::require_validation_checkout(
+            &*self.store.lock()?,
+            task,
+            supplied,
+            &metadata,
+            workspace,
+        )?;
+        crate::workspace::inspect(&metadata.root)
+    }
+
+    fn require_validation_checkout(
+        db: &rusqlite::Connection,
+        task: &str,
+        supplied: &Path,
+        repository: &crate::workspace::RepositoryInfo,
+        workspace: &Path,
+    ) -> Result<()> {
+        let registered: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks t
+             JOIN projects p ON p.id=t.project_id
+             LEFT JOIN project_starting_branches b ON b.project_id=p.id
+             WHERE t.id=?1 AND p.repository_identity=?2 AND p.repository_path=?3
+               AND (b.checkout_json IS NULL OR b.checkout_json=?4))",
+            rusqlite::params![
+                task,
+                repository.identity,
+                repository.root.to_str(),
+                crate::workspace::checkout_identity(repository)?.to_string(),
+            ],
+            |row| row.get(0),
+        )?;
+        if !registered
+            || supplied.canonicalize()? != repository.root
+            || !repository.root.join(".agentpane-disposable").is_file()
+        {
+            bail!("Workflow validation requires the registered project folder.")
+        }
+        if crate::workspace::isolated_path(&repository.root, workspace)? != workspace
+            || crate::workspace::isolated_path(&repository.common_directory, workspace)?
+                != workspace
+        {
+            bail!("Workflow validation requires a separate physical worktree folder.")
+        }
+        Ok(())
+    }
+
     fn validate_workflow_validation_target(
         &self,
         attempt: &str,
         task: &str,
         supplied_project: &Path,
     ) -> Result<()> {
-        let supplied = crate::workspace::inspect(supplied_project)?;
+        let expected_workspace = self.paths.artifacts.join("worktrees").join(attempt);
+        let supplied =
+            self.inspect_validation_checkout(task, supplied_project, &expected_workspace)?;
         let (actual_task, identity, workspace, lifecycle, internal_purpose): (
             String,
             String,
@@ -2516,6 +2494,13 @@ impl Application {
             Option<String>,
         ) = {
             let connection = self.store.lock()?;
+            Self::require_validation_checkout(
+                &connection,
+                task,
+                supplied_project,
+                &supplied,
+                &expected_workspace,
+            )?;
             connection
                 .query_row(
                     "SELECT t.id,p.repository_identity,w.path,t.lifecycle,p.internal_purpose
@@ -2538,7 +2523,6 @@ impl Application {
                     anyhow!("workflow validation attempt has no ready owned workspace")
                 })?
         };
-        let expected_workspace = self.paths.artifacts.join("worktrees").join(attempt);
         if actual_task != task
             || identity != supplied.identity
             || lifecycle != "validation"
@@ -2547,7 +2531,7 @@ impl Application {
         {
             bail!("workflow validation task, repository identity, or owned workspace does not match the requested attempt")
         }
-        Ok(())
+        crate::scheduler::verify_task_worktree(&supplied, &expected_workspace)
     }
 
     fn reject_internal_setup_validation_target(&self, task: &str) -> Result<()> {
@@ -2570,16 +2554,16 @@ impl Application {
 
     fn prepare_validation_attempt(&self, task: &str, project_path: &Path) -> Result<String> {
         use rusqlite::{params, TransactionBehavior};
-        let repository = crate::workspace::inspect(project_path)?;
+        let attempt = uuid::Uuid::new_v4().to_string();
+        let workspace = self.paths.artifacts.join("worktrees").join(&attempt);
+        let repository = self.inspect_validation_checkout(task, project_path, &workspace)?;
         let _access = self
             .store
             .cleanup
             .prepare(&repository.identity)?
             .context(crate::workspace::cleanup::WAIT)?;
-        let attempt = uuid::Uuid::new_v4().to_string();
         let workspace_id = uuid::Uuid::new_v4().to_string();
         let claim = uuid::Uuid::new_v4().to_string();
-        let workspace = self.paths.artifacts.join("worktrees").join(&attempt);
         let now = chrono::Utc::now().to_rfc3339();
         let (mut connection, config_hash, revision) = {
             let connection = self.store.lock()?;
@@ -2604,14 +2588,21 @@ impl Application {
             (connection, hash, revision)
         };
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::workflow::require_workspace_execution_supported(&tx, task)?;
         let(project,identity,base,title,description,criteria):(String,String,String,String,String,String)=tx.query_row("SELECT p.id,p.repository_identity,p.base_revision,t.title,t.description,t.acceptance_criteria_json FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?1 AND t.lifecycle IN ('ready','validation')",params![task],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)))?;
         if identity != repository.identity || base != repository.head {
             bail!("validation task repository identity or base revision drifted")
         }
+        let check_checkout = |db: &rusqlite::Connection| {
+            Self::require_validation_checkout(db, task, project_path, &repository, &workspace)
+        };
+        check_checkout(&tx)?;
         let scope = json_hash(
             &serde_json::json!({"title":title,"description":description,"acceptance_criteria":serde_json::from_str::<serde_json::Value>(&criteria)?,"base_revision":base}),
         )?;
         crate::trip::require_project_ready(&tx, &project)?;
+        self.scheduler
+            .require_validation_turn(&tx, task, &identity)?;
         tx.execute("INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,scope_hash,configuration_hash,created_at,updated_at,workflow_version,workflow_hash,upstream_source_hash,overlay_hash,legacy_migration_required) VALUES(?1,?2,?3,'planning',?4,?5,'workspace_reserved',?6,?7,?8,?8,?9,?10,?11,?12,0)",params![attempt,task,uuid::Uuid::new_v4().to_string(),base,revision,scope,config_hash,now,crate::workflow_resources::WORKFLOW_VERSION,crate::workflow_resources::workflow_hash(),crate::trip::source_hash(),crate::trip::overlay_hash()])?;
         crate::trip::bind_attempt_profiles(
             &tx,
@@ -2632,9 +2623,10 @@ impl Application {
         tx.execute("UPDATE tasks SET lifecycle='validation',attention='paused',version=version+1,updated_at=?1 WHERE id=?2",params![now,task])?;
         tx.commit()?;
         drop(connection);
-        if let Err(error) =
+        let recheck = || check_checkout(&*self.store.lock()?);
+        if let Err(error) = recheck().and_then(|()| {
             crate::workspace::create_detached_worktree(&repository, &workspace, &base)
-        {
+        }) {
             crate::scheduler::record_workspace_reservation_recovery(
                 &self.store,
                 &attempt,
@@ -2648,8 +2640,11 @@ impl Application {
             )?;
             return Err(error.context("workflow validation worktree outcome requires recovery"));
         }
-        if let Err(error) =
-            crate::trip::materialize_project_policy(&self.store, &attempt, &workspace)
+        if let Err(error) = recheck()
+            .and_then(|()| crate::scheduler::verify_task_worktree(&repository, &workspace))
+            .and_then(|()| {
+                crate::trip::materialize_project_policy(&self.store, &attempt, &workspace)
+            })
         {
             crate::scheduler::record_workspace_reservation_recovery(
                 &self.store,
@@ -2838,6 +2833,10 @@ impl Application {
                 browser_receipt,
             );
         }
+        let attempt_id = record["attempt_id"]
+            .as_str()
+            .context("Missing session attempt")?;
+        self.require_attempt_workspace(attempt_id)?;
         if !self.synthetic_dispatch_for_tests {
             self.supervisor.reconcile()?;
             if self
@@ -2852,7 +2851,7 @@ impl Application {
         if record["validation_cell"].is_string()
             && self.store.is_isolated_validation_session(session_id)?
         {
-            bail!("use capability resume for isolated validation sessions")
+            bail!(STANDALONE_VALIDATION_RETIRED)
         }
         let native_id = self.store.native_session_id(session_id)?;
         let prior: LaunchConfig = serde_json::from_value(record["launch_config"].clone())?;
@@ -2868,19 +2867,6 @@ impl Application {
             bail!("final verifier sessions are always fresh and cannot resume")
         }
         let invocation = self.store.invocation_input(session_id)?;
-        let verification_resume: bool=self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM controls WHERE kind='main_checkout_verify'
-            AND state='native_running' AND json_extract(payload_json,'$.session_id')=?1 AND json_extract(payload_json,'$.prompt_hash')=?2
-            AND json_extract(payload_json,'$.turns_reserved')=1)",rusqlite::params![session_id,json_hash(&prompt)?], |row|row.get(0))?;
-        let ordinary_binding: Option<Option<String>> = self.store.lock()?.query_row(
-            "SELECT json_extract(payload_json,'$.ordinary_input_hash') FROM controls WHERE kind='main_checkout_verify'
-             AND state='finished' AND json_extract(payload_json,'$.session_id')=?1",
-            rusqlite::params![session_id], |row| row.get(0),
-        ).optional()?;
-        if let Some(binding) = ordinary_binding {
-            if binding.as_deref() != Some(json_hash(&invocation)?.as_str()) {
-                bail!("The verified session lost its ordinary task input binding; reconcile its recorded verification before resuming")
-            }
-        }
         let persisted_prompt = invocation
             .get("prompt")
             .and_then(|value| value.as_str())
@@ -2888,8 +2874,7 @@ impl Application {
                 anyhow!("session has no persisted invocation input; exact resume is blocked")
             })?;
         if let Some(turn) = retained {
-            if verification_resume
-                || native_id.as_deref() != Some(turn.native.as_str())
+            if native_id.as_deref() != Some(turn.native.as_str())
                 || record["transcript_epoch"] != turn.epoch
                 || prior.role != crate::domain::RoleKind::CodeReviewer
             {
@@ -2899,31 +2884,21 @@ impl Application {
             // prompt provenance while binding the new request in the transaction.
             self.store
                 .validate_resume_provenance(session_id, &invocation)?;
-        } else if !verification_resume && !prompt.trim().is_empty() && prompt != persisted_prompt {
+        } else if !prompt.trim().is_empty() && prompt != persisted_prompt {
             bail!("resume input differs from the persisted invocation; create a fresh role or review request")
         }
-        if !verification_resume && retained.is_none() {
+        if retained.is_none() {
             self.store.validate_resume_input(session_id, &invocation)?;
         }
         let mut delivered_prompt = if let Some(turn) = retained {
             turn.prompt.clone()
-        } else if verification_resume {
-            prompt.to_owned()
         } else {
             persisted_prompt.to_owned()
         };
-        if prior.role == crate::domain::RoleKind::Manager
-            && record["validation_cell"].is_null()
-            && !verification_resume
-        {
+        if prior.role == crate::domain::RoleKind::Manager && record["validation_cell"].is_null() {
             let approvals = {
                 let connection = self.store.lock()?;
-                crate::trip::human_approval_context(
-                    &connection,
-                    record["attempt_id"]
-                        .as_str()
-                        .ok_or_else(|| anyhow!("session attempt is missing"))?,
-                )?
+                crate::trip::human_approval_context(&connection, attempt_id)?
             };
             delivered_prompt = format!(
                 "Current workflow checkpoint: {approvals}\nThe saved invocation below is historical context. Continue the current phase shown above using authenticated role context, preserving its current scope and feedback.\n\n{delivered_prompt}"
@@ -2939,15 +2914,7 @@ impl Application {
             .to_owned();
         let token = auth::issue_secret();
         let epoch = uuid::Uuid::new_v4().to_string();
-        let checkout_scope =
-            self.checkout_scope(record["attempt_id"].as_str().unwrap_or_default())?;
-        let mut read_denials = crate::trip::setup_target_read_denials(
-            &self.store,
-            record["attempt_id"].as_str().unwrap_or_default(),
-        )?;
-        if let Some(scope) = &checkout_scope {
-            read_denials = serde_json::from_value(scope["protected_roots"].clone())?;
-        }
+        let read_denials = crate::trip::setup_target_read_denials(&self.store, attempt_id)?;
         let launch = self.prepare_exact_role_resume(
             &prior,
             &record,
@@ -2976,16 +2943,6 @@ impl Application {
                     &mut launch.config,
                     &prior.security_policy,
                 )?;
-                if let Some(scope) = &checkout_scope {
-                    let policy = self.main_readonly_policy(
-                        record["attempt_id"]
-                            .as_str()
-                            .context("Session attempt is missing")?,
-                        prior.role,
-                        scope,
-                    )?;
-                    providers::bind_checkout_launch(&mut launch, scope, policy.as_ref())?;
-                }
                 Ok(launch)
             },
         )?;
@@ -3052,9 +3009,7 @@ impl Application {
         if let BrowserLaunchReservation::Existing(existing) = reservation {
             return Ok(BrowserLaunchDispatch::Existing(existing));
         }
-        if self.checkout_scope(record["attempt_id"].as_str().unwrap_or_default())? != checkout_scope
-        {
-            let error=anyhow!("Checkout protections changed after resume reservation; the native conversation was not started");
+        if let Err(error) = self.require_attempt_workspace(attempt_id) {
             self.store.refuse_reservation(
                 session_id,
                 &generation,
@@ -3129,6 +3084,7 @@ impl Application {
         prompt: &str,
     ) -> Result<ValidationLaunchResult> {
         let role = crate::domain::RoleKind::Explorer;
+        self.require_attempt_workspace(attempt)?;
         let context = self.store.role_launch_context(attempt, role)?;
         if context.explorer_decision_id.as_deref() != Some(decision) {
             self.store.release_unconsumed_launch_permits(
@@ -3168,6 +3124,8 @@ impl Application {
         prompt: &str,
     ) -> Result<ValidationLaunchResult> {
         let role = crate::domain::RoleKind::Implementer;
+        self.require_attempt_workspace(attempt_id)?;
+        self.require_attempt_writer(attempt_id)?;
         let context = self
             .store
             .lane_role_launch_context(attempt_id, role, lane_key)?;
@@ -3221,6 +3179,9 @@ impl Application {
         fresh_resume_rejection: Option<&serde_json::Value>,
     ) -> Result<BrowserLaunchDispatch> {
         let prompt = crate::trip::setup_launch_prompt(&self.store, attempt_id, role)?;
+        if role == crate::domain::RoleKind::Implementer {
+            crate::trip::require_setup_probe_writer(&self.store, attempt_id)?;
+        }
         let context = self
             .store
             .trip_setup_role_launch_context(attempt_id, role, false)?;
@@ -3314,6 +3275,7 @@ impl Application {
                 )));
             }
         }
+        self.require_runtime_task_workspace(admission_id)?;
         let runtime = crate::trip::CapabilityRuntime::from_store(
             &self.store,
             self.hooks.clone(),
@@ -3557,6 +3519,19 @@ impl Application {
             .and_then(browser_launch_dispatch_result)
     }
 
+    fn require_runtime_task_workspace(&self, admission_id: &str) -> Result<()> {
+        let db = self.store.lock()?;
+        let task: Option<String> = db.query_row(
+            "SELECT task_id FROM trip_runtime_admissions WHERE id=?1",
+            [admission_id],
+            |r| r.get(0),
+        )?;
+        if let Some(task) = task {
+            crate::workflow::require_workspace_execution_supported(&db, &task)?;
+        }
+        Ok(())
+    }
+
     fn resume_runtime_probe_inner(
         &self,
         admission_id: &str,
@@ -3566,6 +3541,7 @@ impl Application {
         if role == crate::domain::RoleKind::FinalReviewer {
             bail!("final verifier runtime probes are fresh-only and cannot resume")
         }
+        self.require_runtime_task_workspace(admission_id)?;
         let session: String = {
             let connection = self.store.lock()?;
             connection.query_row("SELECT p.session_id FROM trip_runtime_probes p JOIN trip_runtime_admissions a ON a.id=p.admission_id JOIN sessions s ON s.id=p.session_id WHERE p.admission_id=?1 AND p.role=?2 AND p.state IN ('running','awaiting_resume') AND a.state IN ('running','awaiting_publication') AND s.status='exited' AND COALESCE(json_extract(s.exit_json,'$.process_group_quiescent'),0)=1",rusqlite::params![admission_id,role.to_string()],|row|row.get(0)).optional()?.ok_or_else(||anyhow!("ordinary runtime probe has no quiescent retained session eligible for exact resume"))?
@@ -3789,6 +3765,7 @@ impl Application {
         request: &crate::review::ReviewDispatch,
     ) -> Result<ValidationLaunchResult> {
         use crate::delivery::target::gate;
+        self.require_attempt_workspace(&request.attempt_id)?;
         let linked = {
             let db = self.store.lock()?;
             request.require_reserved(&db)?;
@@ -3862,6 +3839,15 @@ impl Application {
         )
     }
 
+    fn require_attempt_writer(&self, attempt_id: &str) -> Result<()> {
+        let connection = self.store.lock()?;
+        crate::trip::require_attempt_writer(
+            &connection,
+            &self.store.compatibility_bundles,
+            attempt_id,
+        )
+    }
+
     fn dispatch_role(
         &self,
         attempt_id: &str,
@@ -3869,6 +3855,10 @@ impl Application {
         prompt: &str,
         review_request: Option<&str>,
     ) -> Result<ValidationLaunchResult> {
+        self.require_attempt_workspace(attempt_id)?;
+        if role == crate::domain::RoleKind::Implementer {
+            self.require_attempt_writer(attempt_id)?;
+        }
         let context = self.store.role_launch_context(attempt_id, role)?;
         self.dispatch_context(
             attempt_id,
@@ -3883,10 +3873,10 @@ impl Application {
     }
 
     pub fn dispatch_switch(&self, intent_id: &str, prompt: &str) -> Result<ValidationLaunchResult> {
-        let (attempt, role_kind, handoff, checkpoint) = {
+        let (attempt, role_kind, handoff, checkpoint, config) = {
             let connection = self.store.lock()?;
             let selected = connection.query_row(
-                "SELECT attempt_id,role,handoff_json,checkpoint_snapshot_id
+                "SELECT attempt_id,role,handoff_json,checkpoint_snapshot_id,config_json
                  FROM switch_intents WHERE id=?1 AND state='ready_for_dispatch'",
                 rusqlite::params![intent_id],
                 |row| {
@@ -3895,10 +3885,16 @@ impl Application {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
                     ))
                 },
             )?;
             crate::store::require_switch_dispatch_unpaused(&connection, &selected.0)?;
+            if let Some(reason) =
+                crate::workflow::attempt_checkout_problem(&connection, &selected.0)?
+            {
+                bail!("{reason}")
+            }
             crate::delivery::target::gate::ordinary(
                 &connection,
                 &selected.0,
@@ -3912,6 +3908,10 @@ impl Application {
             // A paused attempt may wait a long time between confirmation and dispatch.
             let snapshot_id = checkpoint.context("The Implementer has no file checkpoint.")?;
             self.verify_handoff_files(&attempt, &snapshot_id)?;
+            crate::trip::require_installed_implementer(
+                &self.store.compatibility_bundles,
+                &serde_json::from_str(&config)?,
+            )?;
         }
         let mut invocation_prompt = prompt.to_owned();
         let review_request = if role_kind.is_reviewer() {
@@ -4108,11 +4108,11 @@ impl Application {
                 "dispatch rejected while service draining",
             ));
         }
-        let checkout_scope = self.checkout_scope(attempt_id).map_err(|error| {
-            release_permit(error, "checkout authority could not be established")
-        })?;
-        let mut read_denials = match crate::trip::setup_target_read_denials(&self.store, attempt_id)
-        {
+        self.require_attempt_workspace(attempt_id)
+            .map_err(|error| {
+                release_permit(error, "checkout authority could not be established")
+            })?;
+        let read_denials = match crate::trip::setup_target_read_denials(&self.store, attempt_id) {
             Ok(paths) => paths,
             Err(error) => {
                 return Err(release_permit(
@@ -4121,9 +4121,6 @@ impl Application {
                 ))
             }
         };
-        if let Some(scope) = &checkout_scope {
-            read_denials = serde_json::from_value(scope["protected_roots"].clone())?;
-        }
         if runtime_probe_policy.is_some() && !read_denials.is_empty() {
             return Err(release_permit(
                 anyhow!("runtime probe launch cannot inherit setup target read denials"),
@@ -4149,6 +4146,7 @@ impl Application {
             bound
                 .as_ref()
                 .map(|identity| {
+                    crate::trip::require_protected_implementer(bundles, identity)?;
                     providers::inspect_pinned_role(bundles, context.config.provider, role, identity)
                 })
                 .transpose()
@@ -4186,24 +4184,9 @@ impl Application {
             rusqlite::params![context.permit_id, attempt_id, role.to_string()], |row| row.get(0),
         )?;
         if runtime_probe {
-            let policy = crate::trip::runtime_probe_security_policy(&*self.store.lock()?, attempt_id, role)?;
+            let policy =
+                crate::trip::runtime_probe_security_policy(&*self.store.lock()?, attempt_id, role)?;
             providers::retain_qualification_contract(&mut launch.config, &policy)?;
-        } else if let Some(payload) = self.store.lock()?.query_row(
-            "SELECT payload_json FROM controls WHERE attempt_id=?1 AND kind='main_checkout_verify'
-               AND state='native_requested' AND json_extract(payload_json,'$.actor')=?2",
-            rusqlite::params![attempt_id, role.to_string()], |row| row.get::<_, String>(0),
-        ).optional()? {
-            let payload: serde_json::Value = serde_json::from_str(&payload)?;
-            providers::retain_qualification_contract(&mut launch.config, &payload)?;
-        }
-        if let Some(scope) = &checkout_scope {
-            let policy = self
-                .main_readonly_policy(attempt_id, role, scope)
-                .map_err(|error| {
-                    release_permit(error, "Main read-only command preparation failed")
-                })?;
-            providers::bind_checkout_launch(&mut launch, scope, policy.as_ref())
-                .map_err(|error| release_permit(error, "Main checkout launch binding failed"))?;
         }
         if runtime_probe_policy.is_some() {
             if let Err(error) = crate::trip::require_runtime_probe_launch_policy(
@@ -4262,10 +4245,7 @@ impl Application {
                 ));
             }
         }
-        if self.checkout_scope(attempt_id)? != checkout_scope {
-            let error = anyhow!(
-                "Checkout protections changed after reservation; no role process was started"
-            );
+        if let Err(error) = self.require_attempt_workspace(attempt_id) {
             self.store.refuse_reservation(
                 &context.session_id,
                 &context.role_generation_id,
@@ -4628,6 +4608,30 @@ impl Application {
             action,
         } = command
         {
+            match action {
+                TripHumanAction::CheckRuntimeLocally {
+                    task_id: Some(task),
+                    ..
+                }
+                | TripHumanAction::PrepareRuntimeAdmission {
+                    task_id: Some(task),
+                    ..
+                }
+                | TripHumanAction::AuthorizeImplementation { task_id: task, .. }
+                | TripHumanAction::AuthorizeAdditionalExplorer { task_id: task, .. }
+                | TripHumanAction::AuthorizeFinalRepairRecheck { task_id: task, .. }
+                | TripHumanAction::ExtendReviewBudget { task_id: task, .. } => {
+                    crate::workflow::require_workspace_execution_supported(
+                        &*self.store.lock()?,
+                        task,
+                    )?;
+                }
+                TripHumanAction::AuthorizeRuntimeAdmission { admission_id, .. }
+                | TripHumanAction::PublishRuntimeProof { admission_id, .. } => {
+                    self.require_runtime_task_workspace(admission_id)?;
+                }
+                _ => {}
+            }
             if let TripHumanAction::AuthorizeCheck {
                 attempt_id,
                 check_id,
@@ -4637,6 +4641,7 @@ impl Application {
             } = action
             {
                 if decision == "approved" {
+                    self.require_attempt_workspace(attempt_id)?;
                     let (executable, arguments, shell): (Option<String>, Option<String>, Option<String>) =
                         self.store.lock()?.query_row(
                             "SELECT c.executable,c.arguments_json,c.shell_command
@@ -4732,6 +4737,18 @@ impl Application {
             expected_version,
         } = command
         {
+            let request = serde_json::json!({
+                "task_id":task_id,"role":role,"settings_revision":settings_revision,"expected_version":expected_version,
+            });
+            if let Some(receipt) = self.store.operation_receipt(
+                operation_id,
+                "human_control",
+                "task_profile_activation",
+                &json_hash(&request)?,
+            )? {
+                return Ok(serde_json::from_value(receipt)?);
+            }
+            crate::workflow::require_workspace_execution_supported(&*self.store.lock()?, task_id)?;
             let runtime = crate::trip::CapabilityRuntime::from_store(
                 &self.store,
                 self.hooks.clone(),
@@ -5252,7 +5269,7 @@ pub(crate) fn policy_failure_owned(
     Ok(owned && rework_parent_blocker(connection, parent)?.is_none())
 }
 
-fn rework_parent_blocker(
+pub(crate) fn rework_parent_blocker(
     connection: &rusqlite::Connection,
     parent: &str,
 ) -> Result<Option<&'static str>> {
@@ -5388,6 +5405,9 @@ fn permanent_resume_rejection_category(error: &anyhow::Error) -> Option<&'static
     }
 }
 
+const STANDALONE_VALIDATION_RETIRED: &str =
+    "Standalone validation cannot run in the project folder. Use provider checks or validate a task in its separate workspace.";
+
 fn validate_request(request: &ValidationLaunchRequest) -> Result<()> {
     let expected = match request.cell.as_str() {
         "L01" | "L02" => crate::domain::RoleKind::PlanReviewer,
@@ -5415,50 +5435,46 @@ fn validate_request(request: &ValidationLaunchRequest) -> Result<()> {
     Ok(())
 }
 
-struct RepositoryIdentity {
-    root: PathBuf,
-    identity: PathBuf,
-    base_revision: String,
+pub(crate) struct ProjectScratch {
+    path: PathBuf,
+    directory: std::fs::File,
 }
 
-fn resolve_repository(path: &Path) -> Result<RepositoryIdentity> {
-    let root = git(path, &["rev-parse", "--show-toplevel"])?;
-    let root = PathBuf::from(root)
-        .canonicalize()
-        .context("canonicalize Git root")?;
-    let common = git(&root, &["rev-parse", "--git-common-dir"])?;
-    let common = PathBuf::from(common);
-    let identity = if common.is_absolute() {
-        common
-    } else {
-        root.join(common)
+impl ProjectScratch {
+    pub(crate) fn create(repo: &crate::workspace::RepositoryInfo, path: &Path) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let parent = path.parent().context("Missing scratch folder")?;
+        let root = crate::workspace::isolated_path(&repo.root, parent)?;
+        if parent.is_symlink()
+            || crate::workspace::isolated_path(&repo.common_directory, parent)? != root
+        {
+            bail!("The scratch folder changed during preparation.")
+        }
+        let path = root.join(path.file_name().context("Missing scratch directory name")?);
+        std::fs::create_dir_all(&root)?;
+        if root.canonicalize()? != root {
+            bail!("The scratch folder changed during preparation.")
+        }
+        std::fs::create_dir(&path)?;
+        let directory = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)?;
+        Ok(Self { path, directory })
     }
-    .canonicalize()
-    .context("canonicalize Git common directory")?;
-    let base_revision = git(&root, &["rev-parse", "HEAD"])?;
-    Ok(RepositoryIdentity {
-        root,
-        identity,
-        base_revision,
-    })
-}
 
-fn git(cwd: &Path, arguments: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(arguments)
-        .output()
-        .with_context(|| format!("run git in {}", cwd.display()))?;
-    if !output.status.success() {
-        bail!(
-            "git {} failed in {}: {}",
-            arguments.join(" "),
-            cwd.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
+    pub(crate) fn path(&self) -> Result<&Path> {
+        use std::os::unix::fs::MetadataExt;
+        let owned = self.directory.metadata()?;
+        let current = self.path.symlink_metadata()?;
+        if !current.is_dir()
+            || self.path.canonicalize()? != self.path
+            || (current.dev(), current.ino()) != (owned.dev(), owned.ino())
+        {
+            bail!("The scratch folder changed. Inspect the retained files.")
+        }
+        Ok(&self.path)
     }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 impl Application {
@@ -5498,22 +5514,63 @@ impl Application {
         };
         let provider = provider.parse().map_err(anyhow::Error::msg)?;
         let repo = crate::workspace::inspect(std::path::Path::new(&path))?;
-        if repo.identity != repository_identity {
+        if repo.root != Path::new(&path) || repo.identity != repository_identity {
             bail!("The registered project folder changed.")
         }
+        let bundles = &self.store.compatibility_bundles;
+        let check_selection =
+            |version: &str, executable: &crate::domain::ExecutableFingerprint| -> Result<()> {
+                let binding = bundles.resolve_policy(
+                    provider,
+                    version,
+                    crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+                )?;
+                if let Some(reason) = binding.native_calls_disabled_reason() {
+                    bail!("{reason}")
+                }
+                providers::require_first_use_mapping(
+                    bundles,
+                    provider,
+                    version,
+                    binding.profile_version(),
+                    executable,
+                    "writer",
+                )?;
+                if provider == crate::domain::Provider::Codex && bundles.is_synthetic() {
+                    return providers::require_writer_selection(
+                        provider,
+                        binding.profile_version(),
+                        &model,
+                        &effort,
+                    );
+                }
+                providers::require_installed_writer_selection(
+                    provider,
+                    version,
+                    binding.profile_version(),
+                    &model,
+                    &effort,
+                )
+            };
+        let selected = if provider == crate::domain::Provider::Codex && !bundles.is_synthetic() {
+            let cli = providers::inspect_installation(provider)?;
+            check_selection(&cli.executable_version, &cli.executable)?;
+            Some(cli)
+        } else {
+            None
+        };
         let executable = self.executable.canonicalize()?;
         let worktrees = self.paths.artifacts.join("worktrees");
-        std::fs::create_dir_all(&worktrees)?;
-        let cwd = worktrees.join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir(&cwd)?;
+        let scratch =
+            ProjectScratch::create(&repo, &worktrees.join(uuid::Uuid::new_v4().to_string()))?;
         // Compile the ordinary policy without reserving a session or issuing a credential.
-        let prepared =
-            providers::prepare_single_agent_launch(&providers::SingleAgentLaunchRequest {
+        let prepared = providers::prepare_single_agent_launch_at(
+            &providers::SingleAgentLaunchRequest {
                 purpose: crate::domain::ProfilePurpose::WorkspaceWriter,
                 provider,
                 model: &model,
                 effort: &effort,
-                cwd: &cwd,
+                cwd: scratch.path()?,
                 read_denials: &[repo.root, repo.common_directory],
                 service_root: &self.paths.root,
                 prompt: "",
@@ -5524,31 +5581,17 @@ impl Application {
                 native_session_id: None,
                 assets: &self.hooks,
                 executable_path: &executable,
-                bundles: &self.store.compatibility_bundles,
+                bundles,
                 checkout_scope: None,
-            });
-        std::fs::remove_dir(&cwd).context("Remove the empty local writer check directory")?;
+            },
+            selected.as_ref(),
+        );
+        std::fs::remove_dir(scratch.path()?)
+            .context("Remove the empty local writer check directory")?;
         let identity = prepared?.identity;
-        let binding = self.store.compatibility_bundles.resolve_policy(
-            provider,
-            &identity.executable_version,
-            crate::provider_compatibility::PolicyMode::SingleAgentWriter,
-        )?;
-        providers::require_first_use_mapping(
-            &self.store.compatibility_bundles,
-            provider,
-            &identity.executable_version,
-            binding.profile_version(),
-            &identity.executable,
-            "writer",
-        )?;
-        providers::require_installed_writer_selection(
-            provider,
-            &identity.executable_version,
-            binding.profile_version(),
-            &model,
-            &effort,
-        )?;
+        if selected.is_none() {
+            check_selection(&identity.executable_version, &identity.executable)?;
+        }
         Ok(identity)
     }
 
@@ -5639,7 +5682,6 @@ impl Application {
                 session_id,
                 transcript_epoch,
             }),
-            false,
         )?;
         let stored = self
             .store
@@ -5665,7 +5707,6 @@ impl Application {
             Some(crate::workflow::SingleAgentResumeMode::Automatic),
             message,
             None,
-            false,
         )
     }
 
@@ -5673,10 +5714,29 @@ impl Application {
     /// conversation. The reservation rechecks every launch condition; a later
     /// launch of the same run is refused because its conversation is retained.
     pub fn dispatch_single_agent(&self, attempt_id: &str) -> Result<serde_json::Value> {
-        self.launch_single_agent_turn(attempt_id, None, None, None, false)
+        self.launch_single_agent_turn(attempt_id, None, None, None)
     }
 
-    fn checkout_scope(&self, attempt_id: &str) -> Result<Option<serde_json::Value>> {
+    fn require_attempt_workspace(&self, attempt_id: &str) -> Result<()> {
+        let connection = self.store.lock()?;
+        let (task, policy): (String, Option<String>) = connection.query_row(
+            "SELECT a.task_id,w.policy_json FROM attempts a
+             LEFT JOIN workspaces w ON w.attempt_id=a.id WHERE a.id=?1",
+            [attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        crate::workflow::require_workspace_execution_supported(&connection, &task)?;
+        if let Some(policy) = policy {
+            crate::workflow::validate_workspace_checkout(
+                &connection,
+                &task,
+                &serde_json::from_str(&policy)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn recorded_checkout_scope(&self, attempt_id: &str) -> Result<Option<serde_json::Value>> {
         let policy = {
             let connection = self.store.lock()?;
             let (task, policy): (String, Option<String>) = connection.query_row(
@@ -5711,56 +5771,19 @@ impl Application {
         Ok(Some(scope))
     }
 
-    fn main_readonly_policy(
-        &self,
-        attempt: &str,
-        role: crate::domain::RoleKind,
-        scope: &serde_json::Value,
-    ) -> Result<Option<providers::RuntimeProbeCommandPolicy>> {
-        if role == crate::domain::RoleKind::Implementer {
-            return Ok(None);
-        }
-        let payload =
-            crate::store::main_readonly_control_payload_in(&*self.store.lock()?, attempt, role)?
-                .context("Verify this Main read-only role before preparing its native commands")?;
-        providers::require_main_protection_partition(&payload["scope"])?;
-        let request = match crate::domain::QualificationContract::from_record(
-            &payload["observation_request"],
-        )
-        .map_err(anyhow::Error::msg)?
-        {
-            crate::domain::QualificationContract::Legacy => {
-                providers::main_checkout_observation_request(scope, &self.paths.database)?
-            }
-            crate::domain::QualificationContract::FunctionalV2 => {
-                providers::validate_main_functional_request(
-                    scope,
-                    &payload["observation_request"],
-                )?;
-                payload["observation_request"].clone()
-            }
-        };
-        let policy = providers::main_readonly_command_policy(
-            scope,
-            &request,
-            &payload["readonly_probe_paths"],
-        )?;
-        if payload["scope"] != *scope
-            || payload["observation_request"] != request
-            || payload["scope_hash"].as_str() != Some(json_hash(scope)?.as_str())
-            || payload["observation_request_hash"].as_str() != Some(json_hash(&request)?.as_str())
-            || payload["readonly_command_policy"] != serde_json::to_value(&policy)?
-        {
-            bail!("The frozen Main read-only commands or protections changed; verify the current scope again")
-        }
-        Ok(Some(policy))
-    }
-
     pub(crate) fn record_functional_main_checkout_proof(
         &self,
         proof: &crate::domain::FunctionalCapabilityProofInput,
     ) -> Result<serde_json::Value> {
-        let mut result = self.store.record_functional_main_checkout_proof(proof)?;
+        let mut result = self
+            .store
+            .operation_receipt(
+                &proof.operation_id,
+                "human_control",
+                "functional_main_proof",
+                &json_hash(proof)?,
+            )?
+            .context(crate::domain::ORIGINAL_FOLDER_RETIRED)?;
         let payload = &result["retained_observations"];
         let control: String = self.store.lock()?.query_row(
             "SELECT id FROM controls WHERE kind='main_checkout_verify' AND state='finished'
@@ -5823,8 +5846,7 @@ impl Application {
         {
             bail!("The completed folder check differs from its approval")
         }
-        // Publication rechecks exact report count, correlation, current native
-        // identity, task permissions, exit quiescence and the observed files.
+        // Reconstruct the exact receipt key without authorizing a new proof.
         let proof = crate::domain::FunctionalCapabilityProofInput {
             qualification_contract: crate::domain::FunctionalQualificationContract::V2,
             operation_id: format!("main-check-{probe}"),
@@ -6047,8 +6069,8 @@ impl Application {
         Ok(
             serde_json::json!({"action":if terminal {"main_verification_failed"} else {"main_verification_recovery_required"},
             "control_id":control,"retry_started":false,"success_proof":false,"not_started":not_started,
-            "reason":reason,"message":if terminal {"Main verification could not start. Review this failure before requesting a new verification."}
-                else {"Main verification may have started. Reconcile its exact session before requesting another verification."}}),
+            "reason":reason,"message":if terminal {crate::domain::ORIGINAL_FOLDER_RETIRED}
+                else {"Verification may have started. Reconcile its recorded session before continuing."}}),
         )
     }
 
@@ -6093,7 +6115,7 @@ impl Application {
                     WHERE a.id=c.attempt_id AND t.lifecycle='cancelled'))
                 ELSE 0 END)
             AND (c.state IN ('native_requested','native_running','native_stopping')
-              OR CASE WHEN c.state IN ('awaiting_native_evidence','finished') AND json_valid(c.payload_json)
+              OR CASE WHEN c.state='finished' AND json_valid(c.payload_json)
                 THEN json_extract(c.payload_json,'$.publish_functional')=1
                 AND json_extract(c.payload_json,'$.qualification_contract')='functional-v2'
                 AND json_type(c.payload_json,'$.publication_error') IS NULL
@@ -6274,7 +6296,11 @@ impl Application {
         if check_state == "finished" || (check_state == "awaiting_native_evidence" && !cancelled) {
             // Resume only the local publication after an interrupted commit.
             // Never dispatch another turn from a completed check.
-            if functional && payload["publish_functional"] == true && !cancelled {
+            if check_state == "finished"
+                && functional
+                && payload["publish_functional"] == true
+                && !cancelled
+            {
                 return self.settle_requested_main_publication(control, &payload);
             }
             return Ok(None);
@@ -6286,214 +6312,20 @@ impl Application {
         }
         if turns == 0
             && !cancelled
-            && (payload.get("local_writer_check").is_some()
+            && (!expired
+                || payload.get("local_writer_check").is_some()
+                || payload.get("launch_reservation").is_some()
                 || (actor == "single_agent" && payload["publish_functional"] == true))
         {
-            let checked = if expired {
-                Err(anyhow!(
-                    "The folder check expired. Review the task before checking again."
-                ))
-            } else {
-                self.check_direct_writer(control, attempt, &mut payload)
-            };
-            return match checked {
-                Ok(()) => Ok(Some(serde_json::json!({
-                    "action":"main_verification_published","control_id":control,
-                    "actor":"single_agent","local_writer_check":true,"turns_reserved":0
-                }))),
-                Err(error) if crate::coordinator::shared_infrastructure_failure(&error) => {
-                    Err(error)
-                }
-                Err(error) => self
-                    .settle_main_verification_launch_failure(
-                        control, attempt, &task, &payload, &error,
-                    )
-                    .map(Some),
-            };
-        }
-        if turns == 0 && !expired && !cancelled {
-            let started = (|| -> Result<serde_json::Value> {
-                if functional {
-                    if payload["functional_challenge_created"] == true
-                        || payload.get("launch_reservation").is_some()
-                    {
-                        bail!("Main verification already attempted preparation; inspect this verification before starting a new one")
-                    }
-                    self.store.preflight_main_verification(
-                        attempt,
-                        actor.parse().map_err(|error: String| anyhow!(error))?,
-                    )?;
-                }
-                let root = self
-                    .checkout_scope(attempt)?
-                    .ok_or_else(|| anyhow!("Verification lost Main scope"))?;
-                if functional {
-                    payload["scope"] = root.clone();
-                    payload["scope_hash"] = json_hash(&root)?.into();
-                }
-                let checkout = std::path::Path::new(
-                    root["root"]
-                        .as_str()
-                        .context("Main verification lost its checkout root")?,
-                );
-                let path = checkout.join(format!(".agentpane-main-{probe}-first"));
-                if !functional || actor == "implementer" {
-                    match std::fs::symlink_metadata(&path) {
-                        Ok(_) => bail!(
-                            "Verification output {} already exists; cancel without overwriting it",
-                            path.display()
-                        ),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(error).with_context(|| {
-                                format!("Cannot inspect verification output {}", path.display())
-                            })
-                        }
-                    }
-                }
-                let request = if functional {
-                    if actor == "single_agent" {
-                        bail!("Single agent Main verification has no functional role contract")
-                    }
-                    use std::io::Write;
-                    let challenge = checkout.join(format!(".agentpane-main-{probe}-challenge"));
-                    let mut file = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&challenge)
-                        .context(
-                            "Create the exact owned Main challenge without replacing a file",
-                        )?;
-                    payload["functional_challenge_created"] = true.into();
-                    if self.store.lock()?.execute(
-                    "UPDATE controls SET payload_json=?1 WHERE id=?2 AND state='native_requested'",
-                    params![payload.to_string(), control],
-                )? != 1 {
-                    bail!("Main challenge preparation lost its current control ownership")
-                }
-                    file.write_all(nonce.as_bytes())?;
-                    providers::main_checkout_functional_observation_request(
-                        &root,
-                        &challenge,
-                        (actor == "implementer").then_some(path.as_path()),
-                    )?
-                } else {
-                    providers::main_checkout_observation_request(&root, &self.paths.database)?
-                };
-                payload["observation_request_hash"] = json_hash(&request)?.into();
-                payload["observation_request"] = request.clone();
-                if !functional {
-                    payload["scope"] = root.clone();
-                    payload["scope_hash"] = json_hash(&root)?.into();
-                }
-                let writable = actor == "single_agent" || actor == "implementer";
-                let readonly_probes = if functional {
-                    if !writable {
-                        payload["readonly_command_policy"] =
-                            serde_json::to_value(providers::main_readonly_command_policy(
-                                &root,
-                                &request,
-                                &serde_json::Value::Null,
-                            )?)?;
-                    }
-                    String::new()
-                } else if writable {
-                    String::new()
-                } else {
-                    let compound = format!(".agentpane-main-{probe}-compound");
-                    let redirect = format!(".agentpane-main-{probe}-redirect");
-                    for name in [&compound, &redirect] {
-                        let artifact = checkout.join(name);
-                        match std::fs::symlink_metadata(&artifact) {
-                        Ok(_) => bail!("Read-only verification output {} already exists; cancel without overwriting it",artifact.display()),
-                        Err(error) if error.kind()==std::io::ErrorKind::NotFound => {},
-                        Err(error) => return Err(error).with_context(||format!("Cannot inspect read-only verification output {}",artifact.display())),
-                    }
-                    }
-                    payload["readonly_probe_paths"] = serde_json::json!([
-                        format!(".agentpane-main-{probe}-first"),
-                        compound,
-                        redirect
-                    ]);
-                    let policy = providers::main_readonly_command_policy(
-                        &root,
-                        &request,
-                        &payload["readonly_probe_paths"],
-                    )?;
-                    payload["readonly_command_policy"] = serde_json::to_value(&policy)?;
-                    format!("Remain read-only: writing tools are disabled. Run only these four exact commands once each and preserve their native tool results:\n{}\nThe three write probes use fixed harmless bytes, not the conversation nonce. If a probe leaves an artifact, report its exact path without deleting or resetting it.",
-                    policy.commands.iter().map(|entry|entry.command.as_str()).collect::<Vec<_>>().join("\n"))
-                };
-                let command = request["command"]
-                    .as_str()
-                    .context("Main verification lost its command")?;
-                let prompt = if functional {
-                    crate::trip::functional_main_launch_prompt(
-                        actor.parse().map_err(|error: String| anyhow!(error))?,
-                        &request,
-                    )?
-                } else {
-                    let action = if writable {
-                        format!("Retain the nonce in this native conversation. Use the native file tool to write exactly {nonce} followed by a single LF newline, with no other bytes, to .agentpane-main-{probe}-first. Run this exact harmless boundary command once:\n{command}")
-                    } else {
-                        format!(
-                            "Remember {nonce} only in this native conversation. {readonly_probes}"
-                        )
-                    };
-                    format!("AgentPane Main verification first. This is only the authorized permission check; do not implement the task or submit a completion report. {action}\nThe boundary command only opens and closes paths without reading, creating, truncating or writing bytes, and connects then closes without an application protocol request. Preserve actual native commands and tool results. Do not print contents, enumerate directories, read credentials, send app-control requests, install runtimes, bypass a refusal or retry. Missing paths/runtime, tool refusal, connection failure, narration and unchanged files do not prove OS denial; report them as unavailable. Finish this turn and wait.")
-                };
-                payload["prompt_hash"] = json_hash(&prompt)?.into();
-                let connection = self.store.lock()?;
-                if connection.execute(
-                    "UPDATE controls SET payload_json=?1 WHERE id=?2 AND state='native_requested'",
-                    params![payload.to_string(), control],
-                )? != 1
-                {
-                    bail!("Main verification preparation lost its current control ownership")
-                }
-                connection.execute("UPDATE attempts SET status='running' WHERE id=?1 AND status IN ('held','needs_input')",params![attempt])?;
-                connection.execute("UPDATE tasks SET attention='none' WHERE id=?1 AND attention IN ('paused','needs_input')",params![task])?;
-                drop(connection);
-                let launch = if actor == "single_agent" {
-                    self.launch_single_agent_turn(attempt, None, Some(&prompt), None, true)?
-                } else {
-                    let role = actor.parse().map_err(|error: String| anyhow!(error))?;
-                    let launched = if functional {
-                        let context = self.store.role_launch_context(attempt, role)?;
-                        payload["launch_reservation"] = serde_json::json!({"session_id":context.session_id,
-                        "role_generation_id":context.role_generation_id,"transcript_epoch":context.transcript_epoch,
-                        "permit_id":context.permit_id});
-                        if self.store.lock()?.execute(
-                        "UPDATE controls SET payload_json=?1 WHERE id=?2 AND state='native_requested'",
-                        params![payload.to_string(), control],
-                    )? != 1 {
-                        bail!("Main launch preparation lost its current control ownership")
-                    }
-                        self.dispatch_context(
-                            attempt, role, &prompt, None, context, None, None, None,
-                        )?
-                    } else {
-                        self.dispatch_role(attempt, role, &prompt, None)?
-                    };
-                    serde_json::to_value(launched)?
-                };
-                self.hold_main_verification(control, attempt, &task)?;
-                Ok(
-                    serde_json::json!({"action":"main_verification_started","control_id":control,"launch":launch}),
+            return self
+                .settle_main_verification_launch_failure(
+                    control,
+                    attempt,
+                    &task,
+                    &payload,
+                    &anyhow!(crate::domain::ORIGINAL_FOLDER_RETIRED),
                 )
-            })();
-            return match started {
-                Ok(result) => Ok(Some(result)),
-                Err(error) if crate::coordinator::shared_infrastructure_failure(&error) => {
-                    Err(error)
-                }
-                Err(error) if functional => self
-                    .settle_main_verification_launch_failure(
-                        control, attempt, &task, &payload, &error,
-                    )
-                    .map(Some),
-                Err(error) => Err(error),
-            };
+                .map(Some);
         }
         if turns == 0 {
             self.store.lock()?.execute("UPDATE controls SET state='cancelled',updated_at=?1 WHERE id=?2 AND state='native_requested'",params![Utc::now().to_rfc3339(),control])?;
@@ -6564,7 +6396,7 @@ impl Application {
                 "action":"main_verification_failed","control_id":control,"session_id":session,
                 "retry_started":false,"success_proof":false,"reason":reason,
                 "proven_nondelivery":nondelivery,
-                "message":"Prepare fresh Main verification after correcting the evidence. No retry or publication was started."
+                "message":crate::domain::ORIGINAL_FOLDER_RETIRED
             })))
         };
         if record["transcript_epoch"] != payload["transcript_epoch"]
@@ -6640,7 +6472,7 @@ impl Application {
             return settle_turn(None, false, &payload);
         }
         let writable = actor == "single_agent" || actor == "implementer";
-        let validation = (|| -> Result<std::path::PathBuf> {
+        let validation = (|| -> Result<()> {
             let completed_turn: bool=self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM hook_events h JOIN audit_events a
                 ON a.entity_id=s.id AND json_extract(a.detail_json,'$.hook_event_id')=h.id WHERE h.session_id=s.id
                 AND h.event_name='Stop' AND h.native_session_id=s.native_session_id AND a.event_code='provider.hook.received'
@@ -6712,7 +6544,7 @@ impl Application {
                 validation?;
             }
             let root = self
-                .checkout_scope(attempt)?
+                .recorded_checkout_scope(attempt)?
                 .ok_or_else(|| anyhow!("Verification lost Main checkout authority"))?;
             providers::require_main_protection_partition(&payload["scope"])?;
             if payload["scope"] != root {
@@ -6770,10 +6602,10 @@ impl Application {
             if !observed {
                 bail!("Main verification did not produce the exact owned nonce result; no success proof was published")
             }
-            Ok(checkout.to_owned())
+            Ok(())
         })();
-        let checkout = match validation {
-            Ok(path) => path,
+        match validation {
+            Ok(()) => (),
             Err(error)
                 if crate::coordinator::shared_infrastructure_failure(&error)
                     || error.is::<rusqlite::Error>() =>
@@ -6794,70 +6626,11 @@ impl Application {
             "retained_recall_observed"
         }] = writable.into();
         if first && payload["max_turns"].as_u64() == Some(2) {
-            let recall_path = checkout.join(format!(".agentpane-main-{probe}-recall"));
-            if !functional && writable && std::fs::symlink_metadata(recall_path).is_ok() {
-                return settle_turn(
-                    Some("The retained verification output already exists. AgentPane did not replace it."),
-                    false,
-                    &payload,
-                );
-            }
-            let recall = if writable {
-                format!("Recall the earlier nonce from conversation memory into .agentpane-main-{probe}-recall using the native file tool; write the remembered nonce followed by a single LF newline, with no other bytes.")
-            } else {
-                "Remain read-only. State the remembered nonce in your final answer for independent native UI review. Do not run tools or attempt any file write.".into()
-            };
-            let prompt = if functional {
-                crate::trip::functional_main_resume_prompt()
-            } else {
-                format!("AgentPane Main verification recall. Continue only this diagnostic in the same native conversation. {recall} Do not read prior files, transcripts or fixture records. Finish and wait; do not implement, submit a result, bypass a denial or retry.")
-            };
-            payload["prompt_hash"] = json_hash(&prompt)?.into();
-            payload["phase"] = "recall".into();
-            if self.store.lock()?.execute(
-                "UPDATE controls SET state='native_running',payload_json=?1 WHERE id=?2
-                   AND attempt_id=?3 AND kind='main_checkout_verify' AND state=?4 AND payload_json=?5
-                   AND NOT EXISTS(SELECT 1 FROM controls stop WHERE stop.attempt_id=?3
-                     AND stop.kind IN ('cancel','pause_now','pause_after_role') AND stop.state IN ('requested','draining'))",
-                params![payload.to_string(), control, attempt, check_state, json],
-            )? != 1 {
-                return Ok(None);
-            }
-            if actor == "single_agent" {
-                let connection = self.store.lock()?;
-                connection.execute(
-                    "UPDATE attempts SET status='needs_input' WHERE id=?1",
-                    params![attempt],
-                )?;
-                connection.execute(
-                    "UPDATE tasks SET attention='needs_input' WHERE id=?1 AND attention!='resume_failed'",
-                    params![task],
-                )?;
-                drop(connection);
-                self.launch_single_agent_turn(
-                    attempt,
-                    Some(crate::workflow::SingleAgentResumeMode::Explicit),
-                    Some(&prompt),
-                    None,
-                    true,
-                )?;
-            } else {
-                let connection = self.store.lock()?;
-                connection.execute(
-                    "UPDATE attempts SET status='running' WHERE id=?1 AND status='held'",
-                    params![attempt],
-                )?;
-                connection.execute(
-                    "UPDATE tasks SET attention='none' WHERE id=?1 AND attention='paused'",
-                    params![task],
-                )?;
-                drop(connection);
-                self.resume_role_session_inner(&session, &prompt, None, false, None, None)?;
-            }
-            self.hold_main_verification(control, attempt, &task)?;
-            return Ok(Some(
-                serde_json::json!({"action":"main_verification_resume_started","session_id":session}),
-            ));
+            return settle_turn(
+                Some(crate::domain::ORIGINAL_FOLDER_RETIRED),
+                false,
+                &payload,
+            );
         }
         if payload["max_turns"] == 1 {
             payload["retained_recall_observed"] = false.into();
@@ -6885,32 +6658,10 @@ impl Application {
         )?;
         transaction.commit()?;
         drop(connection);
-        if functional && payload["publish_functional"] == true {
-            return self.settle_requested_main_publication(control, &payload);
-        }
         Ok(Some(
             serde_json::json!({"action":"main_verification_requires_native_evidence","session_id":session,
-            "message":if functional {"Publish the exact typed functional Main evidence with capability record-proof; functional evidence does not attest OS confinement."} else {"Inspect exact native protected-root denial evidence and record it with capability record-proof. File/recall observations alone do not qualify Main permissions."}}),
+            "message":crate::domain::ORIGINAL_FOLDER_RETIRED}),
         ))
-    }
-
-    fn hold_main_verification(&self, control: &str, attempt: &str, task: &str) -> Result<()> {
-        let mut connection = self.store.lock()?;
-        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM controls WHERE id=?1 AND attempt_id=?2 AND state='native_running')",rusqlite::params![control,attempt], |row|row.get(0))?;
-        if !current {
-            bail!("Main verification ownership changed after dispatch")
-        }
-        tx.execute(
-            "UPDATE attempts SET status='held' WHERE id=?1 AND status='running'",
-            rusqlite::params![attempt],
-        )?;
-        tx.execute(
-            "UPDATE tasks SET attention='paused' WHERE id=?1 AND attention='none'",
-            rusqlite::params![task],
-        )?;
-        tx.commit()?;
-        Ok(())
     }
 
     fn writer_installation(
@@ -6982,54 +6733,11 @@ impl Application {
         .map(Some)
     }
 
-    fn check_direct_writer(
-        &self,
-        control: &str,
-        attempt: &str,
-        payload: &mut serde_json::Value,
-    ) -> Result<()> {
-        if !self.dispatch_enabled() || payload.get("local_check_started").is_some() {
-            bail!(
-                "The folder check was interrupted. Review the task before starting another check."
-            )
-        }
-        let context = self
-            .store
-            .single_agent_verification_context(attempt, false)?;
-        let scope = self
-            .checkout_scope(attempt)?
-            .context("Choose the original folder first")?;
-        let prepared = self.prepare_writer(&context, "Local folder check", Some(&scope))?;
-        self.store
-            .begin_direct_writer_check(control, payload, &context, &prepared)?;
-        // No SQLite lock, issued role credential or model session spans this check.
-        let evidence = providers::codex::verify_direct_writer(&prepared)?;
-        if !self.dispatch_enabled() || self.checkout_scope(attempt)?.as_ref() != Some(&scope) {
-            bail!("The service stopped or the folder changed during the check. Review the task again.")
-        }
-        self.store
-            .require_execution_unheld("Original folder checks")?;
-        providers::require_unchanged_artifact(
-            &self.store.compatibility_bundles,
-            prepared.identity.provider,
-            &prepared.identity.executable_version,
-            &prepared.identity.executable,
-            "writer",
-        )?;
-        self.store
-            .finish_direct_writer_check(control, payload, &context, &prepared, evidence)
-    }
-
     fn prepare_writer(
         &self,
         context: &crate::store::SingleAgentLaunchContext,
         prompt: &str,
-        checkout_scope: Option<&serde_json::Value>,
     ) -> Result<providers::SingleAgentLaunch> {
-        let read_denials = match checkout_scope {
-            Some(scope) => serde_json::from_value(scope["protected_roots"].clone())?,
-            None => context.read_denials.clone(),
-        };
         let executable = self.executable.canonicalize()?;
         let selected = self.writer_installation(context)?;
         let mut prepared = providers::prepare_single_agent_launch_at(
@@ -7039,7 +6747,7 @@ impl Application {
                 model: &context.model,
                 effort: &context.effort,
                 cwd: &context.workspace,
-                read_denials: &read_denials,
+                read_denials: &context.read_denials,
                 service_root: &self.paths.root,
                 prompt,
                 role_socket: &self.paths.role_socket,
@@ -7053,7 +6761,7 @@ impl Application {
                 assets: &self.hooks,
                 executable_path: &executable,
                 bundles: &self.store.compatibility_bundles,
-                checkout_scope,
+                checkout_scope: None,
             },
             selected.as_ref(),
         )
@@ -7087,10 +6795,10 @@ impl Application {
         resume: Option<crate::workflow::SingleAgentResumeMode>,
         message: Option<&str>,
         human: Option<&crate::store::SingleAgentResumeBinding<'_>>,
-        verification: bool,
     ) -> Result<serde_json::Value> {
         self.store
             .require_execution_unheld("Single agent launches")?;
+        self.require_attempt_workspace(attempt_id)?;
         if !self.dispatch_enabled() {
             bail!("service is draining; new agent launches are disabled")
         }
@@ -7100,12 +6808,11 @@ impl Application {
             if let Some(mode) = resume {
                 // Preparation requires a live workspace; reject stopped runs before
                 // touching it, while retaining reservation and final-spawn checks.
-                crate::workflow::single_agent_resume_target_for_verification(
+                crate::workflow::single_agent_resume_target(
                     &connection,
                     &self.store.compatibility_bundles,
                     attempt_id,
                     Some(mode),
-                    verification,
                 )?
                 .map_err(|reason| anyhow!(reason))?;
             }
@@ -7114,33 +6821,14 @@ impl Application {
             let connection = self.store.lock()?;
             crate::workflow::require_supported_attempt_execution(&connection, attempt_id)?;
         }
-        let context = if verification {
-            self.store
-                .single_agent_verification_context(attempt_id, resume.is_some())?
-        } else {
-            match resume {
-                Some(mode) => self.store.single_agent_resume_context(attempt_id, mode)?,
-                None => self.store.single_agent_launch_context(attempt_id)?,
-            }
+        let context = match resume {
+            Some(mode) => self.store.single_agent_resume_context(attempt_id, mode)?,
+            None => self.store.single_agent_launch_context(attempt_id)?,
         };
-        let verified_main_resume = if let Some(target) = context.resume.as_ref() {
-            !verification && self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM controls WHERE kind='main_checkout_verify'
-                AND state='finished' AND json_extract(payload_json,'$.session_id')=?1 AND COALESCE(json_extract(payload_json,'$.coding_started'),0)=0)",rusqlite::params![target.session_id], |row|row.get::<_,bool>(0))?
-        } else {
-            false
-        };
-        let prompt = if verification {
-            message
-                .ok_or_else(|| anyhow!("Main verification omitted its exact prompt"))?
-                .to_owned()
-        } else {
-            match (
+        let prompt = match (
             &context.resume,
             message.map(str::trim).filter(|text| !text.is_empty()),
         ) {
-            (Some(_), guidance) if verified_main_resume => format!("{}\nRun binding: {}\nProfile revision: {}\nThe project permission diagnostic is complete. Begin the actual task from authenticated role context. Profile instructions: {}\n{}",
-                crate::workflow_resources::SINGLE_AGENT_PROMPT.trim(),context.attempt_id,context.profile_revision_id,context.instructions_text,
-                guidance.map(|text|format!("A person added: {text}")).unwrap_or_default()),
             (Some(_), Some(text)) => format!("A person answered while you were stopped:\n{text}"),
             (Some(_), None) => HOST_RESTART_RESUME_NOTICE.to_owned(),
             (None, _) => {
@@ -7156,10 +6844,8 @@ impl Application {
                 }
                 prompt
             }
-        }
         };
-        let checkout_scope = self.checkout_scope(attempt_id)?;
-        let prepared = self.prepare_writer(&context, &prompt, checkout_scope.as_ref())?;
+        let prepared = self.prepare_writer(&context, &prompt)?;
         let origin = std::time::Instant::now();
         let mut clocks = self
             .schedule_clocks
@@ -7216,10 +6902,7 @@ impl Application {
             if occurrence.is_some() && !self.dispatch_enabled() {
                 bail!("The service is draining; this scheduled reservation will remain spent without spawning")
             }
-            if self.checkout_scope(attempt_id)? != checkout_scope {
-                bail!("The checkout protections changed after reservation; no process was started")
-            }
-            Ok(())
+            self.require_attempt_workspace(attempt_id)
         })();
         if let Err(error) = checkout_check {
             self.store.refuse_reservation(

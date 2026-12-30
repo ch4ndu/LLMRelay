@@ -88,7 +88,7 @@ impl Context<'_> {
         let grant = self.scope.authorize()?;
         ensure!(!self.app.is_draining(), Failure::Blocked);
         match &self.action.change {
-            Change::Decide { target, .. } => {
+            Change::Decide { target, decision } => {
                 ensure!(
                     target.request_boot == self.app.service_boot_id(),
                     Failure::Replaced
@@ -100,9 +100,14 @@ impl Context<'_> {
                     self.app.service_boot_id(),
                     &live,
                 )?;
+                let request = requests
+                    .iter()
+                    .find(|p| &p.target == target)
+                    .context(Failure::Replaced)?;
+                // Older phones ignore denyOnly and keep BLOCKED as unresolved.
                 ensure!(
-                    requests.iter().any(|p| &p.target == target),
-                    Failure::Replaced
+                    !request.deny_only || matches!(decision, Decision::Deny),
+                    Failure::Unsupported
                 );
             }
             change => {

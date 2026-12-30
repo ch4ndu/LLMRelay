@@ -33,8 +33,9 @@ struct QueuePreview {
         let position: Int?
         let plan: J
         var id: String { task.id }
-        var prepareOnly: Bool { task["attention"] == "run_next_requested" }
+        var prepareOnly: Bool { task.isolatedTask && task["attention"] == "run_next_requested" }
         var exception: String? {
+            guard task.isolatedTask else { return nil }
             if readiness == .requested { return "Start requested" }
             if prepareOnly { return agentCheck ? "Agent check · Prepare only" : "Prepare only" }
             if agentCheck { return "Agent check" }
@@ -73,7 +74,10 @@ struct QueuePreview {
             let blocker = decision["primary_blocker"]
             var readiness = restoreHeld ? QueueReadiness.waiting : queue.queueReadiness
             let reason: String
-            if let active = starts[task.id]?.first, active["version"] == task["version"], active["reason"].present {
+            if !task.isolatedTask {
+                readiness = .waiting
+                reason = queue.progress.message
+            } else if let active = starts[task.id]?.first, active["version"] == task["version"], active["reason"].present {
                 readiness = .requested
                 reason = active["reason"].text
             } else if restoreHeld {
@@ -95,9 +99,7 @@ struct QueuePreview {
                 readiness = .waiting
                 reason = wait
             } else if readiness == .manual {
-                reason = task["workspace_mode"] == "main_checkout"
-                    ? originalFolderStartNotice
-                    : "Open the task to choose Start or Prepare only."
+                reason = "Open the task to choose Start or Prepare only."
             } else if readiness == .unknown {
                 reason = "Refresh the board to check this task."
             } else if blocker["code"] == decision["reason_code"],
@@ -132,24 +134,19 @@ struct QueuePreview {
             if acceptedLocally(owner) {
                 return "“\(title)” still reserves a workspace. Check the repository and delivery status."
             }
-            if task["workspace_mode"] == "isolated_worktree" && task["workflow"]["allow_parallel"].flag {
-                return "Waiting for “\(title)” before starting in parallel."
+            if owner.mainCheckout { return "Waiting for “\(title)” to release the original folder." }
+            if owner.isolatedTask && !owner["workflow"]["allow_parallel"].flag {
+                return "“\(title)” is set to Run alone. It must release this repository first."
             }
-            return owner["workspace_mode"] == "main_checkout"
-                ? "Waiting for “\(title)” to release the original folder."
-                : "Waiting for “\(title)” in a separate workspace to finish."
+            return task["workflow"]["allow_parallel"].flag
+                ? "Waiting for “\(title)” to release this repository."
+                : "Run alone · Waiting for “\(title)” to finish."
         case "scheduler.global_capacity_full", "scheduler.project_capacity_full":
-            // A slot can open while another task still owns the original folder.
             if blocker["message"].present { return blocker["message"].text }
             let owners = evidence["claims"].items.compactMap { byID[$0["task_id"].text] }.filter { !state.parkedTask($0) }
             guard !owners.isEmpty else { return nil }
             let limit = code == "scheduler.project_capacity_full"
                 ? "This project has reached its task limit." : "All app task places are in use."
-            if task["workspace_mode"] == "main_checkout",
-               let owner = owners.first(where: { $0["workspace_mode"] == "main_checkout" }) {
-                let review = owner["lifecycle"] == "awaiting_review" ? " It is ready for review." : ""
-                return "\(limit) “\(owner["title"].text)” still holds the original folder.\(review)"
-            }
             if let owner = owners.first(where: acceptedLocally) {
                 return "\(limit) Check the remaining activity for “\(owner["title"].text)”."
             }
@@ -176,7 +173,10 @@ struct QueuePreview {
         if rows.contains(where: { $0.plan.fields["task_branch"] != nil }) { lines.append(localReviewNotice) }
         for row in rows where row.task.isolatedTask && !row.agentCheck {
             let name = row.plan["branch"].present ? row.plan["branch"].text : "Unconfirmed"
-            lines.append("• \(row.task["title"].text) · \(row.task.taskConcurrency) · Starting branch · \(name)")
+            lines.append("• \(row.task["title"].text) · Separate workspace · \(row.task.taskConcurrency) · Starting branch · \(name)")
+        }
+        for row in rows where row.task.mainCheckout {
+            lines.append("• \(row.task["title"].text) · Original folder · On hold. \(row.reason)")
         }
         let exceptions = rows.filter { !$0.prepareOnly }.compactMap { row in
             row.exception.map { "• \(row.task["title"].text) · \($0)" }
@@ -280,7 +280,7 @@ private struct QueueSheet: View {
                             let manual = project["queue_paused"].flag
                             Text(manual ? "Manual · You choose when to start" : "Automatic · Ready tasks can start on their own")
                                 .font(.headline)
-                            Text("Original folder tasks need Automatic starts and an idle project. A separate workspace may join later when Run alone is off and there is room.")
+                            Text("Each task uses a separate workspace. Run alone waits for the repository to be free. Later starts can also wait behind an earlier eligible Run alone task.")
                             Text(verbatim: "App · " + model.state.taskLimitRow(.null).placeUsage)
                             let row = model.state.taskLimitRow(project["id"])
                             let version = model.state["capacity"]["version"]

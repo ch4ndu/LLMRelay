@@ -3,8 +3,8 @@ use agentpane::{
     config::InstancePaths,
     control::{self, ControlRequest},
     domain::{
-        AttentionActionKind, AttentionTarget, CapabilityStatus, HookEnvelope, HumanCommand,
-        LaunchConfig, Provider, RoleKind, RoleOverride, SessionOwner, ValidationLaunchRequest,
+        AttentionActionKind, AttentionTarget, HookEnvelope, HumanCommand, LaunchConfig, Provider,
+        RoleKind, RoleOverride, SessionOwner, ValidationLaunchRequest,
     },
     operations::Application,
     providers::{self, PreparedLaunch},
@@ -12,6 +12,7 @@ use agentpane::{
     supervisor::Supervisor,
     task_cli::{self, RoleOperation, RoleRequest},
     workflow,
+    workspace::{self, RepositoryInfo},
 };
 use base64::Engine;
 
@@ -462,7 +463,10 @@ impl Drop for T10ManualTerminalInput {
     }
 }
 
-struct T10Cleanup {
+// HOME and PATH are process-wide. Hold this while a test replaces them with its own probes.
+static PROVIDER_ENVIRONMENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct PtyFixtureCleanup {
     root: std::path::PathBuf,
     socket_dir: Option<std::path::PathBuf>,
     original_home: Option<std::ffi::OsString>,
@@ -476,7 +480,7 @@ struct T10Cleanup {
     retain_files: bool,
 }
 
-impl Drop for T10Cleanup {
+impl Drop for PtyFixtureCleanup {
     fn drop(&mut self) {
         for release in &self.releases {
             let _ = std::fs::write(release, b"release");
@@ -652,6 +656,88 @@ async fn t10_pty_failure_child(mode: &str) {
     t10_wait_for_marker(&directory.join("release")).await;
 }
 
+fn repository_and_worktree(root: &std::path::Path) -> (RepositoryInfo, std::path::PathBuf) {
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("tracked"), "fixture\n").unwrap();
+    for arguments in [
+        ["init", "-q", "-b", "main"].as_slice(),
+        &["add", "--", "tracked"],
+        &[
+            "-c",
+            "user.useConfigOnly=true",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    ] {
+        let mut git = std::process::Command::new("git");
+        git.current_dir(&project).args(arguments);
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"GIT_") {
+                git.env_remove(key);
+            }
+        }
+        // Git diagnostics can include the configured identity.
+        assert!(
+            git.output().unwrap().status.success(),
+            "fixture Git {} failed",
+            arguments[0]
+        );
+    }
+    let repository = workspace::inspect(&project).unwrap();
+    let worktree = root.join("worktree");
+    workspace::create_detached_worktree(&repository, &worktree, &repository.head).unwrap();
+    (repository, worktree)
+}
+
+// `launched` handles the recorded command when the parent marks the launch. Anything else is refused.
+fn install_role_probe(root: &std::path::Path, name: &str, version: &str, launched: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = root.join("provider-version-probes").join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--version\" ]; then\n  printf '%s\\n' '{version}'\n  exit 0\nfi\n{launched}\nprintf '%s\\n' 'Host-test fixture refuses provider execution.' >&2\nexit 64\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn marked_test_child(marker: &str, test: &str) -> String {
+    let child = providers::shell_quote(&std::env::current_exe().unwrap().to_string_lossy());
+    format!("if [ \"${marker}\" = \"1\" ]; then\n  exec {child} --exact {test} --nocapture\nfi")
+}
+
+fn install_t10_role_children(root: &std::path::Path) {
+    let launched = marked_test_child("AJ_T10_ROOT", "t10_role_auth_hook_and_human_boundary");
+    for (name, version) in [
+        ("codex", providers::codex::EXACT_CODEX_VERSION),
+        ("claude", providers::claude::EXACT_CLAUDE_VERSION),
+    ] {
+        install_role_probe(root, name, version, &launched);
+    }
+}
+
+fn insert_ready_workspace(
+    database: &rusqlite::Connection,
+    attempt: &str,
+    repository: &RepositoryInfo,
+    worktree: &std::path::Path,
+) {
+    database.execute(
+        "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+         VALUES(?1||'-workspace',?1,?2,?3,?4,?4,json_object('workspace_mode','isolated_worktree','workspace_ownership','owned_worktree'),'ready',?5,?5)",
+        rusqlite::params![attempt, repository.identity, worktree.to_string_lossy(), repository.head, chrono::Utc::now().to_rfc3339()],
+    ).unwrap();
+}
+
 // These local PTY children exercise the host, without running a provider.
 // Bind the actual child image to an embedded role contract in the disposable
 // session, just as a managed launch records its executable and policy.
@@ -686,8 +772,9 @@ async fn t10_pty_failure_cases(
     app: &Application,
     paths: &InstancePaths,
     store: &Store,
-    codex_config: &LaunchConfig,
-    cleanup: &mut T10Cleanup,
+    repository: &RepositoryInfo,
+    worktree: &std::path::Path,
+    cleanup: &mut PtyFixtureCleanup,
 ) {
     let database = rusqlite::Connection::open(&paths.database).unwrap();
     database.pragma_update(None, "foreign_keys", true).unwrap();
@@ -710,31 +797,27 @@ async fn t10_pty_failure_cases(
         let config_id = format!("{task}-config");
         let credential = format!("{task}-credential");
         let guidance = format!("{task}-guidance");
-        let executable = std::env::current_exe().unwrap();
         let provider = if matches!(mode, "failure_without_stop" | "permission_prompt") {
             Provider::Claude
         } else {
             Provider::Codex
         };
-        let mut config = codex_config.clone();
-        if provider == Provider::Claude {
-            config = LaunchConfig {
-                compatibility: None,
-                provider,
-                role: RoleKind::PlanReviewer,
-                executable: executable.clone(),
-                executable_version: providers::claude::EXACT_CLAUDE_VERSION.into(),
-                model: "local-child".into(),
-                effort: "none".into(),
-                cwd: codex_config.cwd.clone(),
-                argv: vec![],
-                environment_keys: vec![],
-                permission_policy: "fixture hook transport".into(),
-                security_policy: serde_json::json!({}),
-                hook_revision: "fixture".into(),
-                capability_status: CapabilityStatus::Unverified,
-            };
-        }
+        let mut launch = providers::prepare_role_launch(
+            provider,
+            RoleKind::PlanReviewer,
+            "local-child",
+            "none",
+            worktree,
+            "fixture IPC only",
+            &paths.role_socket,
+            &token,
+            &generation,
+            &session,
+            None,
+            &app.hooks,
+            &std::env::current_exe().unwrap(),
+        )
+        .unwrap();
         // Only an ordinary task session can own a guidance delivery. The
         // other child processes exercise validation without accepting input.
         let accepts_guidance = mode == "dropped_enter";
@@ -746,8 +829,8 @@ async fn t10_pty_failure_cases(
         if provider == Provider::Claude || accepts_guidance {
             let now = chrono::Utc::now().to_rfc3339();
             database.execute("INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at) VALUES(?1,'t10-project',?1,'in_progress',?2,?2)", rusqlite::params![task,now]).unwrap();
-            database.execute("INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at) VALUES(?1,?2,?1,'plan_review','t10-base',1,?4,?3,?3)", rusqlite::params![attempt,task,now,attempt_status]).unwrap();
-            database.execute("INSERT INTO config_revisions(id,attempt_id,revision,config_json,created_at) VALUES(?1,?2,1,?3,?4)", rusqlite::params![config_id,attempt,serde_json::to_string(&config).unwrap(),now]).unwrap();
+            database.execute("INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at) VALUES(?1,?2,?1,'plan_review',?5,1,?4,?3,?3)", rusqlite::params![attempt,task,now,attempt_status,repository.head]).unwrap();
+            database.execute("INSERT INTO config_revisions(id,attempt_id,revision,config_json,created_at) VALUES(?1,?2,1,?3,?4)", rusqlite::params![config_id,attempt,serde_json::to_string(&launch.config).unwrap(),now]).unwrap();
             database.execute("INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at) VALUES(?1,?2,'plan_reviewer',?4,1,1,'launch_reserved',?1,?3,?3)", rusqlite::params![generation,attempt,now,provider.to_string()]).unwrap();
             database.execute("INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at) VALUES(?1,?2,?3,'[\"report_hook\"]',?4)", rusqlite::params![credential,generation,auth::hash_secret(&token),now]).unwrap();
             reserve_local_pty_role(
@@ -756,7 +839,7 @@ async fn t10_pty_failure_cases(
                 &generation,
                 &epoch,
                 (!accepts_guidance).then_some("T10"),
-                &mut config,
+                &mut launch.config,
             );
         } else {
             let request = ValidationLaunchRequest {
@@ -764,9 +847,9 @@ async fn t10_pty_failure_cases(
                 cell: "T10".into(),
                 provider,
                 role: RoleKind::PlanReviewer,
-                project_path: config.cwd.clone(),
-                model: config.model.clone(),
-                effort: config.effort.clone(),
+                project_path: repository.root.clone(),
+                model: launch.config.model.clone(),
+                effort: launch.config.effort.clone(),
                 prompt: "fixture IPC only".into(),
             };
             store
@@ -774,9 +857,9 @@ async fn t10_pty_failure_cases(
                     &request,
                     &json_hash(&request).unwrap(),
                     "t10-project",
-                    &config.cwd.to_string_lossy(),
-                    &config.cwd.to_string_lossy(),
-                    "t10-base",
+                    &repository.root.to_string_lossy(),
+                    &repository.identity,
+                    &repository.head,
                     &task,
                     &attempt,
                     &format!("{task}-context"),
@@ -786,10 +869,11 @@ async fn t10_pty_failure_cases(
                     &auth::hash_secret(&token),
                     &session,
                     &epoch,
-                    &config,
+                    &launch.config,
                 )
                 .unwrap();
         }
+        insert_ready_workspace(&database, &attempt, repository, worktree);
         assert_eq!(database.query_row("SELECT status||':'||(SELECT lifecycle FROM tasks WHERE id=task_id) FROM attempts WHERE id=?1", rusqlite::params![attempt], |row| row.get::<_,String>(0)).unwrap(), format!("{attempt_status}:in_progress"));
         assert_eq!(
             database
@@ -802,36 +886,19 @@ async fn t10_pty_failure_cases(
             1
         );
         database.execute("INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,created_at) VALUES(?1,?2,?3,'Literal dropped Enter fixture','queued',?4)", rusqlite::params![guidance,attempt,generation,chrono::Utc::now().to_rfc3339()]).unwrap();
-        let launch = PreparedLaunch {
-            config,
-            executable: executable.clone(),
-            arguments: vec![
-                "--exact".into(),
-                "t10_role_auth_hook_and_human_boundary".into(),
-                "--nocapture".into(),
-            ],
-            environment: vec![
-                ("AJ_T10_ROOT".into(), "1".into()),
-                ("AJ_T10_FAILURE_MODE".into(), mode.into()),
-                (
-                    "AJ_T10_CASE_DIR".into(),
-                    directory.to_string_lossy().into_owned(),
-                ),
-                ("AJ_T10_NATIVE_ID".into(), native.clone()),
-                (
-                    "AJ_T10_CWD".into(),
-                    codex_config.cwd.to_string_lossy().into_owned(),
-                ),
-                (
-                    "AGENTPANE_ROLE_SOCKET".into(),
-                    paths.role_socket.to_string_lossy().into_owned(),
-                ),
-                ("AGENTPANE_ROLE_TOKEN".into(), token.clone()),
-                ("AGENTPANE_SESSION_ID".into(), session.clone()),
-            ],
-            supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agentpane")),
-        };
-        assert_eq!(launch.executable, executable);
+        launch.environment.extend([
+            ("AJ_T10_ROOT".into(), "1".into()),
+            ("AJ_T10_FAILURE_MODE".into(), mode.into()),
+            (
+                "AJ_T10_CASE_DIR".into(),
+                directory.to_string_lossy().into_owned(),
+            ),
+            ("AJ_T10_NATIVE_ID".into(), native.clone()),
+            ("AJ_T10_CWD".into(), worktree.to_string_lossy().into_owned()),
+        ]);
+        launch.supervision_executable = env!("CARGO_BIN_EXE_agentpane").into();
+        assert_eq!(launch.executable, launch.config.executable);
+        assert_eq!(launch.arguments, launch.config.argv);
         cleanup.sessions.push(session.clone());
         let identity = app
             .supervisor
@@ -1253,72 +1320,126 @@ async fn t10_manual_attachment_fixture(
     }
 }
 
-async fn service_requested_stop_crosses_settling_deadline() {
-    let root = std::env::temp_dir().join(format!(
-        "agentpane-settling-deadline-{}",
-        uuid::Uuid::new_v4()
-    ));
-    let project = root.join("project");
-    std::fs::create_dir_all(&project).unwrap();
-    let paths = InstancePaths::resolve(Some(root.join("instance"))).unwrap();
-    paths.create().unwrap();
-    let store = Store::open(&paths.database).unwrap();
-    let database = rusqlite::Connection::open(&paths.database).unwrap();
-    database.execute_batch(
+const COMPLETED_PTY_SCRIPT: &str = "i=0; while [ ! -f \"$1\" ]; do
+                 i=$((i + 1)); [ \"$i\" -lt 200 ] || exit 27; sleep 0.02
+             done
+             printf 'FINAL_PTY_OUTPUT\\n'; exit 23";
+
+/// The caller holds `PROVIDER_ENVIRONMENT` until the returned cleanup is dropped.
+fn settling_role_fixture(prefix: &str) -> (PtyFixtureCleanup, RepositoryInfo, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let cleanup = PtyFixtureCleanup {
+        root: root.clone(),
+        socket_dir: None,
+        original_home: std::env::var_os("HOME"),
+        original_codex_home: std::env::var_os("CODEX_HOME"),
+        original_path: std::env::var_os("PATH"),
+        supervisor: None,
+        sessions: vec!["s".into()],
+        releases: vec![root.join("release")],
+        shutdown: None,
+        listeners: Vec::new(),
+        retain_files: false,
+    };
+    // The fixture commit needs the configured Git identity, which the synthetic home hides.
+    let (repository, worktree) = repository_and_worktree(&root);
+    install_synthetic_codex_home(&root);
+    provider_cli::install_codex_version_probe(&root);
+    let descendant = marked_test_child(
+        "AJ_SETTLING_ROOT",
+        "service_requested_stop_allows_exact_descendant_to_settle",
+    );
+    install_role_probe(
+        &root,
+        "codex",
+        providers::codex::EXACT_CODEX_VERSION,
+        &format!(
+            "{descendant}\nif [ -n \"$AJ_SETTLING_PTY_RELEASE\" ]; then\n  set -- \"$AJ_SETTLING_PTY_RELEASE\"\n  {COMPLETED_PTY_SCRIPT}\nfi"
+        ),
+    );
+    (cleanup, repository, worktree)
+}
+
+fn prepare_settling_manager(
+    database: &rusqlite::Connection,
+    paths: &InstancePaths,
+    root: &std::path::Path,
+    repository: &RepositoryInfo,
+    worktree: &std::path::Path,
+    token: &str,
+) -> PreparedLaunch {
+    database.execute(
         "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-           VALUES('p','p','/tmp/p','settling-deadline-identity','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-         INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+         VALUES('p','p',?1,?2,?3,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        rusqlite::params![repository.root.to_string_lossy(), repository.identity, repository.head],
+    ).unwrap();
+    database.execute_batch(
+        "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
            VALUES('t','p','t','in_progress','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
          INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
-           VALUES('a','t','c','planning','base',1,'running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+           SELECT 'a','t','c','planning',base_revision,1,'running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z' FROM projects WHERE id='p';
          INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
            VALUES('g','a','manager','codex',1,1,'launch_reserved','authority','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
          INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
-           VALUES('claim','t','a','settling-deadline-identity','running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+           SELECT 'claim','t','a',repository_identity,'running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z' FROM projects WHERE id='p';",
     ).unwrap();
     database.execute(
         "INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
          VALUES('credential','g',?1,'[\"report_result\"]','2026-01-01T00:00:00Z')",
-        rusqlite::params![auth::hash_secret("settling-deadline-token")],
+        rusqlite::params![auth::hash_secret(token)],
     ).unwrap();
+    insert_ready_workspace(database, "a", repository, worktree);
+    let agentpane = std::path::Path::new(env!("CARGO_BIN_EXE_agentpane"));
+    let mut launch = providers::prepare_role_launch(
+        Provider::Codex,
+        RoleKind::Manager,
+        "inert-local",
+        "none",
+        worktree,
+        "fixture only",
+        &paths.role_socket,
+        token,
+        "g",
+        "s",
+        None,
+        &providers::install_hook_assets(paths, agentpane).unwrap(),
+        agentpane,
+    )
+    .unwrap();
+    launch.environment.extend([
+        ("AJ_SETTLING_ROOT".into(), "1".into()),
+        (
+            "AJ_SETTLING_READY".into(),
+            root.join("ready").to_string_lossy().into_owned(),
+        ),
+        (
+            "AJ_SETTLING_RELEASE".into(),
+            root.join("release").to_string_lossy().into_owned(),
+        ),
+    ]);
+    launch
+}
+
+async fn service_requested_stop_crosses_settling_deadline() {
+    let (mut cleanup, repository, worktree) = settling_role_fixture("agentpane-settling-deadline");
+    let root = cleanup.root.clone();
+    let paths = InstancePaths::resolve(Some(root.join("instance"))).unwrap();
+    paths.create().unwrap();
+    cleanup.socket_dir = Some(paths.socket_dir.clone());
+    let store = Store::open(&paths.database).unwrap();
+    let database = rusqlite::Connection::open(&paths.database).unwrap();
     let supervisor = Supervisor::new(store.clone(), paths.transcripts.clone());
-    let executable = std::env::current_exe().unwrap();
-    let mut launch = PreparedLaunch {
-        config: LaunchConfig {
-            compatibility: None,
-            provider: Provider::Codex,
-            role: RoleKind::Manager,
-            executable: executable.clone(),
-            executable_version: providers::codex::EXACT_CODEX_VERSION.into(),
-            model: "inert-local".into(),
-            effort: "none".into(),
-            cwd: project,
-            argv: vec![],
-            environment_keys: vec!["AJ_SETTLING_ROOT".into()],
-            permission_policy: "fixture".into(),
-            security_policy: serde_json::json!({}),
-            hook_revision: "fixture".into(),
-            capability_status: CapabilityStatus::Unverified,
-        },
-        executable,
-        arguments: vec![
-            "--exact".into(),
-            "service_requested_stop_allows_exact_descendant_to_settle".into(),
-            "--nocapture".into(),
-        ],
-        environment: vec![
-            ("AJ_SETTLING_ROOT".into(), "1".into()),
-            (
-                "AJ_SETTLING_READY".into(),
-                root.join("ready").to_string_lossy().into_owned(),
-            ),
-            (
-                "AJ_SETTLING_RELEASE".into(),
-                root.join("release").to_string_lossy().into_owned(),
-            ),
-        ],
-        supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agentpane")),
-    };
+    cleanup.supervisor = Some(supervisor.clone());
+    let mut launch = prepare_settling_manager(
+        &database,
+        &paths,
+        &root,
+        &repository,
+        &worktree,
+        "settling-deadline-token",
+    );
     reserve_local_pty_role(&database, "s", "g", "epoch", None, &mut launch.config);
     let identity = supervisor
         .spawn(
@@ -1438,6 +1559,7 @@ async fn service_requested_stop_crosses_settling_deadline() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(supervisor.process_group_members("s").unwrap().is_empty());
+    cleanup.supervisor = None;
     drop(supervisor);
     drop(store);
     drop(database);
@@ -1478,68 +1600,26 @@ async fn service_requested_stop_allows_exact_descendant_to_settle() {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     }
-    let root = std::env::temp_dir().join(format!("agentpane-settling-{}", uuid::Uuid::new_v4()));
-    let project = root.join("project");
-    std::fs::create_dir_all(&project).unwrap();
+    let _environment = PROVIDER_ENVIRONMENT.lock().await;
+    let (mut cleanup, repository, worktree) = settling_role_fixture("agentpane-settling");
+    let root = cleanup.root.clone();
     let paths = InstancePaths::resolve(Some(root.join("instance"))).unwrap();
     paths.create().unwrap();
+    cleanup.socket_dir = Some(paths.socket_dir.clone());
     let store = Store::open(&paths.database).unwrap();
     let database = rusqlite::Connection::open(&paths.database).unwrap();
-    database.execute_batch(
-        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-           VALUES('p','p','/tmp/p','settling-identity','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-         INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
-           VALUES('t','p','t','in_progress','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
-           VALUES('a','t','c','planning','base',1,'running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-         INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
-           VALUES('g','a','manager','codex',1,1,'launch_reserved','authority','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-         INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
-           VALUES('claim','t','a','settling-identity','running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
-    ).unwrap();
-    database.execute(
-        "INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
-         VALUES('credential','g',?1,'[\"report_result\"]','2026-01-01T00:00:00Z')",
-        rusqlite::params![auth::hash_secret("settling-token")],
-    ).unwrap();
     let supervisor = Supervisor::new(store.clone(), paths.transcripts.clone());
-    let executable = std::env::current_exe().unwrap();
-    let mut launch = PreparedLaunch {
-        config: LaunchConfig {
-            compatibility: None,
-            provider: Provider::Codex,
-            role: RoleKind::Manager,
-            executable: executable.clone(),
-            executable_version: providers::codex::EXACT_CODEX_VERSION.into(),
-            model: "inert-local".into(),
-            effort: "none".into(),
-            cwd: project,
-            argv: vec![],
-            environment_keys: vec!["AJ_SETTLING_ROOT".into()],
-            permission_policy: "fixture".into(),
-            security_policy: serde_json::json!({}),
-            hook_revision: "fixture".into(),
-            capability_status: CapabilityStatus::Unverified,
-        },
-        executable,
-        arguments: vec![
-            "--exact".into(),
-            "service_requested_stop_allows_exact_descendant_to_settle".into(),
-            "--nocapture".into(),
-        ],
-        environment: vec![
-            ("AJ_SETTLING_ROOT".into(), "1".into()),
-            (
-                "AJ_SETTLING_READY".into(),
-                root.join("ready").to_string_lossy().into_owned(),
-            ),
-            (
-                "AJ_SETTLING_RELEASE".into(),
-                root.join("release").to_string_lossy().into_owned(),
-            ),
-        ],
-        supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agentpane")),
-    };
+    cleanup.supervisor = Some(supervisor.clone());
+    let mut launch = prepare_settling_manager(
+        &database,
+        &paths,
+        &root,
+        &repository,
+        &worktree,
+        "settling-token",
+    );
+    let startup = root.join("startup");
+    std::fs::create_dir(&startup).unwrap();
     use std::io::{Read, Write};
     use std::os::unix::process::CommandExt;
 
@@ -1559,8 +1639,7 @@ async fn service_requested_stop_allows_exact_descendant_to_settle() {
         }
     }
 
-    let project = &launch.config.cwd;
-    let receipt_path = project.join("startup-wrapper-receipt.json");
+    let receipt_path = startup.join("startup-wrapper-receipt.json");
     let mut wrapper = StartupWrapper(
         std::process::Command::new(&launch.supervision_executable)
             .arg("internal-launch")
@@ -1575,7 +1654,7 @@ IFS= read -r release || exit 24
 exit 23
 ",
             )
-            .current_dir(project)
+            .current_dir(&startup)
             .process_group(0)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1666,7 +1745,7 @@ exit 23
     assert_eq!(exited["leader"], spawned["leader"]);
     assert_eq!(exited["provider"], spawned["provider"]);
     assert_eq!(
-        std::fs::read_to_string(project.join("wrapper-startup-count")).unwrap(),
+        std::fs::read_to_string(startup.join("wrapper-startup-count")).unwrap(),
         "started\n"
     );
     assert_eq!(unsafe { libc::killpg(wrapper.0.id() as i32, 0) }, -1);
@@ -1691,6 +1770,7 @@ exit 23
     let mut short_launch = launch.clone();
     short_launch.executable = "/bin/sh".into();
     short_launch.config.executable = short_launch.executable.clone();
+    short_launch.config.cwd = startup.clone();
     short_launch.environment.clear();
     short_launch.arguments = vec![
         "-c".into(),
@@ -1946,11 +2026,13 @@ exit 23
             .unwrap(),
         0
     );
-    completed_local_ptys_are_released(&store, &database, &supervisor, &launch).await;
+    completed_local_ptys_are_released(&store, &database, &supervisor, &launch, &startup).await;
+    cleanup.supervisor = None;
     drop(supervisor);
     drop(store);
     drop(database);
     std::fs::remove_dir_all(root).unwrap();
+    drop(cleanup);
     service_requested_stop_crosses_settling_deadline().await;
 }
 
@@ -1958,27 +2040,16 @@ async fn completed_local_ptys_are_released(
     store: &Store,
     database: &rusqlite::Connection,
     supervisor: &Supervisor,
-    launch: &PreparedLaunch,
+    role_launch: &PreparedLaunch,
+    folder: &std::path::Path,
 ) {
-    let mut launch = launch.clone();
-    launch.executable = "/bin/sh".into();
-    launch.config.executable = launch.executable.clone();
-    launch.environment.clear();
     // One role and one validation run exercise both PTY owners in sequence.
     for ordinal in 1..=2 {
         let id = || uuid::Uuid::new_v4().to_string();
         let (session, epoch, owner_id) = (id(), id(), id());
-        let release = launch.config.cwd.join(format!("{session}.release"));
-        launch.arguments = vec![
-            "-c".into(),
-            "i=0; while [ ! -f \"$1\" ]; do
-                 i=$((i + 1)); [ \"$i\" -lt 200 ] || exit 27; sleep 0.02
-             done
-             printf 'FINAL_PTY_OUTPUT\\n'; exit 23"
-                .into(),
-            "fixture".into(),
-            release.to_string_lossy().into_owned(),
-        ];
+        let release = folder.join(format!("{session}.release"));
+        let mut launch = role_launch.clone();
+        launch.environment.clear();
         let owner = if ordinal % 2 == 0 {
             database.execute(
                 "INSERT INTO provider_validation_batches(id,operation_id,request_hash,preview_hash,selection_json,
@@ -1991,6 +2062,15 @@ async fn completed_local_ptys_are_released(
                  VALUES(?1,?1,0,'codex','inert-local','none',?1,'reserved','now','now')",
                 [&owner_id],
             ).unwrap();
+            launch.executable = "/bin/sh".into();
+            launch.config.executable = launch.executable.clone();
+            launch.config.cwd = folder.to_path_buf();
+            launch.arguments = vec![
+                "-c".into(),
+                COMPLETED_PTY_SCRIPT.into(),
+                "fixture".into(),
+                release.to_string_lossy().into_owned(),
+            ];
             SessionOwner::ProviderValidationInvocation(owner_id.clone())
         } else {
             database.execute(
@@ -1998,6 +2078,10 @@ async fn completed_local_ptys_are_released(
                  VALUES(?1,'a','manager','codex',?2,1,'launch_reserved',?1,'now','now')",
                 rusqlite::params![owner_id, ordinal + 1],
             ).unwrap();
+            launch.environment.push((
+                "AJ_SETTLING_PTY_RELEASE".into(),
+                release.to_string_lossy().into_owned(),
+            ));
             SessionOwner::RoleGeneration(owner_id.clone())
         };
         if let Some(generation) = owner.role_generation_id() {
@@ -2155,16 +2239,19 @@ async fn t10_role_auth_hook_and_human_boundary() {
         panic!("T10 descendant fixture did not become ready");
     }
 
+    let _environment = PROVIDER_ENVIRONMENT.lock().await;
     let manual_attachment = std::env::var("AJ_T10_MANUAL_ATTACH").as_deref() == Ok("1");
     let root = std::env::temp_dir().join(format!(
         "agentpane-t10{}-{}",
         manual_attachment.then_some("-manual").unwrap_or_default(),
         uuid::Uuid::new_v4()
     ));
+    std::fs::create_dir(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
     let original_home = std::env::var_os("HOME");
     let original_codex_home = std::env::var_os("CODEX_HOME");
     let original_path = std::env::var_os("PATH");
-    let mut cleanup = T10Cleanup {
+    let mut cleanup = PtyFixtureCleanup {
         root: root.clone(),
         socket_dir: None,
         original_home,
@@ -2177,11 +2264,11 @@ async fn t10_role_auth_hook_and_human_boundary() {
         listeners: Vec::new(),
         retain_files: manual_attachment,
     };
+    // The fixture commit needs the configured Git identity, which the synthetic home hides.
+    let (repository, worktree) = repository_and_worktree(&root);
     install_synthetic_codex_home(&root);
     provider_cli::install_codex_version_probe(&root);
-    let project = root.join("project");
-    std::fs::create_dir_all(&project).unwrap();
-    let project = std::fs::canonicalize(project).unwrap();
+    install_t10_role_children(&root);
     let paths = InstancePaths::resolve(Some(root.join("instance"))).unwrap();
     paths.create().unwrap();
     cleanup.socket_dir = Some(paths.socket_dir.clone());
@@ -2210,7 +2297,7 @@ async fn t10_role_auth_hook_and_human_boundary() {
             claude_role,
             "local-child",
             "none",
-            &project,
+            &worktree,
             "managed update policy contract",
             &paths.role_socket,
             "claude-contract-token",
@@ -2284,11 +2371,11 @@ async fn t10_role_auth_hook_and_human_boundary() {
             expected
         );
     }
-    let codex_launch = providers::codex::prepare(
+    let refused = providers::codex::prepare(
         RoleKind::Implementer,
         "local-child",
         "none",
-        &project,
+        &worktree,
         "hook command contract only",
         &paths.role_socket,
         "hook-contract-token",
@@ -2298,6 +2385,28 @@ async fn t10_role_auth_hook_and_human_boundary() {
         &app.hooks,
         &executable,
         &[],
+    )
+    .err()
+    .expect("the legacy Codex Implementer must stay refused");
+    assert!(refused
+        .to_string()
+        .contains("Approved commands on this Codex Implementer can leave the task folder."));
+    // Synthetic bundles only expose the prior arguments. The supervisor refuses to launch them.
+    let codex_launch = providers::prepare_role_launch_with_bundles(
+        Provider::Codex,
+        RoleKind::Implementer,
+        "local-child",
+        "none",
+        &worktree,
+        "hook command contract only",
+        &paths.role_socket,
+        "hook-contract-token",
+        "hook-contract-generation",
+        "hook-contract-session",
+        None,
+        &app.hooks,
+        &executable,
+        &claude_contract,
     )
     .unwrap();
     assert_eq!(
@@ -2338,7 +2447,7 @@ async fn t10_role_auth_hook_and_human_boundary() {
         RoleKind::Manager,
         "local-child",
         "none",
-        &project,
+        &worktree,
         "read-only tuple contract",
         &paths.role_socket,
         "manager-contract-token",
@@ -2421,14 +2530,14 @@ async fn t10_role_auth_hook_and_human_boundary() {
     );
     let token = auth::issue_secret();
     let session = uuid::Uuid::new_v4().to_string();
-    let codex_plan_reviewer = providers::codex::prepare(
+    let mut child = providers::codex::prepare(
         RoleKind::PlanReviewer,
         "local-child",
         "none",
-        &project,
+        &worktree,
         "no inference",
         &paths.role_socket,
-        "t10-credential",
+        &token,
         "0d9a4cfe-dc25-47ac-8229-ade497a2d321",
         &session,
         None,
@@ -2442,22 +2551,19 @@ async fn t10_role_auth_hook_and_human_boundary() {
         cell: "L01".into(),
         provider: Provider::Codex,
         role: RoleKind::PlanReviewer,
-        project_path: project.clone(),
+        project_path: repository.root.clone(),
         model: "local-child".into(),
         effort: "none".into(),
         prompt: "no inference".into(),
     };
-    let mut config = codex_plan_reviewer.config;
-    config.executable = executable.clone();
-    let failure_config = config.clone();
     store
         .reserve_validation(
             &request,
             &json_hash(&request).unwrap(),
             "t10-project",
-            &project.to_string_lossy(),
-            &project.to_string_lossy(),
-            "t10-base",
+            &repository.root.to_string_lossy(),
+            &repository.identity,
+            &repository.head,
             "t10-task",
             "t10-attempt",
             "t10-context",
@@ -2467,9 +2573,15 @@ async fn t10_role_auth_hook_and_human_boundary() {
             &auth::hash_secret(&token),
             &session,
             "9c53a030-f42e-4b95-a2bc-e5b709d29b25",
-            &config,
+            &child.config,
         )
         .unwrap();
+    insert_ready_workspace(
+        &rusqlite::Connection::open(&paths.database).unwrap(),
+        "t10-attempt",
+        &repository,
+        &worktree,
+    );
 
     let control_listener = control::bind(&app).unwrap();
     let role_listener = task_cli::bind(&app).unwrap();
@@ -2496,56 +2608,43 @@ async fn t10_role_auth_hook_and_human_boundary() {
     cleanup.releases.push(manual_stop.clone());
     let manual_deadline_millis =
         t10_manual_timestamp_millis() + u128::from(manual_duration_seconds) * 1000;
-    let child = PreparedLaunch {
-        config,
-        executable: executable.clone(),
-        arguments: vec![
-            "--exact".into(),
-            "t10_role_auth_hook_and_human_boundary".into(),
-            "--nocapture".into(),
-        ],
-        environment: vec![
-            ("AJ_T10_ROOT".into(), "1".into()),
-            ("AJ_T10_CWD".into(), project.to_string_lossy().into_owned()),
-            (
-                "AJ_T10_CONTROL_SOCKET".into(),
-                paths.control_socket.to_string_lossy().into_owned(),
-            ),
-            (
-                "AJ_T10_DESCENDANT_READY".into(),
-                root.join("descendant-ready").to_string_lossy().into_owned(),
-            ),
-            (
-                "AJ_T10_DESCENDANT_RELEASE".into(),
-                root.join("descendant-release")
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            (
-                "AJ_T10_ROOT_RELEASE".into(),
-                root.join("root-release").to_string_lossy().into_owned(),
-            ),
-            (
-                "AGENTPANE_ROLE_SOCKET".into(),
-                paths.role_socket.to_string_lossy().into_owned(),
-            ),
-            ("AGENTPANE_ROLE_TOKEN".into(), token),
-            ("AGENTPANE_SESSION_ID".into(), session.clone()),
-            (
-                "AJ_T10_MANUAL_ATTACH".into(),
-                manual_attachment.then_some("1").unwrap_or_default().into(),
-            ),
-            (
-                "AJ_T10_MANUAL_STOP".into(),
-                manual_stop.to_string_lossy().into_owned(),
-            ),
-            (
-                "AJ_T10_MANUAL_DEADLINE_MILLIS".into(),
-                manual_deadline_millis.to_string(),
-            ),
-        ],
-        supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agentpane")),
-    };
+    child.environment.extend([
+        ("AJ_T10_ROOT".into(), "1".into()),
+        ("AJ_T10_CWD".into(), worktree.to_string_lossy().into_owned()),
+        (
+            "AJ_T10_CONTROL_SOCKET".into(),
+            paths.control_socket.to_string_lossy().into_owned(),
+        ),
+        (
+            "AJ_T10_DESCENDANT_READY".into(),
+            root.join("descendant-ready").to_string_lossy().into_owned(),
+        ),
+        (
+            "AJ_T10_DESCENDANT_RELEASE".into(),
+            root.join("descendant-release")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "AJ_T10_ROOT_RELEASE".into(),
+            root.join("root-release").to_string_lossy().into_owned(),
+        ),
+        (
+            "AJ_T10_MANUAL_ATTACH".into(),
+            manual_attachment.then_some("1").unwrap_or_default().into(),
+        ),
+        (
+            "AJ_T10_MANUAL_STOP".into(),
+            manual_stop.to_string_lossy().into_owned(),
+        ),
+        (
+            "AJ_T10_MANUAL_DEADLINE_MILLIS".into(),
+            manual_deadline_millis.to_string(),
+        ),
+    ]);
+    child.supervision_executable = env!("CARGO_BIN_EXE_agentpane").into();
+    assert_eq!(child.executable, child.config.executable);
+    assert_eq!(child.arguments, child.config.argv);
     cleanup.sessions.push(session.clone());
     let identity = app
         .supervisor
@@ -2831,7 +2930,7 @@ async fn t10_role_auth_hook_and_human_boundary() {
             .active_session_ids()
             .unwrap()
             .contains(&session));
-        t10_pty_failure_cases(&app, &paths, &store, &failure_config, &mut cleanup).await;
+        t10_pty_failure_cases(&app, &paths, &store, &repository, &worktree, &mut cleanup).await;
     }
     let _ = shutdown.send(true);
     control_task.await.unwrap().unwrap();

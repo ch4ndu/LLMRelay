@@ -1,7 +1,7 @@
 //! One decision for one queued task. The Mac previews this same selection
 //! before the write transaction checks it again and reserves the workspace.
-use super::{json_hash, json_rows, task_family, task_workspace_mode};
-use crate::domain::{OperationResult, Provider, WorkflowFamily, WorkspaceMode};
+use super::{json_hash, json_rows, task_family};
+use crate::domain::{OperationResult, Provider, WorkflowFamily};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
@@ -244,6 +244,9 @@ pub(super) fn projection(
         [&task.id], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     if let Some((id, state, attempt)) = grant {
         if matches!(state.as_str(), "active" | "queued") {
+            if let Some(reason) = super::checkout_authorization_problem(db, &task.id)? {
+                return Ok(json!({"state":"blocked","grant_id":id,"reason":reason}));
+            }
             let valid = match attempt {
                 Some(attempt) => bound_grant(db, &attempt, false)?.is_some(),
                 None => queue_authorized_in(db, &task.id)? == Some(true),
@@ -261,10 +264,8 @@ pub(super) fn projection(
     if task.archived || task.lifecycle != "backlog" {
         return Ok(Value::Null);
     }
-    if task.workspace_mode != WorkspaceMode::IsolatedWorktree {
-        return Ok(
-            json!({"state":"unavailable","reason":"Original folder needs separate permission checks. Choose Separate workspace or use the usual prompts."}),
-        );
+    if let Some(reason) = super::checkout_authorization_problem(db, &task.id)? {
+        return Ok(json!({"state":"unavailable","reason":reason}));
     }
     let scope = match Scope::load(db, &task.id, task.version + 1) {
         Ok(scope) => scope,
@@ -332,9 +333,7 @@ pub(super) fn authorize_in(
     hash: &str,
     now: &str,
 ) -> Result<()> {
-    if task_workspace_mode(db, task)? != WorkspaceMode::IsolatedWorktree {
-        bail!("Full access requires a separate workspace. Review the folder and try again.")
-    }
+    super::require_workspace_execution_supported(db, task)?;
     if let Some(reason) = scope.unsupported() {
         bail!("{reason}")
     }
@@ -441,6 +440,11 @@ fn grant_row(db: &Connection, attempt: &str, require_running: bool) -> Result<Op
         params![attempt, require_running],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     ).optional()?;
+    if let Some((_, task, _, _)) = &row {
+        if require_running && super::checkout_authorization_problem(db, task)?.is_some() {
+            return Ok(None);
+        }
+    }
     Ok(row)
 }
 
@@ -451,6 +455,9 @@ fn bound_grant(db: &Connection, attempt: &str, require_running: bool) -> Result<
 // After an Inspected workspace has been checked against the write snapshot,
 // compare the current grant to the stored scope without invoking Git again.
 pub(crate) fn recheck_prepared_access(db: &Transaction<'_>, attempt: &str) -> Result<()> {
+    if let Some(reason) = super::attempt_checkout_problem(db, attempt)? {
+        bail!("{reason}")
+    }
     let active: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM task_access_grants WHERE attempt_id=?1 AND state='active')",
         [attempt],
@@ -751,7 +758,9 @@ fn restart_eligibility(
     automatic: bool,
     check_active: impl FnOnce() -> Result<bool>,
 ) -> Result<Option<bool>> {
-    if super::end::blocks_attempt(db, attempt)? {
+    if super::end::blocks_attempt(db, attempt)?
+        || super::attempt_checkout_problem(db, attempt)?.is_some()
+    {
         return Ok(Some(false));
     }
     let state: Option<String> = db
@@ -793,6 +802,11 @@ fn blocked_in(db: &Connection, attempt: &str, check: AccessCheck) -> Result<bool
     if super::end::blocks_attempt(db, attempt)? {
         return Ok(true);
     }
+    if super::attempt_checkout_problem(db, attempt)?.is_some()
+        && (matches!(check, AccessCheck::Dispatch) || !settling_result(db, attempt)?)
+    {
+        return Ok(true);
+    }
     match check {
         AccessCheck::DesktopPoll => crate::workspace::branch::observe_active(db, attempt)?,
         AccessCheck::Dispatch | AccessCheck::Advance => {
@@ -824,6 +838,29 @@ fn blocked_in(db: &Connection, attempt: &str, check: AccessCheck) -> Result<bool
         "revoked" => publishing || pausing,
         _ => publishing,
     })
+}
+
+// The coordinator also uses the advance gate to stop a reporting writer and
+// settle checks that have already passed. Neither step starts another check.
+fn settling_result(db: &Connection, attempt: &str) -> Result<bool> {
+    let result: Option<(String, Option<String>, i64)> = db.query_row(
+        "SELECT r.state,r.candidate_hash,r.selected_check_revision
+         FROM workflow_result_bindings r JOIN attempts a ON a.id=r.attempt_id
+         WHERE a.id=?1 AND ((a.phase='result_submitted' AND r.state='pending_quiescence')
+            OR (a.phase='awaiting_checks' AND r.state='awaiting_checks' AND r.candidate_hash=a.candidate_hash))",
+        [attempt], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    match result {
+        Some((state, _, _)) if state == "pending_quiescence" => Ok(true),
+        Some((_, Some(hash), revision)) => {
+            match super::selected_check_receipts(db, attempt, &hash, revision) {
+                Ok(_) => Ok(true),
+                Err(error) if error.is::<rusqlite::Error>() => Err(error),
+                Err(_) => Ok(false),
+            }
+        }
+        _ => Ok(false),
+    }
 }
 
 pub(crate) fn dispatch_allowed_in(db: &Connection, attempt: &str) -> Result<bool> {

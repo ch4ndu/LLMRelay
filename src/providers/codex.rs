@@ -1,5 +1,7 @@
 use super::{shell_quote, toml_string, HookAssets, PreparedLaunch, CODEX_HOOK_REVISION};
-use crate::domain::{CapabilityIdentity, CapabilityStatus, LaunchConfig, Provider, RoleKind};
+use crate::domain::{
+    CapabilityIdentity, CapabilityStatus, ExecutionActor, LaunchConfig, Provider, RoleKind,
+};
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use std::collections::BTreeSet;
@@ -53,6 +55,21 @@ impl StructuredRelease {
 
 pub(crate) fn is_structured_version(version: &str) -> bool {
     StructuredRelease::parse(version).is_some()
+}
+
+pub(crate) fn task_writer_blocker(profile: &str, actor: ExecutionActor) -> Option<&'static str> {
+    if is_structured_version(profile) {
+        return None;
+    }
+    match actor {
+        ExecutionActor::SingleAgent => Some(
+            "Approved commands on this Codex writer can leave the task folder. On macOS, check and select a qualified structured Codex writer with gpt-6.3-astra at Medium or High effort, or choose another qualified writer.",
+        ),
+        ExecutionActor::TripRole(RoleKind::Implementer) => Some(
+            "Approved commands on this Codex Implementer can leave the task folder. On macOS, check and select a qualified structured Codex Implementer with gpt-6.3-astra at Medium or High effort, or Ultra where supported. You can also choose another qualified Implementer.",
+        ),
+        _ => None,
+    }
 }
 
 pub(crate) fn supports_manager_terminal(profile: &str) -> bool {
@@ -212,7 +229,7 @@ pub const EXACT_CODEX_VERSION: &str = "codex-cli 0.162.1";
 pub(crate) fn interactive_blocker(version: &str) -> Option<String> {
     matches!(version, "codex-cli 0.177.1" | "codex-cli 0.177.4").then(|| {
         format!(
-            "{version} removed the control AgentPane uses to disable realtime conversation. Interactive TRIP roles and terminal writers require that control. Use {EXACT_CODEX_VERSION} or update AgentPane when a compatible release is available."
+            "{version} removed the control AgentPane uses to disable realtime conversation. The older {EXACT_CODEX_VERSION} profile is limited to read-only TRIP roles because approved commands can leave the task folder. For writing on macOS, check and select a qualified structured Codex profile with gpt-6.3-astra at Medium or High effort, or choose another qualified writer."
         )
     })
 }
@@ -346,6 +363,15 @@ pub(crate) fn prepare_with_bundles(
         None => super::executable_and_version(Provider::Codex)?,
     };
     let contract_binding = bundles.resolve(Provider::Codex, &version, role)?;
+    // Offline fixtures need the original policy arguments. The supervisor rejects synthetic bundles.
+    if !bundles.is_synthetic() {
+        if let Some(reason) = task_writer_blocker(
+            contract_binding.profile_version(),
+            ExecutionActor::TripRole(role),
+        ) {
+            bail!(reason)
+        }
+    }
     super::require_installed_trip_selection(
         Provider::Codex,
         &version,
@@ -564,6 +590,35 @@ fn supervised_shell_matches(arguments: &[String]) -> bool {
 }
 
 pub(super) fn require_git_policy(arguments: &[String], cwd: &Path) -> Result<()> {
+    git_policy_allows_writes(arguments, cwd)?;
+    Ok(())
+}
+
+pub(super) fn require_native_reader(arguments: &[String], cwd: &Path) -> Result<()> {
+    if arguments.first().map(String::as_str) != Some("--strict-config")
+        || argument_pair_count(arguments, "--ask-for-approval", "never") != 1
+        || arguments
+            .iter()
+            .filter(|a| a.as_str() == "--ask-for-approval")
+            .count()
+            != 1
+        || config_key_count(arguments, "approval_policy") != 0
+        || git_policy_allows_writes(arguments, cwd)?
+    {
+        bail!("This Codex role requires the read-only profile without command approvals. Check the role again.")
+    }
+    Ok(())
+}
+
+pub(super) fn require_writer_server(arguments: &[String], cwd: &Path) -> Result<()> {
+    structured_writer::writer_effort(arguments)?;
+    if !git_policy_allows_writes(arguments, cwd)? {
+        bail!("The Codex writer needs its verified worktree profile.")
+    }
+    Ok(())
+}
+
+fn git_policy_allows_writes(arguments: &[String], cwd: &Path) -> Result<bool> {
     let key = format!("permissions.{DENIED_READ_FLOOR_PROFILE}");
     let settings = arguments
         .windows(2)
@@ -622,7 +677,7 @@ pub(super) fn require_git_policy(arguments: &[String], cwd: &Path) -> Result<()>
     {
         bail!("The Codex task needs current Git and filesystem protection. Run the project checks again.")
     }
-    Ok(())
+    Ok(writable)
 }
 
 fn native_arguments(spec: &NativeArguments<'_>) -> Result<Vec<String>> {
@@ -755,6 +810,13 @@ pub(crate) fn single_agent_native(
             None,
         )
     } else {
+        super::require_installed_writer_selection(
+            Provider::Codex,
+            &version,
+            binding.profile_version(),
+            request.model,
+            request.effort,
+        )?;
         let compatibility = inspect_single_agent_compatibility(
             request.cwd,
             &version,
@@ -1603,6 +1665,26 @@ mod executor_environment_tests {
                 writer,
                 "structured writer version {version}"
             );
+            for actor in [
+                ExecutionActor::SingleAgent,
+                ExecutionActor::TripRole(RoleKind::Implementer),
+            ] {
+                assert_eq!(task_writer_blocker(version, actor).is_none(), writer);
+            }
+            assert!(
+                task_writer_blocker(version, ExecutionActor::TripRole(RoleKind::Manager)).is_none()
+            );
+            if standalone {
+                let error = crate::providers::require_installed_writer_selection(
+                    Provider::Codex,
+                    version,
+                    version,
+                    structured_writer::MODEL,
+                    "high",
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("can leave the task folder"));
+            }
             for (mode, expected) in [
                 (NativeLaunchMode::InteractiveStandalone, standalone),
                 (NativeLaunchMode::ObservationExec, observation),
@@ -1623,6 +1705,42 @@ mod executor_environment_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn native_task_reader_requires_never_and_read_only() -> Result<()> {
+        let cwd = Path::new("/fixture/task");
+        let mut spec = NativeArguments {
+            cwd,
+            model: "reader",
+            effort: "high",
+            approval: "never",
+            permission_profile: permission_profile(
+                ":read-only",
+                Path::new("/fixture/control.sock"),
+                &[],
+                cwd,
+                None,
+            )?,
+            network_proxy: network_proxy(Path::new("/fixture/role.sock"))?,
+            hook_command: "runner",
+            writer: false,
+            disabled_mcp_servers: &BTreeSet::new(),
+            native_session_id: Some(CAPACITY_NATIVE),
+        };
+        require_native_reader(&native_arguments(&spec)?, cwd)?;
+        spec.approval = "on-request";
+        assert!(require_native_reader(&native_arguments(&spec)?, cwd).is_err());
+        spec.approval = "never";
+        spec.permission_profile = permission_profile(
+            ":workspace",
+            Path::new("/fixture/control.sock"),
+            &[],
+            cwd,
+            None,
+        )?;
+        assert!(require_native_reader(&native_arguments(&spec)?, cwd).is_err());
+        Ok(())
     }
 
     const CAPACITY_NATIVE: &str = "01a0fad1-a051-7941-84b4-e64979f74d26";

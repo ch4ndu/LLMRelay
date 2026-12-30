@@ -5,10 +5,11 @@ use super::{
     prepare_setup_workspace_files, project_baseline_problem, project_configuration,
     project_role_settings, proposed_preimages, publish_setup_workspace, read_application_guidance,
     readiness_from_observation, record_trip_progress, require_project_ready,
-    require_setup_workspace_authority, require_setup_workspace_reservation,
-    restore_setup_workspace_state, retire_setup_manager_authority, retry_discovery_workspace,
-    runtime_fixture_scope, setup_proof_bindings, setup_proposal_preserving_configuration, sha256,
-    source_hash, unique_profile_count, validate_agents_preservation, validate_canonical_migration,
+    require_setup_separation, require_setup_workspace_authority,
+    require_setup_workspace_reservation, restore_setup_workspace_state,
+    retire_setup_manager_authority, retry_discovery_workspace, runtime_fixture_scope,
+    setup_proof_bindings, setup_proposal_preserving_configuration, sha256, source_hash,
+    unique_profile_count, validate_agents_preservation, validate_canonical_migration,
     validate_materialized_policy, validate_role_override, validate_setup_proposal,
     verified_policy_paths, CapabilityRuntime, CommandReceipt, ProjectInspection, ProjectReadiness,
     RestoredSetup, SetupActivation, SetupPreparation, SetupProposal, APP_ROLES, DELEGATED_ROLES,
@@ -112,6 +113,16 @@ pub(super) fn begin_setup(
     let workspace_id = uuid::Uuid::new_v4().to_string();
     let workspace_path = paths.artifacts.join("worktrees").join(&attempt_id);
     let now = Utc::now().to_rfc3339();
+    let target = crate::workspace::inspect_for_registration(Path::new(target_root))?;
+    if !store.lock()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND version=?2
+         AND repository_path=?3 AND repository_identity=?4)",
+        params![project_id, expected_version, target_root, target.identity],
+        |row| row.get::<_, bool>(0),
+    )? {
+        bail!("The project folder changed. Refresh Project setup.")
+    }
+    require_setup_separation(&target, &fixture_root, &workspace_path)?;
     let owned = create_empty_fixture(&fixture_root, Path::new(target_root))?;
     let mut committing = false;
     let reservation = (|| {

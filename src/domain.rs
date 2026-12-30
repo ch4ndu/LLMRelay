@@ -410,6 +410,9 @@ pub enum WorkspaceMode {
     MainCheckout,
 }
 
+pub(crate) const ORIGINAL_FOLDER_RETIRED: &str =
+    "Tasks can no longer run in the original folder. Choose a separate workspace (isolated_worktree) and review the task.";
+
 impl WorkspaceMode {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -421,6 +424,11 @@ impl WorkspaceMode {
     pub fn is_isolated_worktree(&self) -> bool {
         *self == Self::IsolatedWorktree
     }
+
+    pub(crate) fn require_isolated(self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_isolated_worktree(), ORIGINAL_FOLDER_RETIRED);
+        Ok(())
+    }
 }
 
 impl FromStr for WorkspaceMode {
@@ -431,7 +439,7 @@ impl FromStr for WorkspaceMode {
             "isolated_worktree" => Ok(Self::IsolatedWorktree),
             "main_checkout" => Ok(Self::MainCheckout),
             _ => Err(format!(
-                "Unknown workspace mode {value:?}; choose isolated_worktree or main_checkout"
+                "Unknown workspace mode {value:?}. Choose isolated_worktree."
             )),
         }
     }

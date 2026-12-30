@@ -1,7 +1,8 @@
 use super::restart_receipts::{
     changed_restart_reviews, checked_restart_result, held_restart_outcome,
-    insert_restart_receipt_in, pending_restart_result, restart_operation_result,
-    restart_receipt_in, update_restart_receipt_in, validate_restart_receipt,
+    insert_restart_receipt_in, pending_restart_result, restart_access_gate,
+    restart_operation_result, restart_receipt_in, update_restart_receipt_in,
+    validate_restart_receipt,
 };
 use super::{
     browser_launch_dispatch_result, Application, RestartAdmissionStart, RestartAdmissionTicket,
@@ -99,6 +100,9 @@ impl Application {
                     |row| row.get(0),
                 )?;
                 if crate::workflow::task_execution_retirement_problem(&connection, &task)?.is_some()
+                    || crate::workflow::checkout_authorization_problem(&connection, &task)?
+                        .is_some()
+                    || !crate::store::session_workspace_supported(&connection, &session)?
                 {
                     continue;
                 }
@@ -446,9 +450,8 @@ impl Application {
                 }));
                 continue;
             }
-            if let Some(gate) = facts
-                .task_access_gate(true)
-                .or_else(|| facts.admission_gate(false))
+            if let Some(gate) =
+                restart_access_gate(&tx, &facts, true)?.or_else(|| facts.admission_gate(false))
             {
                 omitted.push(session.clone());
                 outcomes.push(serde_json::json!({
@@ -724,7 +727,9 @@ impl Application {
         };
         // Revocation stops the background worker. Only a fresh explicit request
         // may resume that member, keeping its original batch and ordinal.
+        let access_gate = restart_access_gate(&tx, &facts, receipt.is_none())?;
         if reviewed_queue
+            && access_gate != Some(crate::recovery::RestartGate::OriginalFolderRetired)
             && (facts.task_access_gate(true)
                 != Some(crate::recovery::RestartGate::ExplicitResumeRequired)
                 || candidate_result
@@ -763,9 +768,7 @@ impl Application {
                 "Automatic resume is off.",
             ))
         } else {
-            facts
-                .task_access_gate(receipt.is_none())
-                .map(|gate| (gate.reason_code(), gate.message()))
+            access_gate.map(|gate| (gate.reason_code(), gate.message()))
         };
         if let Some((code, reason)) = held {
             return finish(

@@ -34,7 +34,7 @@ mod native_qualification;
 
 use crate::config::{atomic_write_mode, InstancePaths};
 use crate::domain::{
-    CapabilityIdentity, ExecutableFingerprint, LaunchConfig, Provider, RoleKind,
+    CapabilityIdentity, ExecutableFingerprint, ExecutionActor, LaunchConfig, Provider, RoleKind,
     ROLE_RESULT_REPORT_CONTRACT,
 };
 use anyhow::{bail, Context, Result};
@@ -175,6 +175,137 @@ pub(crate) fn supervised_key(identity: &impl serde::Serialize) -> Result<String>
 }
 
 impl ProviderProcess<'_> {
+    pub(crate) fn agy_conversation(&self) -> Option<&str> {
+        self.arguments
+            .windows(2)
+            .find(|pair| pair[0] == "--conversation")
+            .map(|pair| pair[1].as_str())
+    }
+
+    pub(crate) fn require_task_profile(
+        &self,
+        db: &rusqlite::Connection,
+        bundles: &crate::provider_compatibility::BundleSet,
+        session: &str,
+        epoch: &str,
+        service: &Path,
+    ) -> Result<()> {
+        let profile = require_session_profile(db, bundles, session, epoch, self.provider)?;
+        if self.provider == Provider::Claude {
+            return Ok(());
+        }
+        // TRIP retains the original launch on the session when resuming.
+        let (role, executable, record, prior): (String, String, String, String) = db.query_row(
+            "SELECT g.role,json_extract(s.capability_identity_json,'$.executable'),
+                    CASE WHEN s.resume_count=0 THEN s.launch_config_json ELSE r.launch_config_json END,
+                    CASE WHEN s.resume_count=0 THEN '' ELSE nullif(s.native_session_id,'') END
+             FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+             LEFT JOIN resume_invocations r ON r.session_id=s.id AND r.resume_ordinal=s.resume_count
+               AND r.transcript_epoch=s.transcript_epoch
+             WHERE s.id=?1 AND s.transcript_epoch=?2 AND s.executable_version=?3
+               AND s.status='launch_reserved' AND g.status='launch_reserved'",
+            [session, epoch, self.executable_version],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        ).context("The reserved launch changed. Refresh the task.")?;
+        let actor = ExecutionActor::from_key(&role).map_err(anyhow::Error::msg)?;
+        let executable: ExecutableFingerprint = serde_json::from_str(&executable)?;
+        if self.provider == Provider::Codex {
+            self.require_codex_binding(actor, &profile, &executable, service, &prior)?;
+        } else {
+            anyhow::ensure!(
+                self.executable == executable.canonical_path,
+                ProviderFilesChanged
+            );
+            anyhow::ensure!(
+                self.agy_conversation().unwrap_or_default() == prior,
+                "The reserved AGY conversation changed."
+            );
+        }
+        #[derive(serde::Deserialize)]
+        struct ReservedCommand {
+            executable: PathBuf,
+            executable_version: String,
+            cwd: PathBuf,
+            argv: Vec<String>,
+            prompt_hash: Option<String>,
+        }
+        let record: ReservedCommand = serde_json::from_str(&record)?;
+        let arguments_match =
+            if self.provider == Provider::Codex && actor == ExecutionActor::SingleAgent {
+                let (prompt, flags) = self
+                    .arguments
+                    .split_last()
+                    .context("Missing Codex writer prompt")?;
+                let (marker, reserved) = record
+                    .argv
+                    .split_last()
+                    .context("Missing reserved writer prompt")?;
+                let input = prompt
+                    .strip_suffix(codex::structured_writer::INSTRUCTIONS)
+                    .and_then(|text| text.strip_suffix("\n\n"))
+                    .context("The Codex writer instructions changed.")?;
+                anyhow::ensure!(
+                    marker == "<single-agent-prompt>"
+                        && record.prompt_hash == Some(crate::store::json_hash(&input)?),
+                    "The Codex writer request changed. Refresh the task."
+                );
+                flags == reserved
+            } else {
+                self.arguments == record.argv.as_slice()
+            };
+        anyhow::ensure!(
+            arguments_match
+                && record.cwd == self.cwd
+                && record.executable == executable.canonical_path
+                && record.executable_version == self.executable_version,
+            "The reserved provider command changed. Refresh the task."
+        );
+        Ok(())
+    }
+
+    fn require_codex_binding(
+        &self,
+        actor: ExecutionActor,
+        profile: &str,
+        executable: &ExecutableFingerprint,
+        service: &Path,
+        prior: &str,
+    ) -> Result<()> {
+        if let Some(reason) = codex::task_writer_blocker(profile, actor) {
+            bail!(reason)
+        }
+        if !codex::is_structured_version(profile) {
+            anyhow::ensure!(
+                self.executable == executable.canonical_path,
+                ProviderFilesChanged
+            );
+            return codex::require_native_reader(self.arguments, self.cwd);
+        }
+        let bound = codex::structured_writer::bound_executable(
+            self.executable_version,
+            profile,
+            service,
+            executable,
+        )?;
+        let argv = self.arguments;
+        let matches_role = match actor {
+            ExecutionActor::SingleAgent => argv.first().is_some_and(|v| v == CODEX_WRITER_BRIDGE),
+            ExecutionActor::TripRole(role) => {
+                codex::structured_writer::trip::valid_bridge_argv(argv)
+                    && argv[4] == role.to_string()
+                    && Path::new(&argv[5]) == service
+            }
+            ExecutionActor::SingleAgentReviewer => false,
+        };
+        anyhow::ensure!(
+            matches_role
+                && argv.get(2) == Some(&bound)
+                && argv.get(3).map(String::as_str) == Some(prior),
+            "The reserved Codex bridge changed. Check this profile again."
+        );
+        self.require_codex_command()
+    }
+
     pub(crate) fn supervised_command(
         &self,
         anchor: &Path,
@@ -193,35 +324,43 @@ impl ProviderProcess<'_> {
                     bail!("AGY requires the managed task sandbox.")
                 }
                 let policy = arguments.get_mut(1).context("Missing AGY sandbox policy")?;
-                for path in protected {
-                    policy.push_str(&format!(
-                        "\n(deny file-write* (subpath {}))\n",
-                        serde_json::to_string(path)?
-                    ));
-                }
+                agy::protect_task_writes(policy, protected)?;
             }
             Provider::Claude => claude::protect_task_git(&mut arguments, self.cwd, protected)?,
-            Provider::Codex => {
-                if arguments
-                    .first()
-                    .is_some_and(|arg| arg == CODEX_TRIP_BRIDGE)
-                {
-                    // The trusted bridge builds and checks the native profile in run_channel.
-                    if self.executable != self.supervision_executable
-                        || !codex::structured_writer::trip::valid_bridge_argv(&arguments)
-                    {
-                        bail!("The Codex role bridge changed. Run the project checks again.")
-                    }
-                } else {
-                    codex::require_git_policy(&arguments, self.cwd)?;
-                }
-            }
+            Provider::Codex => self.require_codex_command()?,
         }
         Ok(ProviderProcess {
             arguments: &arguments,
             ..*self
         }
         .command(anchor))
+    }
+
+    fn require_codex_command(&self) -> Result<()> {
+        let args = self.arguments;
+        if !matches!(
+            args.first().map(String::as_str),
+            Some(CODEX_TRIP_BRIDGE | CODEX_WRITER_BRIDGE)
+        ) {
+            return codex::require_native_reader(args, self.cwd);
+        }
+        if !self.executable.is_absolute()
+            || self.executable != self.supervision_executable
+            || self.executable.canonicalize()? != std::env::current_exe()?.canonicalize()?
+        {
+            bail!("The Codex bridge must run through the current AgentPane executable.")
+        }
+        if codex::structured_writer::trip::valid_bridge_argv(args) {
+            // The TRIP bridge builds and checks the native profile in run_channel.
+            return Ok(());
+        }
+        let [bridge, separator, _, _, server @ .., _prompt] = args else {
+            bail!("Missing Codex writer launch arguments.")
+        };
+        if bridge != CODEX_WRITER_BRIDGE || separator != "--" {
+            bail!("The Codex writer bridge changed. Check this profile again.")
+        }
+        codex::require_writer_server(server, self.cwd)
     }
 
     fn command(&self, anchor_path: &Path) -> CommandBuilder {
@@ -360,6 +499,11 @@ pub(crate) fn require_installed_writer_selection(
     model: &str,
     effort: &str,
 ) -> Result<()> {
+    if provider == Provider::Codex {
+        if let Some(reason) = codex::task_writer_blocker(profile, ExecutionActor::SingleAgent) {
+            bail!(reason)
+        }
+    }
     if provider != Provider::Claude {
         return require_writer_selection(provider, profile, model, effort);
     }

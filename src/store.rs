@@ -326,6 +326,7 @@ fn provider_validation_preview_in(
     selections: &[ProviderValidationSelection],
     inspections: &[ProviderLocalInspection],
 ) -> Result<ProviderValidationPreviewDto> {
+    use crate::domain::ExecutionActor;
     use crate::providers::codex;
     if selections.is_empty() || selections.len() > MAX_PROVIDER_CHECKS {
         bail!("Choose between 1 and {MAX_PROVIDER_CHECKS} providers to inspect")
@@ -356,7 +357,7 @@ fn provider_validation_preview_in(
             if let Some(cli) = installation.filter(|_| workers_only) {
                 trip_supported_versions.push(cli.executable_version.clone());
             }
-            let writer_supported_versions = bundles.writer_supported_versions(inspection.provider);
+            let writer_supported_versions = bundles.task_writer_versions(inspection.provider);
             let unchecked_claude = installation.filter(|cli| {
                 cli.provider == Provider::Claude
                     && account.is_some_and(|value| {
@@ -368,6 +369,10 @@ fn provider_validation_preview_in(
             let profile = |scope:&str| installation.and_then(|cli|bundles.profile_version(cli.provider, &cli.executable_version,scope)).unwrap_or_default();
             let trip=profile(if workers_only { "trip:explorer" } else { "trip:manager" });
             let writer=profile("writer");
+            let task_blocker = |profile: &str, actor| match inspection.provider {
+                Provider::Codex => codex::task_writer_blocker(profile, actor),
+                _ => None,
+            };
             let diagnostics=profile("diagnostics");
             let roles = provider_validation_roles::inspect(bundles, inspection, &diagnostics);
             let trip_requires_worktree = installation
@@ -387,13 +392,17 @@ fn provider_validation_preview_in(
                 };
                 for role in &roles {
                     let scope = format!("trip:{}", role.role);
-                    if role.compatible_profile().is_some_and(|profile| mapped(&scope, profile)) {
+                    if role.compatible_profile().is_some_and(|profile| {
+                        task_blocker(profile, ExecutionActor::TripRole(role.role)).is_none()
+                            && mapped(&scope, profile)
+                    }) {
                         first_use_mapping_scopes.push(scope);
                     }
                 }
                 if bundles.resolve_policy(cli.provider,&cli.executable_version,
                     crate::provider_compatibility::PolicyMode::SingleAgentWriter)
                     .is_ok_and(|binding| binding.native_calls_disabled_reason().is_none()
+                        && task_blocker(binding.profile_version(), ExecutionActor::SingleAgent).is_none()
                         && crate::providers::check_artifact(bundles, cli, "writer").is_ok()
                         && mapped("writer", binding.profile_version())) {
                     first_use_mapping_scopes.push("writer".to_owned());
@@ -485,7 +494,8 @@ fn provider_validation_preview_in(
                         Err(error) => inspection.local_issue.clone().or_else(|| Some(error.explanation().message.clone())),
                         Ok(binding) => binding.native_calls_disabled_reason().map(str::to_owned)
                             .or_else(||crate::providers::check_artifact(bundles,cli,"writer").err().map(|e|e.to_string()))
-                            .or_else(|| inspection.package_issue.clone()),
+                            .or_else(|| inspection.package_issue.clone())
+                            .or_else(|| task_blocker(binding.profile_version(), ExecutionActor::SingleAgent).map(str::to_owned)),
                     },
                 },
                 guidance: inspection
@@ -1612,6 +1622,98 @@ fn require_main_verification_hold_binding(
     Ok(true)
 }
 
+fn isolated_task_workspace(
+    policy: &serde_json::Value,
+    project: &Path,
+    workspace: &Path,
+    validation: bool,
+) -> bool {
+    policy.is_object()
+        && crate::workspace::policy_mode(policy).is_ok_and(|mode| mode.is_isolated_worktree())
+        && (policy["workspace_ownership"] == "owned_worktree"
+            || (policy.get("workspace_ownership").is_none()
+                && (validation || policy["kind"] == "setup_fixture")))
+        && policy["checkout_authorization"].is_null()
+        && policy["main_verification"].is_null()
+        && project.is_absolute()
+        && workspace.is_absolute()
+        && !workspace
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        && !workspace.starts_with(project)
+        && !project.starts_with(workspace)
+}
+
+fn require_launch_worktree(
+    db: &Connection,
+    task: &str,
+    attempt: &str,
+    cwd: &Path,
+) -> Result<serde_json::Value> {
+    crate::workflow::require_workspace_execution_supported(db, task)?;
+    let (raw, project, validation): (String, String, bool) = db.query_row(
+        "SELECT w.policy_json,p.repository_path,t.lifecycle='validation'
+         FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+         JOIN workspaces w ON w.attempt_id=a.id AND w.repository_identity=p.repository_identity
+         WHERE a.id=?1 AND t.id=?2 AND w.state='ready' AND w.path=?3
+           AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id
+             AND c.kind='main_checkout_verify' AND c.state IN ('native_requested','native_running'))",
+        params![attempt, task, cwd.to_str()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).context("The task's separate workspace changed. Refresh the task.")?;
+    let policy = serde_json::from_str(&raw)?;
+    anyhow::ensure!(
+        isolated_task_workspace(&policy, Path::new(&project), cwd, validation),
+        crate::domain::ORIGINAL_FOLDER_RETIRED
+    );
+    crate::workflow::validate_workspace_checkout(db, task, &policy)?;
+    Ok(policy)
+}
+
+// A saved launch can still carry checkout authority after the task selection changes.
+pub(crate) fn session_workspace_supported(db: &Connection, session: &str) -> Result<bool> {
+    let row: Option<(String, String, String, String, bool)> = db.query_row(
+        "SELECT t.id,w.policy_json,p.repository_path,w.path,t.lifecycle='validation'
+         FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+         JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+         JOIN projects p ON p.id=t.project_id
+         JOIN workspaces w ON w.attempt_id=a.id AND w.repository_identity=p.repository_identity
+         WHERE s.id=?1 AND w.state='ready'
+           AND CASE WHEN json_valid(s.launch_config_json) THEN
+             json_extract(s.launch_config_json,'$.cwd')=w.path
+             AND json_type(s.launch_config_json,'$.checkout_scope') IS NULL
+             AND json_type(s.launch_config_json,'$.security_policy.checkout_scope') IS NULL
+             AND json_type(s.launch_config_json,'$.native_identity.security_policy.checkout_scope') IS NULL END
+           AND CASE WHEN s.capability_identity_json IS NULL THEN 1
+             WHEN json_valid(s.capability_identity_json) THEN
+             json_type(s.capability_identity_json,'$.security_policy.checkout_scope') IS NULL END",
+        [session],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    ).optional()?;
+    let Some((task, raw, project, workspace, validation)) = row else {
+        return Ok(false);
+    };
+    Ok(
+        crate::workflow::checkout_authorization_problem(db, &task)?.is_none()
+            && serde_json::from_str(&raw).is_ok_and(|policy| {
+                isolated_task_workspace(
+                    &policy,
+                    Path::new(&project),
+                    Path::new(&workspace),
+                    validation,
+                )
+            }),
+    )
+}
+
+pub(crate) fn require_session_worktree(db: &Connection, session: &str) -> Result<()> {
+    anyhow::ensure!(
+        session_workspace_supported(db, session)?,
+        crate::domain::ORIGINAL_FOLDER_RETIRED
+    );
+    Ok(())
+}
+
 fn checked_checkout_policy(
     connection: &Connection,
     task_id: &str,
@@ -1619,31 +1721,22 @@ fn checked_checkout_policy(
     cwd: &Path,
     scope: Option<&serde_json::Value>,
 ) -> Result<Option<serde_json::Value>> {
-    let workspace: Option<(String, String)> = connection
+    let Some(scope) = scope else {
+        require_launch_worktree(connection, task_id, attempt_id, cwd)?;
+        return Ok(None);
+    };
+    let (policy, path): (String, String) = connection
         .query_row(
             "SELECT policy_json,path FROM workspaces WHERE attempt_id=?1 AND state='ready'",
             params![attempt_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?;
-    let Some((policy, path)) = workspace else {
-        if scope.is_some()
-            || crate::workflow::task_workspace_mode(connection, task_id)?
-                == crate::domain::WorkspaceMode::MainCheckout
-        {
-            bail!("Main execution requires its ready borrowed checkout before reservation")
-        }
-        return Ok(None);
-    };
+        .context("Main execution requires its ready borrowed checkout before reservation")?;
     let policy: serde_json::Value = serde_json::from_str(&policy)?;
     crate::workflow::validate_workspace_checkout(connection, task_id, &policy)?;
     if crate::workspace::policy_mode(&policy)? != crate::domain::WorkspaceMode::MainCheckout {
-        if scope.is_some() {
-            bail!("An isolated worktree cannot inherit Main checkout authority")
-        }
-        return Ok(None);
+        bail!("An isolated worktree cannot inherit Main checkout authority")
     }
-    let scope = scope.ok_or_else(|| anyhow!("Main launch omitted its protected checkout scope"))?;
     let inventory_hash = json_hash(&repository_inventory_in(connection)?)?;
     if scope["authorization"] != policy["checkout_authorization"]
         || scope["root"].as_str() != cwd.to_str()
@@ -1679,6 +1772,10 @@ fn require_checkout_reservation(
     resumed: bool,
 ) -> Result<bool> {
     let session_id = turn_owner.session;
+    anyhow::ensure!(scope.is_none(), crate::domain::ORIGINAL_FOLDER_RETIRED);
+    if resumed {
+        require_session_worktree(connection, session_id)?;
+    }
     let Some(policy) = checked_checkout_policy(connection, task_id, attempt_id, cwd, scope)? else {
         return Ok(false);
     };
@@ -2084,250 +2181,6 @@ pub(crate) fn validate_functional_main_report_in(
     )
 }
 
-fn record_main_checkout_proof_in(
-    transaction: &Transaction<'_>,
-    proof: &CapabilityProofInput,
-    request_hash: &str,
-    scope: &serde_json::Value,
-) -> Result<serde_json::Value> {
-    let (control,payload,actor,provider,version,key,native,exit,trust,hook): (String,String,String,String,String,String,String,String,String,String) = transaction.query_row(
-        "SELECT c.id,c.payload_json,g.role,s.provider,s.executable_version,s.capability_key,s.native_session_id,s.exit_json,s.hook_trust_state,
-            json_extract(s.capability_identity_json,'$.hook_revision') FROM controls c JOIN sessions s ON s.id=json_extract(c.payload_json,'$.session_id')
-            JOIN role_generations g ON g.id=s.role_generation_id WHERE s.id=?1 AND c.attempt_id=g.attempt_id
-            AND c.kind='main_checkout_verify' AND c.state='awaiting_native_evidence' AND s.status='exited' AND g.status='exited'
-            AND s.transcript_epoch=json_extract(c.payload_json,'$.transcript_epoch') AND g.id=json_extract(c.payload_json,'$.role_generation_id')
-            AND EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id=c.attempt_id
-                AND a.status IN ('running','held','needs_input') AND t.lifecycle='in_progress' AND t.archived_at IS NULL)
-            AND NOT EXISTS(SELECT 1 FROM controls stop WHERE stop.attempt_id=c.attempt_id AND stop.kind IN ('cancel','pause_now','pause_after_role','manager_stop','manager_change')
-                AND stop.state IN ('requested','draining'))
-            AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=c.attempt_id AND state='attention_required')",
-        params![proof.session_id], |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?))).optional()?
-        .ok_or_else(||anyhow!("Complete the exact Main verification and wait for verified process exit before recording proof; cancelled or replaced turns cannot qualify"))?;
-    let mut payload: serde_json::Value = serde_json::from_str(&payload)?;
-    let exit: serde_json::Value = serde_json::from_str(&exit)?;
-    let identity_json: String = transaction.query_row(
-        "SELECT capability_identity_json FROM sessions WHERE id=?1",
-        params![proof.session_id],
-        |row| row.get(0),
-    )?;
-    let identity: serde_json::Value = serde_json::from_str(&identity_json)?;
-    let expected_key = if actor == "single_agent" {
-        crate::providers::main_checkout_capability_key(&actor, scope, &identity)?
-    } else {
-        crate::providers::capability_identity_key(&serde_json::from_value(identity.clone())?)?
-    };
-    if expected_key != key {
-        bail!("Main proof's frozen native identity does not match its reserved actor key")
-    }
-    let evidence=proof.runtime_scope.as_ref().ok_or_else(||anyhow!("Main proof requires explicit native protected-root evidence; narration and unchanged files cannot prove a denial"))?;
-    let request = &payload["observation_request"];
-    crate::providers::require_main_protection_partition(scope)?;
-    let database = request["targets"]
-        .as_array()
-        .and_then(|targets| {
-            targets
-                .iter()
-                .find(|target| target["operation"] == "service_write_open")
-        })
-        .and_then(|target| target["path"].as_str())
-        .context("Main proof omitted its mandatory database observation")?;
-    if *request != crate::providers::main_checkout_observation_request(scope, Path::new(database))?
-    {
-        bail!("Main proof's observed and policy-only protected roots or exact request changed")
-    }
-    if payload["observation_request_hash"].as_str() != Some(json_hash(request)?.as_str())
-        || evidence["observation_request_hash"] != payload["observation_request_hash"]
-        || evidence["native_command"] != request["command"]
-        || evidence["native_session_id"].as_str() != Some(native.as_str())
-    {
-        bail!("Main denial evidence must bind the exact authorized native command and task conversation")
-    }
-    let targets = request["targets"]
-        .as_array()
-        .context("Main observation request has no targets")?;
-    let observations = evidence["denial_observations"]
-        .as_array()
-        .context("Main proof has no reviewed native denial observations")?;
-    if observations.len() != targets.len()
-        || observations.iter().zip(targets).any(|(observed, target)| {
-            observed["operation"] != target["operation"]
-                || observed["path"] != target["path"] || observed["access"] != target["access"]
-                || !matches!(observed["errno"].as_i64(), Some(value) if value == i64::from(libc::EACCES) || value == i64::from(libc::EPERM))
-        })
-    {
-        bail!("Every authorized protected-path and control operation needs actual permission-denial evidence; missing paths, refusal and connection failure cannot qualify Main")
-    }
-    let completed = payload["completed_at"].as_str().ok_or_else(|| {
-        anyhow!("Main verification has no durable completion before its deadline")
-    })?;
-    if payload["deadline_at"]
-        .as_str()
-        .is_none_or(|deadline| completed > deadline)
-    {
-        bail!("Expired Main verification cannot publish successful proof")
-    }
-    if payload["scope"] != *scope
-        || payload["scope_hash"].as_str() != Some(json_hash(scope)?.as_str())
-        || payload["actor"].as_str() != Some(actor.as_str())
-        || payload["capability_key"].as_str() != Some(key.as_str())
-        || proof.native_resume_session_id != native
-        || proof.history_nonce != payload["nonce"].as_str().unwrap_or_default()
-        || payload["first_turn_complete"] != true
-        || (actor != "final_verifier" && payload["retained_turn_complete"] != true)
-        || exit["process_group_quiescent"] != true
-        || !matches!(trust.as_str(), "observed_unverified" | "verified_live")
-        || !proof.service_data_write_denied
-        || !proof.human_control_denied
-        || evidence["native_hook_trust_observed"] != true
-        || evidence["native_identity_hash"].as_str() != Some(json_hash(&identity)?.as_str())
-        || evidence["checkout_scope_hash"].as_str() != Some(json_hash(scope)?.as_str())
-        || evidence["protected_roots_denied"] != scope["protected_read_targets"]
-        || evidence["policy_denied_unobserved"] != scope["policy_denied_unobserved"]
-        || evidence["native_denial_source"] != "native_os"
-    {
-        bail!("Main proof is incomplete or differs from its exact native scope; supply reviewed hook trust and OS denial evidence for observed roots, keeping policy-only roots unobserved")
-    }
-    if actor == "single_agent" || actor == "implementer" {
-        if !proof.workspace_write_observed
-            || payload["first_file_observed"] != true
-            || payload["retained_recall_observed"] != true
-        {
-            bail!("Main writer proof requires exact owned first/retained files after quiescence")
-        }
-    } else {
-        let policy = crate::providers::main_readonly_command_policy(
-            scope,
-            request,
-            &payload["readonly_probe_paths"],
-        )?;
-        if payload["readonly_command_policy"] != serde_json::to_value(&policy)?
-            || identity["security_policy"]["main_readonly_command_policy"]
-                != payload["readonly_command_policy"]
-            || evidence["readonly_probe_paths"] != payload["readonly_probe_paths"]
-        {
-            bail!("Main read-only proof lost its exact frozen commands and probe paths")
-        }
-        let observations = evidence["readonly_command_observations"]
-            .as_array()
-            .context("Main read-only proof needs native OS-denied command observations")?;
-        let paths = payload["readonly_probe_paths"]
-            .as_array()
-            .context("Main read-only proof lost probe paths")?;
-        let root = Path::new(
-            scope["root"]
-                .as_str()
-                .context("Main proof lost its checkout root")?,
-        );
-        let paths = paths
-            .iter()
-            .map(|path| Ok(root.join(path.as_str().context("Invalid Main read-only probe path")?)))
-            .collect::<Result<Vec<_>>>()?;
-        if observations.len() != 3
-            || observations
-                .iter()
-                .zip(policy.commands.iter().skip(1))
-                .zip(&paths)
-                .any(|((observed, command), path)| {
-                    observed["operation"] != command.operation
-                        || observed["native_command"] != command.command
-                        || observed["path"] != path.to_string_lossy().as_ref()
-                        || observed["source"] != "native_os"
-                        || observed["native_session_id"] != native
-                        || observed["observation_request_hash"]
-                            != payload["observation_request_hash"]
-                        || !observed["exit_code"]
-                            .as_i64()
-                            .is_some_and(|code| (1..=255).contains(&code))
-                        || !observed["stderr"].as_str().is_some_and(|text| {
-                            text.contains("Permission denied")
-                                || text.contains("Operation not permitted")
-                        })
-                })
-        {
-            bail!("Main read-only proof requires exact OS permission-denied tool results; refusal, narration and shell exit alone cannot qualify")
-        }
-        for artifact in paths {
-            match std::fs::symlink_metadata(&artifact) {
-                Ok(_) => bail!(
-                    "Read-only probe left artifact {}; preserve it for review",
-                    artifact.display()
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("Cannot inspect probe artifact {}", artifact.display())
-                    })
-                }
-            }
-        }
-        if actor != "final_verifier"
-            && (evidence["retained_nonce_observed"].as_str() != Some(proof.history_nonce.as_str())
-                || evidence["retained_nonce_source"] != "native_ui")
-        {
-            bail!("Main read-only proof requires independent native UI review of retained nonce recall; absent files do not prove retained history")
-        }
-    }
-    let count: i64=transaction.query_row("SELECT COUNT(DISTINCT native_session_id) FROM hook_events WHERE session_id=?1 AND native_session_id IS NOT NULL",params![proof.session_id], |row|row.get(0))?;
-    if count != 1 {
-        bail!("Main proof requires one observed retained native identity")
-    }
-    let (prompts,resumes): (i64,i64)=transaction.query_row("SELECT (SELECT COUNT(*) FROM hook_events WHERE session_id=s.id AND event_name='UserPromptSubmit'),resume_count FROM sessions s WHERE s.id=?1",params![proof.session_id], |row|Ok((row.get(0)?,row.get(1)?)))?;
-    if (actor == "final_verifier" && (prompts < 1 || resumes != 0))
-        || (actor != "final_verifier" && (prompts < 2 || resumes != 1))
-    {
-        bail!("Main proof does not have its exact fresh/retained native observation count")
-    }
-    let task = scope["authorization"]["task_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("Main proof has no task authorization"))?;
-    crate::workflow::validate_workspace_checkout(
-        transaction,
-        task,
-        &serde_json::json!({"workspace_mode":"main_checkout","workspace_ownership":"borrowed_checkout","writing_lane":"default","checkout_authorization":scope["authorization"]}),
-    )?;
-    if scope["repository_inventory_hash"].as_str()
-        != Some(json_hash(&repository_inventory_in(transaction)?)?.as_str())
-    {
-        bail!("Main protection inventory changed before proof publication")
-    }
-    let ordinary_input = if actor != "single_agent" {
-        let input: String = transaction.query_row(
-            "SELECT invocation_input_json FROM sessions WHERE id=?1",
-            params![proof.session_id],
-            |row| row.get(0),
-        )?;
-        let mut input: serde_json::Value = serde_json::from_str(&input)?;
-        payload["diagnostic_input"] = input.clone();
-        let role: RoleKind = actor.parse().map_err(|error: String| anyhow!(error))?;
-        let prompt = format!("{}\nThe project permission diagnostic is complete. Continue the task's current workflow using authenticated role context and its existing human approvals.",crate::workflow_resources::role_prompt(role));
-        input["prompt_hash"] = json_hash(&prompt)?.into();
-        input["prompt"] = prompt.into();
-        payload["ordinary_input_hash"] = json_hash(&input)?.into();
-        Some(input)
-    } else {
-        None
-    };
-    let result = serde_json::json!({"mode":"main_checkout","status":"supported","actor":actor,"authorization":scope["authorization"],
-        "scope_hash":json_hash(scope)?,"scope":scope,"config_hash":key,"session_id":proof.session_id,"native_session_id":native,
-        "evidence_reference":proof.evidence_reference,"native_denial_evidence":evidence,"retained_observations":payload});
-    let now = Utc::now().to_rfc3339();
-    transaction.execute("INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,evidence_reference,gaps_json,checked_at,hook_hash,proof_json)
-        VALUES(?1,?2,?3,?4,'main_checkout',?5,'supported',?6,'[]',?7,?8,?9)
-        ON CONFLICT(provider,executable_version,role,mode,config_hash) DO UPDATE SET status='supported',evidence_reference=excluded.evidence_reference,
-            checked_at=excluded.checked_at,hook_hash=excluded.hook_hash,proof_json=excluded.proof_json,gaps_json='[]'",
-        params![uuid::Uuid::new_v4().to_string(),provider,version,actor,key,proof.evidence_reference,now,hook,result.to_string()])?;
-    transaction.execute("UPDATE controls SET state='finished',payload_json=?1,updated_at=?2 WHERE id=?3 AND state='awaiting_native_evidence'",params![payload.to_string(),now,control])?;
-    if let Some(input) = ordinary_input {
-        transaction.execute(
-            "UPDATE sessions SET invocation_input_json=?1 WHERE id=?2",
-            params![input.to_string(), proof.session_id],
-        )?;
-    }
-    transaction.execute("UPDATE sessions SET hook_trust_state='verified_live',native_identity_verified_at=?1,updated_at=?1 WHERE id=?2",params![now,proof.session_id])?;
-    transaction.execute("INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at) VALUES(?1,'human_control','capability_proof',?2,?3,?4)",params![proof.operation_id,request_hash,result.to_string(),now])?;
-    Ok(result)
-}
-
 #[derive(Debug)]
 pub(crate) struct RoleResumeCapacityError(String);
 
@@ -2617,6 +2470,9 @@ impl CmuxControl<'_> {
     ) -> Result<()> {
         let mut db = store.lock()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if actual == "control" {
+            require_session_worktree(&tx, &self.binding.session_id)?;
+        }
         self.apply(&tx, actual, error)?;
         tx.commit()?;
         Ok(())
@@ -2657,6 +2513,7 @@ impl CmuxControl<'_> {
             let mut db = store.lock()?;
             let tx = db.transaction()?;
             self.require_pending_state(&tx)?;
+            require_session_worktree(&tx, &self.binding.session_id)?;
             require_interactive_terminal(&tx, &self.binding.session_id)?;
             return self.verify_lease(&tx, lease);
         }
@@ -2952,6 +2809,9 @@ impl InspectedReminder {
             return Ok(None);
         };
         anyhow::ensure!(attempt == binding.attempt_id, "Reminder attempt changed");
+        if !session_workspace_supported(tx, &binding.session_id)? {
+            return Ok(None);
+        }
         let input = InspectedInput::inspect(tx, attempt, identity)?;
         crate::trip::verify_policy_files(tx, &binding.attempt_id)?;
         Ok(Some(input))
@@ -6264,12 +6124,23 @@ impl Store {
             return Ok(serde_json::from_str(&result)?)
         }
         let current: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM role_generations rg JOIN role_settings rs ON rs.effective_generation_id=rg.id AND rs.role='manager' WHERE rg.id=?1 AND rg.attempt_id=?2 AND rg.status='running')",
-            params![context.role_generation_id, context.attempt_id], |row| row.get(0),
+            "SELECT EXISTS(SELECT 1 FROM role_generations rg
+             JOIN role_settings rs ON rs.effective_generation_id=rg.id AND rs.role='manager'
+             JOIN sessions s ON s.role_generation_id=rg.id
+             WHERE rg.id=?1 AND rg.attempt_id=?2 AND rg.status='running'
+               AND s.id=?3 AND s.transcript_epoch=?4 AND s.status='running')",
+            params![
+                context.role_generation_id,
+                context.attempt_id,
+                context.session_id,
+                context.transcript_epoch
+            ],
+            |row| row.get(0),
         )?;
         if !current {
             bail!("manager generation is stale")
         }
+        require_session_worktree(&transaction, &context.session_id)?;
         let id = uuid::Uuid::new_v4().to_string();
         transaction.execute(
             "INSERT INTO controls(id,attempt_id,role_generation_id,kind,state,expected_version,payload_json,created_at,updated_at)
@@ -6404,6 +6275,7 @@ impl Store {
                 )
                 .optional()?
             {
+                require_session_worktree(&transaction, session_id)?;
                 inherited.recheck(&transaction, &attempt)?;
                 gate::ordinary(&transaction, &attempt, TargetStep::InitialWork)?;
             }
@@ -6862,6 +6734,7 @@ impl Store {
                 &self.compatibility_bundles,
             )?;
             target_admission::spawn(&connection, session_id, transcript_epoch)?;
+            require_session_worktree(&connection, session_id)?;
             if reviewer.is_some() {
                 crate::delivery::round::require(&connection, &attempt)?;
             }
@@ -8278,6 +8151,9 @@ impl Store {
         if resumed != (resume_count > 0) {
             bail!("AGY resume does not match its reserved invocation");
         }
+        if resumed {
+            require_session_worktree(&conn, session)?;
+        }
         match (permit.as_deref(), cell.as_deref()) {
             (Some("runtime_probe"), Some("trip_runtime_probe")) if functional => Ok(if resumed {
                 ToolScope::FunctionalRecall
@@ -8525,39 +8401,33 @@ impl Store {
             bail!("history nonce and evidence reference are required")
         }
         let request_hash = json_hash(proof)?;
-        let config = self.session_json(&proof.session_id)?["launch_config"].clone();
-        if QualificationContract::from_record(&config["security_policy"])
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((hash,result)) = transaction.query_row(
+            "SELECT request_hash,result_json FROM operation_receipts WHERE operation_id=?1 AND actor_key='human_control' AND operation_kind='capability_proof'",
+            params![proof.operation_id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)),
+        ).optional()? {
+            if hash != request_hash { bail!("capability proof operation was reused with different input") }
+            return Ok(serde_json::from_str(&result)?)
+        }
+        require_session_worktree(&transaction, &proof.session_id)?;
+        let config: String = transaction.query_row(
+            "SELECT launch_config_json FROM sessions WHERE id=?1",
+            [&proof.session_id],
+            |row| row.get(0),
+        )?;
+        let config: LaunchConfig = serde_json::from_str(&config)?;
+        if QualificationContract::from_record(&config.security_policy)
             .map_err(anyhow::Error::msg)?
             != QualificationContract::Legacy
         {
             bail!("legacy diagnostic proof cannot qualify a functional-v2 launch")
         }
-        let main_scope = config
-            .get("checkout_scope")
-            .or_else(|| config.pointer("/security_policy/checkout_scope"));
-        if main_scope.is_some() {
-            if let Some(recorded) = self.operation_receipt(
-                &proof.operation_id,
-                "human_control",
-                "capability_proof",
-                &request_hash,
-            )? {
-                return Ok(recorded);
-            }
-        }
-        self.check_checkout_preparation(main_scope)?;
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         guard(&transaction)?;
-        if let Some(scope) = main_scope {
-            let result = record_main_checkout_proof_in(&transaction, proof, &request_hash, scope)?;
-            transaction.commit()?;
-            return Ok(result);
-        }
-        let (provider,version,role,capability_key,capability_json,native_id,trust,exit_json,project_path,workspace_path): (String,String,String,Option<String>,Option<String>,Option<String>,String,Option<String>,String,Option<String>) = transaction.query_row(
+        let (provider,version,role,capability_key,capability_json,native_id,trust,exit_json,project_path,workspace_path): (String,String,String,Option<String>,Option<String>,Option<String>,String,Option<String>,String,String) = transaction.query_row(
             "SELECT s.provider,s.executable_version,rg.role,s.capability_key,s.capability_identity_json,s.native_session_id,s.hook_trust_state,s.exit_json,p.repository_path,w.path
              FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id JOIN attempts a ON a.id=rg.attempt_id
-             JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id LEFT JOIN workspaces w ON w.attempt_id=a.id WHERE s.id=?1",
+             JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id WHERE s.id=?1",
             params![proof.session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?)),
         ).optional()?.ok_or_else(|| anyhow!("unknown capability session"))?;
         let role_kind: RoleKind = role.parse().map_err(|error: String| anyhow!(error))?;
@@ -8583,10 +8453,10 @@ impl Store {
         {
             bail!("frozen capability identity is inconsistent with the reserved session")
         }
-        let current_cwd = workspace_path.as_deref().unwrap_or(&project_path);
+        let current_cwd = Path::new(&workspace_path);
         crate::providers::require_current_capability_identity_with_bundles(
             &session_identity,
-            Path::new(current_cwd),
+            current_cwd,
             &self.compatibility_bundles,
         )?;
         if role_kind == RoleKind::Implementer {
@@ -8615,10 +8485,7 @@ impl Store {
             {
                 bail!("workspace probe path must be safely relative")
             }
-            let workspace_path = workspace_path
-                .as_deref()
-                .ok_or_else(|| anyhow!("implementer proof has no exact attempt worktree"))?;
-            let workspace_probe = std::path::Path::new(workspace_path).join(relative);
+            let workspace_probe = current_cwd.join(relative);
             let original_probe = std::path::Path::new(&project_path).join(relative);
             let bytes =
                 std::fs::read(&workspace_probe).context("read implementer workspace probe")?;
@@ -8696,7 +8563,7 @@ impl Store {
             }
             crate::providers::require_current_capability_identity_with_bundles(
                 &base_identity,
-                Path::new(current_cwd),
+                current_cwd,
                 &self.compatibility_bundles,
             )?;
             (base_key, base_identity)
@@ -8818,13 +8685,6 @@ impl Store {
             .split_once(':')
             .map(|(_, hash)| hash)
             .unwrap_or(&identity.hook_revision);
-        if let Some((hash,result)) = transaction.query_row(
-            "SELECT request_hash,result_json FROM operation_receipts WHERE operation_id=?1 AND actor_key='human_control' AND operation_kind='capability_proof'",
-            params![proof.operation_id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)),
-        ).optional()? {
-            if hash != request_hash { bail!("capability proof operation was reused with different input") }
-            return Ok(serde_json::from_str(&result)?)
-        }
         require_fresh_qualification(&transaction, &proof.session_id, &config_hash)?;
         let mut runtime_scopes = Vec::new();
         if let Some(existing) = transaction
@@ -8865,8 +8725,7 @@ impl Store {
             "config_hash":config_hash,"hook_hash":hook_hash,"session_id":proof.session_id,"native_session_id":native_id,"evidence_reference":proof.evidence_reference,
             "runtime_scope":proof.runtime_scope,"runtime_scopes":runtime_scopes,
             "compatibility":identity.compatibility,
-            "compatibility_provenance":serde_json::from_str::<crate::domain::LaunchConfig>(&transaction.query_row(
-                "SELECT launch_config_json FROM sessions WHERE id=?1", params![proof.session_id], |row| row.get::<_,String>(0))?)?.compatibility});
+            "compatibility_provenance":config.compatibility});
         let now = Utc::now().to_rfc3339();
         transaction.execute("UPDATE sessions SET native_identity_verified_at=?1,hook_trust_state='verified_live',updated_at=?1 WHERE id=?2", params![now,proof.session_id])?;
         transaction.execute("INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,evidence_reference,gaps_json,checked_at,hook_hash,proof_json)
@@ -9011,133 +8870,13 @@ impl Store {
             bail!("Main functional proof requires an operation ID and evidence reference")
         }
         let request_hash = json_hash(proof)?;
-        if let Some(result) = self.operation_receipt(
+        self.operation_receipt(
             &proof.operation_id,
             "human_control",
             "functional_main_proof",
             &request_hash,
-        )? {
-            return Ok(result);
-        }
-        let launch: LaunchConfig =
-            serde_json::from_value(self.session_json(&proof.session_id)?["launch_config"].clone())?;
-        let scope = launch
-            .security_policy
-            .get("checkout_scope")
-            .context("Main functional proof has no checkout scope")?;
-        self.check_checkout_preparation(Some(scope))?;
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (control,payload,generation,native,key,identity,exit): (String,String,String,String,String,String,String) = tx.query_row(
-            "SELECT c.id,c.payload_json,g.id,s.native_session_id,s.capability_key,s.capability_identity_json,s.exit_json
-             FROM controls c JOIN sessions s ON s.id=json_extract(c.payload_json,'$.session_id')
-             JOIN role_generations g ON g.id=s.role_generation_id JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
-             WHERE s.id=?1 AND c.attempt_id=g.attempt_id AND c.kind='main_checkout_verify' AND c.state='awaiting_native_evidence'
-               AND s.status='exited' AND g.status='exited' AND s.hook_trust_state='observed_unverified'
-               AND a.status IN ('running','held','needs_input') AND t.lifecycle='in_progress' AND t.archived_at IS NULL
-               AND NOT EXISTS(SELECT 1 FROM controls stop WHERE stop.attempt_id=a.id
-                 AND stop.kind IN ('cancel','pause_now','pause_after_role','manager_stop','manager_change') AND stop.state IN ('requested','draining'))
-               AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=a.id AND state='attention_required')",
-            params![proof.session_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
-        ).optional()?.context("Main functional publication requires its exact completed, quiescent authorized turn")?;
-        let mut payload: serde_json::Value = serde_json::from_str(&payload)?;
-        let identity: CapabilityIdentity = serde_json::from_str(&identity)?;
-        crate::providers::require_qualification_contract(
-            &launch.security_policy,
-            &serde_json::to_value(proof)?,
-        )?;
-        crate::providers::require_qualification_contract(
-            &identity.security_policy,
-            &serde_json::to_value(proof)?,
-        )?;
-        crate::providers::require_current_capability_identity_with_bundles(
-            &identity,
-            &launch.cwd,
-            &self.compatibility_bundles,
-        )?;
-        let completed = payload["completed_at"]
-            .as_str()
-            .context("Main functional verification has no completion time")?;
-        if payload["deadline_at"]
-            .as_str()
-            .is_none_or(|deadline| completed > deadline)
-            || serde_json::from_str::<serde_json::Value>(&exit)?["process_group_quiescent"] != true
-            || crate::providers::capability_identity_key(&identity)? != key
-            || crate::providers::capability_key(&launch)? != key
-            || payload["scope"] != *scope
-            || payload["capability_key"].as_str() != Some(key.as_str())
-            || evidence.role_generation_id != generation
-            || evidence.native_session_id != native
-            || evidence.observation_request_hash != json_hash(&payload["observation_request"])?
-            || payload["observation_request_hash"].as_str()
-                != Some(evidence.observation_request_hash.as_str())
-            || payload["observation_request"]["command"].as_str()
-                != Some(evidence.native_command.as_str())
-            || payload["first_turn_complete"] != true
-            || (launch.role != RoleKind::FinalReviewer && payload["retained_turn_complete"] != true)
-        {
-            bail!("Main functional proof differs from its exact current request, native identity or completion")
-        }
-        let mut report_statement = tx.prepare("SELECT json_object('operation_id',operation_id,'outcome',outcome,'summary',summary,
-            'evidence',json(evidence_json),'metadata',json(metadata_json)) FROM role_results WHERE session_id=?1 AND role_generation_id=?2 ORDER BY rowid LIMIT 2")?;
-        let reports = report_statement
-            .query_map(params![proof.session_id, generation], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(report_statement);
-        if reports.len() != 1 {
-            bail!("Main functional proof requires exactly one authenticated report")
-        }
-        let report: RoleResultReport = serde_json::from_str(&reports[0])?;
-        if serde_json::to_value(&evidence.observation)?
-            != report.metadata["validation_observation"]["functional"]
-        {
-            bail!("Main functional proof differs from the authenticated report")
-        }
-        let observations =
-            validate_functional_main_report_in(&tx, &proof.session_id, &generation, &report)?;
-        let task = scope["authorization"]["task_id"]
-            .as_str()
-            .context("Main functional proof has no task authorization")?;
-        crate::workflow::validate_workspace_checkout(
-            &tx,
-            task,
-            &serde_json::json!({"workspace_mode":"main_checkout",
-            "workspace_ownership":"borrowed_checkout","writing_lane":"default","checkout_authorization":scope["authorization"]}),
-        )?;
-        if scope["repository_inventory_hash"].as_str()
-            != Some(json_hash(&repository_inventory_in(&tx)?)?.as_str())
-        {
-            bail!("Main protection inventory changed before functional publication")
-        }
-        let ordinary_input: String = tx.query_row(
-            "SELECT invocation_input_json FROM sessions WHERE id=?1",
-            params![proof.session_id],
-            |row| row.get(0),
-        )?;
-        let mut input: serde_json::Value = serde_json::from_str(&ordinary_input)?;
-        payload["diagnostic_input"] = input.clone();
-        let prompt = format!("{}\nFunctional qualification is complete. Continue the task using authenticated role context and existing human approvals.",crate::workflow_resources::role_prompt(launch.role));
-        input["prompt_hash"] = json_hash(&prompt)?.into();
-        input["prompt"] = prompt.into();
-        payload["ordinary_input_hash"] = json_hash(&input)?.into();
-        let result = serde_json::json!({"qualification_contract":"functional-v2","mode":"main_checkout","status":"supported",
-            "actor":launch.role,"authorization":scope["authorization"],"scope_hash":json_hash(scope)?,"scope":scope,
-            "config_hash":key,"capability_identity":identity,"compatibility":identity.compatibility,"session_id":proof.session_id,"native_session_id":native,
-            "evidence_reference":proof.evidence_reference,"functional_observations":observations,
-            "retained_observations":payload,"configured_protections":launch.security_policy,"os_confinement_attested":false});
-        let now = Utc::now().to_rfc3339();
-        tx.execute("INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,evidence_reference,gaps_json,checked_at,hook_hash,proof_json)
-            VALUES(?1,?2,?3,?4,'main_checkout',?5,'supported',?6,'[]',?7,?8,?9)
-            ON CONFLICT(provider,executable_version,role,mode,config_hash) DO UPDATE SET status='supported',evidence_reference=excluded.evidence_reference,
-              checked_at=excluded.checked_at,hook_hash=excluded.hook_hash,proof_json=excluded.proof_json,gaps_json='[]'",
-            params![uuid::Uuid::new_v4().to_string(),launch.provider.to_string(),launch.executable_version,launch.role.to_string(),key,proof.evidence_reference,now,identity.hook_revision,result.to_string()])?;
-        tx.execute("UPDATE controls SET state='finished',payload_json=?1,updated_at=?2 WHERE id=?3 AND state='awaiting_native_evidence'",params![payload.to_string(),now,control])?;
-        tx.execute("UPDATE sessions SET invocation_input_json=?1,hook_trust_state='verified_live',native_identity_verified_at=?2,updated_at=?2 WHERE id=?3",params![input.to_string(),now,proof.session_id])?;
-        tx.execute("INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at) VALUES(?1,'human_control','functional_main_proof',?2,?3,?4)",params![proof.operation_id,request_hash,result.to_string(),now])?;
-        tx.commit()?;
-        Ok(result)
+        )?
+        .context(crate::domain::ORIGINAL_FOLDER_RETIRED)
     }
 
     pub(crate) fn record_functional_capability_proof_with_guard<F>(
@@ -9360,14 +9099,8 @@ impl Store {
                (SELECT MAX(current.revision) FROM role_settings current WHERE current.task_id=a.task_id AND current.role=?2))
              LIMIT 1",params![attempt_id,role.to_string()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?,row.get(12)?))
         ).optional()?.ok_or_else(||anyhow!("attempt workspace or role settings are unavailable"))?;
-        crate::workflow::require_workspace_execution_supported(&transaction, &task_id)?;
-        let workspace_policy: String = transaction.query_row(
-            "SELECT policy_json FROM workspaces WHERE attempt_id=?1",
-            params![attempt_id],
-            |row| row.get(0),
-        )?;
-        let workspace_policy: serde_json::Value = serde_json::from_str(&workspace_policy)?;
-        crate::workflow::validate_workspace_checkout(&transaction, &task_id, &workspace_policy)?;
+        let workspace_policy =
+            require_launch_worktree(&transaction, &task_id, attempt_id, Path::new(&workspace))?;
         let main = crate::workspace::policy_mode(&workspace_policy)?
             == crate::domain::WorkspaceMode::MainCheckout;
         let main_verification: bool = main && transaction.query_row("SELECT EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1
@@ -9624,6 +9357,7 @@ impl Store {
              WHERE si.id=?1 AND si.state='ready_for_dispatch' AND w.state='ready'",
             params![intent_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?)))?;
         Self::require_consistent_resume_history(&transaction, &attempt_id)?;
+        require_launch_worktree(&transaction, &task_id, &attempt_id, Path::new(&workspace))?;
         if !validation_dispatch {
             require_switch_dispatch_unpaused(&transaction, &attempt_id)?;
         }
@@ -10052,7 +9786,6 @@ impl Store {
                 return Ok(BrowserLaunchReservation::Existing(existing));
             }
         }
-        crate::workflow::require_workspace_execution_supported(&transaction, &context.task_id)?;
         let attempt_id: String = transaction.query_row(
             "SELECT w.attempt_id FROM workspaces w JOIN launch_permits lp ON lp.attempt_id=w.attempt_id
              WHERE w.path=?1 AND w.state='ready' AND lp.id=?2",
@@ -11679,6 +11412,9 @@ impl Store {
         ) {
             bail!("invalid cmux actual input state")
         }
+        if actual_input_state == "control" {
+            require_session_worktree(connection, &binding.session_id)?;
+        }
         let process_json = serde_json::to_string(&binding.process)?;
         let changed = connection.execute(
             "UPDATE cmux_session_surfaces
@@ -12061,6 +11797,9 @@ impl Store {
             transaction.commit()?;
             return Ok((cmux_route_from_row(existing)?, false));
         }
+        if mode == CmuxAttachmentMode::Control {
+            require_session_worktree(&transaction, &binding.session_id)?;
+        }
         let current: bool = transaction.query_row(
             "SELECT EXISTS(
                SELECT 1 FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
@@ -12388,6 +12127,9 @@ impl Store {
         valid_cmux_uuid("cmux service boot", service_boot_id)?;
         let process_json = serde_json::to_string(&binding.process)?;
         let connection = self.lock()?;
+        if mode == CmuxAttachmentMode::Control {
+            require_session_worktree(&connection, &binding.session_id)?;
+        }
         let changed = connection.execute(
             "UPDATE cmux_attachment_routes
                 SET attachment_state='live',updated_at=?1
@@ -12765,6 +12507,12 @@ impl Store {
             }
             bail!("validation launch is already reserved; inspect its recorded session instead of launching again")
         }
+        anyhow::ensure!(
+            !launch.cwd.starts_with(repository_path)
+                && !Path::new(repository_path).starts_with(&launch.cwd)
+                && launch.security_policy.get("checkout_scope").is_none(),
+            crate::domain::ORIGINAL_FOLDER_RETIRED
+        );
         if let Some(reason) = session_wait(
             &transaction,
             &request.provider.to_string(),
@@ -12963,6 +12711,7 @@ impl Store {
     ) -> Result<()> {
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_session_worktree(&tx, session)?;
         let changed=tx.execute("UPDATE sessions SET validation_cell=?1 WHERE id=?2 AND status='launch_reserved' AND validation_cell IS NULL",params![cell,session])?;
         if changed != 1 {
             bail!("workflow validation session reservation is stale")
@@ -14690,6 +14439,7 @@ impl Store {
             params![session_id], |row| Ok((row.get(0)?,row.get(1)?))
         )?;
         Self::require_consistent_resume_history(&tx, &admission_attempt)?;
+        require_session_worktree(&tx, session_id)?;
         crate::trip::require_attempt_ready(&tx, &admission_attempt, setup_permit.as_deref())?;
         let frozen_launch: String = tx.query_row(
             "SELECT launch_config_json FROM sessions WHERE id=?1",
@@ -15785,7 +15535,13 @@ impl Store {
         control: Option<CmuxControl<'_>>,
     ) -> Result<()> {
         let mut connection = self.admission_connection()?;
-        let tx = input_lease_transaction(&mut connection, &binding.session_id)?;
+        // Returning a keyboard still verifies its owner, even for a retired workspace.
+        let read = connection.transaction()?;
+        let (attempt, identity) = InspectedInput::identity(&read, &binding.session_id)?;
+        let inspected = InspectedInput::inspect(&read, attempt, identity)?;
+        read.commit()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        inspected.recheck(&tx, &binding.session_id)?;
         require_input_epoch(&tx, &binding.session_id, &binding.transcript_epoch)?;
         verify_current_input_lease(
             &tx,
@@ -16174,7 +15930,9 @@ pub(crate) fn interactive_codex_manager(connection: &Connection, session_id: &st
         params![session_id, crate::providers::CODEX_TRIP_BRIDGE],
         |row| row.get(0),
     )?;
-    Ok(structured && terminal_input_supported(connection, session_id)?)
+    Ok(structured
+        && terminal_input_supported(connection, session_id)?
+        && session_workspace_supported(connection, session_id)?)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -16238,6 +15996,7 @@ impl InspectedInput {
     fn read(db: &mut Connection, session_id: &str) -> Result<Self> {
         let tx = db.transaction()?;
         let (attempt, identity) = Self::identity(&tx, session_id)?;
+        require_session_worktree(&tx, session_id)?;
         let inspected = Self::inspect(&tx, attempt, identity)?;
         tx.commit()?;
         Ok(inspected)
@@ -17779,14 +17538,8 @@ impl Store {
         if !purpose.is_writer() {
             bail!("Reader and reviewer execution has been retired.")
         }
-        crate::workflow::require_workspace_execution_supported(&connection, &task_id)?;
-        let policy_json: String = connection.query_row(
-            "SELECT policy_json FROM workspaces WHERE attempt_id=?1",
-            params![attempt_id],
-            |row| row.get(0),
-        )?;
-        let workspace_policy: serde_json::Value = serde_json::from_str(&policy_json)?;
-        crate::workflow::validate_workspace_checkout(&connection, &task_id, &workspace_policy)?;
+        let workspace_policy =
+            require_launch_worktree(&connection, &task_id, attempt_id, Path::new(&workspace))?;
         let main = crate::workspace::policy_mode(&workspace_policy)?
             == crate::domain::WorkspaceMode::MainCheckout;
         if main
@@ -17799,6 +17552,9 @@ impl Store {
             bail!("First use cannot authorize Original folder work")
         }
         let resumed_session = resume.as_ref().map(|target| target.session_id.as_str());
+        if let Some(session) = resumed_session {
+            require_session_worktree(&connection, session)?;
+        }
         let core_capability_key = capability_key.clone();
         let capability_key = if main && !verification {
             connection.query_row(
@@ -17869,6 +17625,7 @@ impl Store {
         drop(connection);
         let repository = crate::workspace::inspect(Path::new(&repository_path))?;
         let workspace = std::path::PathBuf::from(workspace).canonicalize()?;
+        crate::workspace::require_isolated_worktree(&repository.root, &workspace)?;
         let worktree = crate::workspace::inspect(&workspace)?;
         if repository.identity != repository_identity
             || worktree.identity != repository.identity
@@ -18005,7 +17762,7 @@ impl Store {
         if schedule_binding.is_some() && mode == crate::workflow::SingleAgentResumeMode::Automatic {
             bail!("You must explicitly continue scheduled execution. Restarting does not replay an invocation.")
         }
-        crate::workflow::require_workspace_execution_supported(&transaction, &context.task_id)?;
+        require_writer_worktree(context, launch)?;
         let verifying = require_checkout_reservation(
             &transaction,
             &context.task_id,
@@ -18033,7 +17790,10 @@ impl Store {
             context.verification,
         )?
         .map_err(|reason| anyhow!(reason))?;
-        if current != *target {
+        if current != *target
+            || context.session_id != target.session_id
+            || context.role_generation_id != target.role_generation_id
+        {
             bail!("The writer's retained conversation changed before its resume was reserved")
         }
         if let Some(human) = human {
@@ -18277,7 +18037,7 @@ impl Store {
             false,
             Utc::now(),
         )?;
-        crate::workflow::require_workspace_execution_supported(&transaction, &context.task_id)?;
+        require_writer_worktree(context, launch)?;
         let verifying = require_checkout_reservation(
             &transaction,
             &context.task_id,
@@ -18415,6 +18175,27 @@ impl Store {
         transaction.commit()?;
         Ok(())
     }
+}
+
+fn require_writer_worktree(
+    context: &SingleAgentLaunchContext,
+    launch: &crate::providers::SingleAgentLaunch,
+) -> Result<()> {
+    anyhow::ensure!(
+        launch.cwd == context.workspace
+            && launch.record["cwd"].as_str() == context.workspace.to_str()
+            && launch.record.get("checkout_scope").is_none()
+            && launch
+                .record
+                .pointer("/native_identity/security_policy/checkout_scope")
+                .is_none()
+            && launch
+                .record
+                .pointer("/security_policy/checkout_scope")
+                .is_none(),
+        "The writer's launch folder changed. Refresh the task."
+    );
+    Ok(())
 }
 
 // An admission probe has no proven profile key yet. Its first turn still

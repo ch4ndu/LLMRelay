@@ -133,8 +133,8 @@ struct WorkspaceTicket: Identifiable {
     var statusSymbol: String { status == "Your review" ? "eye" : lane.symbol }
     var workflow: String { task["workflow"]["family"] == "single_agent" ? "Single agent" : "TRIP" }
     var liveCount: Int { sessions.filter { $0["status"] == "running" }.count }
-    var originalFolder: Bool { task["workspace_mode"] == "main_checkout" || task["workflow"]["workspace_mode"] == "main_checkout" }
-    var location: String { originalFolder ? "Original folder" : "Separate workspace" }
+    var originalFolder: Bool { task.mainCheckout }
+    var location: String { originalFolder ? "Original folder · Legacy" : "Separate workspace" }
     var teamLabel: String {
         let name = task["role_overrides"]["_preset"]["name"].text
         return workflow + " · " + (name.isEmpty ? provider : name)
@@ -198,6 +198,9 @@ struct WorkspaceTicket: Identifiable {
         if let end, end.hasIntent {
             lane = end.phase == .stopping ? .running : end.phase == .ended ? .done : .attention
             status = end.phase.label
+        } else if task.mainCheckout && task["lifecycle"].oneOf("backlog", "ready") && task["active_attempt"].isNull {
+            lane = classification.0
+            status = task["lifecycle"] == "backlog" ? "Draft · Review workspace" : "On hold · Separate workspace required"
         } else if classification.0 == .done, task.acceptedDeliveryTarget.deliveryTargetValid {
             let target = task.acceptedDeliveryTarget
             let delivery = deliveries.first { $0["target"].sameDeliveryTarget(target) } ?? .null
@@ -235,6 +238,10 @@ struct WorkspaceTicket: Identifiable {
         let run = task["workflow"]["run"]
         let stage = run["stage"].text
         let active = sessions.filter { $0["status"] == "running" }
+        if task.mainCheckout && (phase == "awaiting_plan_approval" || phase == "awaiting_implementation_authorization") &&
+            !task["lifecycle"].oneOf("done", "cancelled", "ended") {
+            return (.attention, "On hold · Separate workspace required")
+        }
         if !item.isNull && !(item["action"]["kind"] == "review_plan" && task.automaticTaskStep != nil) {
             switch item["action"]["kind"].text {
             case "review_plan" where phase == "awaiting_plan_approval": return (.attention, task.targetPlanLabel(notice))
@@ -329,7 +336,7 @@ extension J {
     }
 
     var automaticTaskStep: String? {
-        guard self["task_access"]["state"] == "active" else { return nil }
+        guard !mainCheckout, self["task_access"]["state"] == "active" else { return nil }
         switch self["progress"]["reason_code"].text {
         case "workflow.task_plan_approval": return "Automatically approving the reviewed plan"
         case "workflow.task_implementation_authorization": return "Authorizing file changes"

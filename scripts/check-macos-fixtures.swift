@@ -99,7 +99,8 @@ struct MacFixtures {
         }
         let mixed = inspect([second, first])
         checkFreshRetry(mixed, worker: TicketRole(worker).config)
-        precondition(mixed.issue(manager, role: "manager", main: true) == nil)
+        precondition(mixed.issue(manager, role: "manager") == nil)
+        precondition(mixed.issue(manager, role: "manager", main: true) == retiredCheckoutNotice)
         precondition(mixed.issue(manager, role: "manager", fullAccess: true) == nil)
         precondition(mixed.issue(manager, role: "explorer") == "Choose another tool.")
         precondition(mixed.issue(worker, role: "explorer") == nil)
@@ -156,7 +157,168 @@ struct MacFixtures {
         precondition(agyIssue("1.6.0", installed: "1.6.0", signIn: "authentication_required") != nil)
         precondition(agyIssue("1.6.0", installed: "1.6.0", signIn: "unchecked") != nil)
         precondition(agyIssue("1.5.20", installed: "1.5.20", signIn: "cli_available") != nil)
+        checkHoldRelease()
         print("TRIP role inspection checks passed")
+    }
+
+    private static func checkHoldRelease() {
+        let hold: J = ["id": "hold", "task_id": "hidden", "task_version": 3, "attempt_id": "discovery", "session_id": "session",
+                       "role_generation_id": "generation", "transcript_epoch": "epoch"]
+        let session: J = ["id": "session", "task_id": "hidden", "attempt_id": "discovery", "role_generation_id": "generation",
+                          "transcript_epoch": "epoch", "generation": 1, "role": "manager", "provider": "codex",
+                          "status": "exited", "process_group_quiescent": 1, "setup_operation_id": "setup",
+                          "validation_cell": "trip_setup_discovery", "runtime_admission_id": .null,
+                          "provider_failure_holds": [hold]]
+        let setup: J = ["setup_operation_id": "setup", "project_id": "project", "fixture_project_id": "fixture",
+                        "validation_task_id": "hidden", "discovery_attempt_id": "discovery", "probe_attempt_id": .null,
+                        "state": "discovery", "runtime_admissions": [],
+                        "sessions": [["id": "session", "attempt_id": "discovery", "role": "manager", "provider": "codex",
+                                      "generation": 1, "status": "exited", "process_group_quiescent": true]]]
+        let tasks: J = [["id": "isolated", "project_id": "project", "workspace_mode": "isolated_worktree"],
+                        ["id": "original", "project_id": "project", "workspace_mode": "main_checkout"]]
+        let release: J = ["kind": "release_provider_failure_hold", "task_id": "hidden", "attempt_id": "discovery",
+                          "session_id": "session", "hold_id": "hold", "expected_task_version": 3]
+
+        func blocked(_ command: J, session: J, setup: J) -> Bool {
+            let state: J = ["projects": [["id": "project", "repository_path": "/offline",
+                                          "trip": ["setup_operation_id": "setup", "active_config_revision_id": "config"]]],
+                            "tasks": tasks, "active_sessions": [session], "trip_setups": [setup]]
+            return DesktopRequest(path: "/api/command", body: command).blocksWorkspaceEffect(in: state)
+        }
+        func changed(_ row: J, _ key: String, _ value: J) -> J {
+            var row = row
+            row[key] = value
+            return row
+        }
+
+        precondition(!blocked(release, session: session, setup: setup))
+        for (key, value) in [("task_id", "unknown"), ("task_id", "original"), ("attempt_id", "other"), ("session_id", "other"),
+                             ("hold_id", "other"), ("expected_task_version", 2)] as [(String, J)] {
+            precondition(blocked(changed(release, key, value), session: session, setup: setup), "Accepted another \(key)")
+        }
+        for (key, value) in [("status", "running"), ("process_group_quiescent", 0), ("transcript_epoch", "later"),
+                             ("role_generation_id", "other"), ("generation", 2), ("setup_operation_id", "other"),
+                             ("setup_operation_id", .null), ("validation_cell", "trip_runtime_probe")] as [(String, J)] {
+            precondition(blocked(release, session: changed(session, key, value), setup: setup), "Accepted session \(key)")
+        }
+        for (key, value) in [("setup_operation_id", "other"), ("validation_task_id", "other"), ("discovery_attempt_id", "other"),
+                             ("state", "superseded"), ("sessions", [])] as [(String, J)] {
+            precondition(blocked(release, session: session, setup: changed(setup, key, value)), "Accepted setup \(key)")
+        }
+
+        func runtimeBlocked(owner: J) -> Bool {
+            let profile: J = ["provider": "codex", "model": "example", "effort": "high"]
+            var probe = session, active = setup
+            probe["validation_cell"] = "trip_runtime_probe"
+            probe["runtime_admission_id"] = "admission"
+            probe["launch"] = profile
+            active["state"] = "activated"
+            active["discovery_attempt_id"] = "earlier"
+            active["runtime_admissions"] = [["id": "admission", "project_id": "project", "task_id": owner,
+                                             "scope_hash": "scope", "authorized_at": "now",
+                                             "probes": [["role": "manager", "session_id": "session", "attempt_id": "discovery",
+                                                         "session_status": "exited", "profile": profile, "capability_key": "key",
+                                                         "project_config_revision_id": "config",
+                                                         "settings_revision": owner.isNull ? .null : 1]]]]
+            return blocked(release, session: probe, setup: active)
+        }
+        precondition(!runtimeBlocked(owner: .null) && !runtimeBlocked(owner: "isolated"))
+        precondition(runtimeBlocked(owner: "original") && runtimeBlocked(owner: "unknown"))
+
+        let ordinary = changed(session, "setup_operation_id", .null)
+        precondition(!blocked(changed(release, "task_id", "isolated"), session: changed(ordinary, "task_id", "isolated"), setup: setup))
+        precondition(blocked(changed(release, "task_id", "original"), session: changed(ordinary, "task_id", "original"), setup: setup))
+        for task in ["hidden", "original"] as [J] {
+            precondition(!blocked(["kind": "dismiss_native_prompt", "task_id": task, "session_id": "session"], session: session, setup: setup))
+        }
+        checkSetupResume(session: session, setup: setup, tasks: tasks)
+    }
+
+    private static func checkSetupResume(session: J, setup: J, tasks: J) {
+        let resume: J = ["kind": "role_resume", "session_id": "session", "expected_epoch": "epoch", "prompt": "",
+                         "operation_id": "team-resume-session-epoch"]
+        let project: J = ["id": "project", "repository_path": "/offline",
+                          "trip": ["readiness": "setup_in_progress", "setup_operation_id": "setup", "active_config_revision_id": .null]]
+        let otherProject: J = ["id": "another", "repository_path": "/another",
+                               "trip": ["readiness": "setup_in_progress", "setup_operation_id": "another-setup"]]
+        var discovery: J = ["projects": [project, otherProject], "tasks": tasks]
+        var stopped = session, member = setup["sessions"].items[0], paid = setup
+        stopped["provider_failure_holds"] = []
+        stopped["resume_count"] = 0
+        stopped["has_newer_generation"] = 0
+        member["launch_error"] = .null
+        member["has_native_session"] = true
+        member["resume_count"] = 0
+        paid["sessions"] = [member]
+        discovery["active_sessions"] = [stopped]
+        discovery["trip_setups"] = [paid]
+
+        func changed(_ state: J, _ collection: String, _ values: [String: J]) -> J {
+            var state = state, row = state[collection].items[0]
+            for (key, value) in values { row[key] = value }
+            state[collection] = [row]
+            return state
+        }
+        // The host projects session status and role in both places.
+        func withSession(_ state: J, _ values: [String: J]) -> J {
+            var members = state["trip_setups"].items[0]["sessions"].items
+            for (key, value) in values where members[0].fields[key] != nil { members[0][key] = value }
+            return changed(changed(state, "active_sessions", values), "trip_setups", ["sessions": .array(members)])
+        }
+        func request(_ body: J) -> DesktopRequest { DesktopRequest(path: "/api/operation", body: body) }
+        func blocked(_ body: J, _ state: J) -> Bool { request(body).blocksWorkspaceEffect(in: state) }
+
+        let probing = changed(withSession(discovery, ["attempt_id": "probe", "role": "explorer", "validation_cell": "trip_setup_probe"]),
+                              "trip_setups", ["state": "probing", "probe_attempt_id": "probe"])
+        precondition((try? request(resume).validateMutation()) != nil)
+        for state in [discovery, probing] {
+            precondition(!blocked(resume, state))
+            precondition(!request(resume).blocksWorkspaceEffect(in: state, projectID: "project"))
+            precondition(request(resume).blocksWorkspaceEffect(in: state, projectID: "another"), "Resumed for another project")
+            for (key, value) in [("has_native_session", false), ("launch_error", "Launch failed"), ("resume_count", 1),
+                                 ("process_group_quiescent", false), ("status", "running"), ("generation", 2)] as [(String, J)] {
+                var member = state["trip_setups"].items[0]["sessions"].items[0]
+                member[key] = value
+                precondition(blocked(resume, changed(state, "trip_setups", ["sessions": [member]])), "Resumed with setup member \(key)")
+            }
+            for (key, value) in [("expected_epoch", "later"), ("expected_epoch", .null), ("session_id", "other"),
+                                 ("prompt", "Continue")] as [(String, J)] {
+                var other = resume
+                other[key] = value
+                precondition(blocked(other, state), "Accepted resume \(key)")
+            }
+            for (key, value) in [("status", "running"), ("process_group_quiescent", 0), ("resume_count", 1),
+                                 ("has_newer_generation", 1), ("transcript_epoch", "later"), ("attempt_id", "other"),
+                                 ("role", "final_verifier"), ("validation_cell", "trip_runtime_probe"),
+                                 ("task_id", "unknown"), ("setup_operation_id", "other"), ("setup_operation_id", .null)] as [(String, J)] {
+                precondition(blocked(resume, withSession(state, [key: value])), "Resumed with session \(key)")
+            }
+            precondition(blocked(resume, changed(state, "active_sessions", ["generation": 2])))
+            for (key, value) in [("project_id", "other"), ("setup_operation_id", "other"), ("validation_task_id", "other"),
+                                 ("state", "superseded"), ("state", "activated"), ("sessions", [])] as [(String, J)] {
+                precondition(blocked(resume, changed(state, "trip_setups", [key: value])), "Resumed with setup \(key)")
+            }
+            precondition(blocked(["kind": "restart_resume", "session_ids": ["session"]], state))
+        }
+        precondition(blocked(resume, changed(discovery, "trip_setups", ["state": "probing", "probe_attempt_id": "probe"])))
+        precondition(blocked(resume, changed(probing, "trip_setups", ["state": "discovery"])))
+
+        var replaced = changed(discovery, "trip_setups", ["state": "activated"])
+        replaced["projects"] = [["id": "project", "repository_path": "/offline",
+                                 "trip": ["readiness": "ready", "setup_operation_id": "draft"]]]
+        replaced["trip_setups"] = [replaced["trip_setups"].items[0],
+                                   ["setup_operation_id": "draft", "project_id": "project", "state": "discovery",
+                                    "supersedes_setup_operation_id": "setup"]]
+        precondition(replaced.matchesTripSetup("setup", for: replaced["projects"].items[0]) && blocked(resume, replaced))
+
+        let applied = withSession(discovery, ["status": "running", "process_group_quiescent": 0, "resume_count": 1])
+        precondition(blocked(resume, applied) && request(resume).workspaceResendNotice(in: applied).contains("Check the setup session"))
+
+        for (task, refused) in [("isolated", false), ("original", true)] as [(J, Bool)] {
+            let ordinary = changed(discovery, "active_sessions", ["setup_operation_id": .null, "task_id": task])
+            precondition(blocked(resume, ordinary) == refused)
+            if refused { precondition(request(resume).workspaceResendNotice(in: changed(ordinary, "trip_setups", ["sessions": []])) == retiredCheckoutNotice) }
+        }
     }
 
     private static func checkFreshRetry(_ inspection: RuntimeInspection, worker: J) {
@@ -171,10 +333,12 @@ struct MacFixtures {
         task["task_access"]["state"] = "blocked"
         precondition(TripSessionProbe(retrying: session, task: task) == nil)
         task["task_access"] = .null
-        task["workspace_mode"] = "main_checkout"
-        task["workflow"] = ["family": "trip", "workspace_mode": "main_checkout"]
-        let original = TripSessionProbe(retrying: session, task: task)
-        precondition(original?.issue(in: inspection)?.contains("Separate workspace") == true)
+        var original = task
+        original["workspace_mode"] = "main_checkout"
+        original["workflow"] = ["family": "trip", "workspace_mode": "main_checkout"]
+        precondition(TripSessionProbe(retrying: session, task: original) == nil)
+        guard let matching = TripSessionProbe(retrying: session, task: task) else { preconditionFailure() }
+        precondition(matching.issue(in: inspection) == nil)
         session["launch"]["role"] = "manager"
         precondition(TripSessionProbe(retrying: session, task: task) == nil)
     }

@@ -805,6 +805,7 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
         let actions = continuation_actions(
             &projects,
             &tasks,
+            &Default::default(),
             capabilities,
             &[],
             &[],
@@ -1086,6 +1087,7 @@ fn invalid_manifest_rejection_retires_only_for_newer_exact_proof() {
         continuation_actions(
             &[],
             &[task.clone()],
+            &Default::default(),
             evidence,
             &[session.clone()],
             &[],

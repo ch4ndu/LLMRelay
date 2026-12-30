@@ -59,7 +59,7 @@ reads:
   Member: "{role:string, provider:string, phase:string, updatedAt:ms}"
   Recipient: "{attempt:Id, generation:long, session:Id, taskVersion:long, binding?:64 lowercase hex digits}"
   Message: "{guidance:Id, revision:long, text:string, state:State, updatedAt:ms, editable:boolean, reason?:Reason}"
-  Permission: "{target:Tool, provider:string, role:string, command:string, workspace:string, createdAt:ms}"
+  Permission: "{target:Tool, provider:string, role:string, command:string, workspace:string, createdAt:ms, denyOnly?:boolean}"
   Tool: "{attempt:Id, generation:long, session:Id, request:Id, requestBoot:Id, revision:long}"
   restrictions: |
     Discover queueViewVersion 1 from an unextended queue request for the
@@ -108,6 +108,10 @@ reads:
     max 8192, workspace max 1024. No prompts, raw reports or other paths.
     Workspace shows the human-readable mode and relative root only. Never
     expose an absolute path.
+    denyOnly:true marks a request from a historical Original folder task.
+    Offer only DENY. Omitted means false. Never infer it from workspace text.
+    ALLOW_ONCE for such a request returns UNSUPPORTED without recording a
+    decision, including from clients that ignore this field.
     Only expose exact command and workspace for authorized actionable detail.
     Without guidance access omit manager, question and questionText and
     return empty guidance. Omit manager unless eligible. Return question

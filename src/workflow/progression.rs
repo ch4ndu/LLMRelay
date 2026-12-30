@@ -504,7 +504,16 @@ pub(crate) fn projection(
     }
     view["prospective_acceptance_outcome"] = json!(prospective_acceptance_outcome(&view));
     view["actions"] = actions(&view);
-    if let Some(offer) = crate::review::replacement::offer(db, bundles, &view)? {
+    if super::checkout_authorization_problem(db, &task)?.is_some() {
+        view["actions"]
+            .as_array_mut()
+            .context("Missing progression actions")?
+            .retain(|item| {
+                item["action"]
+                    .as_str()
+                    .is_some_and(|action| !requires_execution(action))
+            });
+    } else if let Some(offer) = crate::review::replacement::offer(db, bundles, &view)? {
         let actions = view["actions"]
             .as_array_mut()
             .context("Missing progression actions")?;
@@ -533,6 +542,9 @@ pub(crate) fn prepare_correction(
     crate::review::replacement::require_independent_reviewer(db, bundles, attempt, kind, request)?;
     if verdict == "approved" {
         return Ok(false);
+    }
+    if super::attempt_checkout_problem(db, attempt)?.is_some() {
+        return Ok(true);
     }
     if kind == "final" {
         return Ok(verdict == "request_changes"
@@ -577,6 +589,10 @@ fn plan_checks_match(v: &Value) -> bool {
         .map(|entry| entry[0].as_str())
         .collect::<Option<BTreeSet<_>>>();
     planned.is_some() && planned == required
+}
+
+pub(super) fn requires_execution(action: &str) -> bool {
+    !matches!(action, "accept" | "refresh" | "retire" | "revoke")
 }
 
 fn actions(v: &Value) -> Value {
@@ -1268,6 +1284,7 @@ fn accept(
 
 fn replan(
     tx: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     v: &Value,
     runtime: Option<&crate::trip::CapabilityRuntime>,
     operation: &str,
@@ -1289,6 +1306,7 @@ fn replan(
     let review = &v["latest_review"];
     let (child, intent) = stage_rework_lineage(
         tx,
+        bundles,
         &LineageChild {
             task_id: task,
             parent_attempt_id: attempt,
@@ -1335,6 +1353,7 @@ fn replan(
             now,
         )?;
     }
+    crate::trip::require_attempt_writer(tx, bundles, &child)?;
     Ok(
         json!({"child_attempt_id":child,"intent_id":intent,"outcome":"replan_created_pending_quiescence"}),
     )
@@ -1793,7 +1812,7 @@ pub(super) fn apply(
             now,
         )?,
         "replan" => {
-            let staged = replan(tx, &view, runtime, operation_id, note, now)?;
+            let staged = replan(tx, bundles, &view, runtime, operation_id, note, now)?;
             if *additional > 0 {
                 let child = staged["child_attempt_id"]
                     .as_str()

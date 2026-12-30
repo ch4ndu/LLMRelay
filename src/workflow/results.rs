@@ -1,7 +1,8 @@
 use super::{
-    current_single_agent_hold, require_supported_attempt_execution, result,
-    selected_check_receipts, single_agent_probe_admission, target_admission, task_guidance,
-    DecidableResult, InactiveReworkAdmission, LessonDecision, LessonEvidence, PreparedLesson,
+    current_single_agent_hold, require_supported_attempt_execution,
+    require_workspace_execution_supported, result, selected_check_receipts,
+    single_agent_probe_admission, target_admission, task_guidance, DecidableResult,
+    InactiveReworkAdmission, LessonDecision, LessonEvidence, PreparedLesson,
     SingleAgentCheckDecision, SingleAgentDecision, SINGLE_AGENT_QUIESCENCE_FENCES,
     SINGLE_AGENT_SLOT,
 };
@@ -457,6 +458,7 @@ pub(super) fn rework_basis(
     connection: &Connection,
     decision: &SingleAgentDecision<'_>,
 ) -> Result<(DecidableResult, serde_json::Value)> {
+    require_workspace_execution_supported(connection, decision.task_id)?;
     crate::workspace::branch::verify(connection, decision.attempt_id)?;
     let result = decidable_single_agent_result(
         connection,
@@ -550,6 +552,9 @@ pub(super) fn authorize_single_agent_check(
 ) -> Result<OperationResult> {
     require_supported_attempt_execution(transaction, decision.attempt_id)?;
     use crate::domain::{CheckAuthorizationDecision, CheckAuthorizationLifetime};
+    if decision.decision == CheckAuthorizationDecision::Authorized {
+        require_workspace_execution_supported(transaction, decision.task_id)?;
+    }
     let current: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
            WHERE a.id=?1 AND t.id=?2 AND t.archived_at IS NULL AND a.phase='awaiting_checks'

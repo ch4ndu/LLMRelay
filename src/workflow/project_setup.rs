@@ -7,11 +7,24 @@ use crate::domain::{
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
+struct SavedWriters {
+    ready: Vec<ReadyWriter>,
+    held: Vec<(ReadyWriter, anyhow::Error)>,
+}
+
 pub(super) fn ready_writers(
     db: &Connection,
     project: &str,
     bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<Vec<ReadyWriter>> {
+    Ok(saved_writers(db, project, bundles)?.ready)
+}
+
+fn saved_writers(
+    db: &Connection,
+    project: &str,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<SavedWriters> {
     let mut query = db.prepare(
         "SELECT a.profile_revision_id,a.execution_config_revision_id,a.prepared_scope_hash,c.content_hash,a.id
          FROM profile_admissions a
@@ -34,11 +47,20 @@ pub(super) fn ready_writers(
             row.get::<_, String>(4)?,
         ))
     })?;
-    let mut ready = Vec::new();
+    let mut writers = SavedWriters {
+        ready: Vec::new(),
+        held: Vec::new(),
+    };
     for row in rows {
         let (writer, saved_scope, config_hash, admission) = row?;
-        if super::activated_writer_identity(db, bundles, &admission)?.is_none() {
-            continue;
+        match super::activated_writer_identity(db, bundles, &admission) {
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
+            Err(error) if error.is::<super::WriterProfileHeld>() => {
+                writers.held.push((writer, error));
+                continue;
+            }
+            Err(error) => return Err(error),
         }
         let profile = match writer_profile_revision(db, project, &writer.profile_revision_id) {
             Ok(profile) => profile,
@@ -54,10 +76,10 @@ pub(super) fn ready_writers(
             &config_hash,
         )?;
         if saved_scope == scope {
-            ready.push(writer);
+            writers.ready.push(writer);
         }
     }
-    Ok(ready)
+    Ok(writers)
 }
 
 pub(crate) fn require_selection(
@@ -67,11 +89,20 @@ pub(crate) fn require_selection(
     bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<()> {
     if let Some(choice) = selection.filter(|s| s.family == WorkflowFamily::SingleAgent) {
-        if !ready_writers(db, project, bundles)?.iter().any(|writer| {
+        let selected = |writer: &ReadyWriter| {
             Some(&writer.profile_revision_id) == choice.profile_revision_id.as_ref()
                 && Some(&writer.execution_config_revision_id)
                     == choice.execution_config_revision_id.as_ref()
-        }) {
+        };
+        let writers = saved_writers(db, project, bundles)?;
+        if !writers.ready.iter().any(selected) {
+            if let Some((_, reason)) = writers
+                .held
+                .into_iter()
+                .find(|(writer, _)| selected(writer))
+            {
+                return Err(reason);
+            }
             bail!("Finish Single agent in Project setup before adding a task with this agent.")
         }
     } else {

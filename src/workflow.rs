@@ -262,6 +262,9 @@ pub(crate) fn fresh_route_authorized(
     task_id: &str,
     reserved_operation_id: Option<&str>,
 ) -> Result<bool> {
+    if uses_original_folder(connection, task_id)? {
+        return Ok(false);
+    }
     let allowed: bool = connection.query_row(
         FRESH_ROUTE_AUTHORITY,
         params![
@@ -354,7 +357,9 @@ pub(crate) fn workspace_automatic_dispatch_allowed(
     connection: &Connection,
     attempt_id: &str,
 ) -> Result<bool> {
-    if end::blocks_attempt(connection, attempt_id)? {
+    if end::blocks_attempt(connection, attempt_id)?
+        || attempt_checkout_problem(connection, attempt_id)?.is_some()
+    {
         return Ok(false);
     }
     let intent: Option<Option<String>> = connection
@@ -1695,6 +1700,45 @@ fn reusable_approval(command: &HumanCommand) -> bool {
     )
 }
 
+fn execution_task(command: &HumanCommand) -> Option<&str> {
+    match command {
+        HumanCommand::Control {
+            task_id, action, ..
+        } if !matches!(
+            action.as_str(),
+            "cancel" | "pause_now" | "pause_after_role" | "stop_manager"
+        ) =>
+        {
+            Some(task_id)
+        }
+        HumanCommand::ResolveRecovery {
+            task_id, decision, ..
+        } if matches!(
+            decision.as_str(),
+            "retry_failed_step" | "retry_materialization"
+        ) =>
+        {
+            Some(task_id)
+        }
+        HumanCommand::HumanReview {
+            task_id, decision, ..
+        } if decision == "request_changes" => Some(task_id),
+        HumanCommand::Progression {
+            task_id, action, ..
+        } if progression::requires_execution(action) => Some(task_id),
+        HumanCommand::ReplaceReviewer { task_id, .. }
+        | HumanCommand::RequestPlanChanges { task_id, .. }
+        | HumanCommand::ApprovePlan { task_id, .. }
+        | HumanCommand::ReplanMissingChecks { task_id, .. }
+        | HumanCommand::ReplanAfterTerminalReview { task_id, .. }
+        | HumanCommand::ExtendReviewBudget { task_id, .. }
+        | HumanCommand::ApplyTransition { task_id, .. }
+        | HumanCommand::Guidance { task_id, .. }
+        | HumanCommand::ResumeReviewCommit { task_id, .. } => Some(task_id),
+        _ => None,
+    }
+}
+
 fn execute_human_once(
     store: &Store,
     command: &HumanCommand,
@@ -1825,6 +1869,9 @@ fn execute_human_once(
                 return Ok(result);
             }
         }
+    }
+    if let Some(task) = execution_task(command) {
+        require_workspace_execution_supported(&*store.lock()?, task)?;
     }
     let inherited = if let HumanCommand::ReplaceReviewer { attempt_id, .. } = command {
         crate::delivery::round::live(store, attempt_id)?;
@@ -2082,6 +2129,9 @@ fn execute_human_once(
     )? {
         command_timer.finish(Outcome::Replay);
         return Ok(result);
+    }
+    if let Some(task) = execution_task(command) {
+        require_workspace_execution_supported(&transaction, task)?;
     }
     if let Some(verified) = recovery_evidence.as_ref() {
         revalidate_admission_proofs(&transaction, verified)?;
@@ -2853,13 +2903,6 @@ fn execute_human_once(
             expected_version,
             ..
         } => {
-            let checkout_authorization = match command {
-                HumanCommand::MakeReady {
-                    checkout_authorization,
-                    ..
-                } => checkout_authorization.as_ref(),
-                _ => None,
-            };
             let starting = matches!(command, HumanCommand::StartTask { .. });
             let allowed: &[&str] = if starting {
                 &["backlog", "ready"]
@@ -2868,6 +2911,15 @@ fn execute_human_once(
             };
             require_task_state(&transaction, task_id, *expected_version, allowed)?;
             start::require_queue(&transaction, task_id)?;
+            if matches!(
+                command,
+                HumanCommand::MakeReady {
+                    checkout_authorization: Some(_),
+                    ..
+                }
+            ) {
+                bail!("Queue task no longer accepts original folder access. Refresh the task and review its separate workspace.")
+            }
             let (unarchived, was_ready, project_id): (bool, bool, String) = transaction.query_row(
                 "SELECT archived_at IS NULL,lifecycle='ready',project_id FROM tasks WHERE id=?1",
                 [task_id],
@@ -2879,39 +2931,10 @@ fn execute_human_once(
             if !unarchived {
                 bail!("archived drafts must be restored before Queue task")
             }
-            let checkout_scope = match task_workspace_mode(&transaction, task_id)? {
-                crate::domain::WorkspaceMode::IsolatedWorktree => {
-                    if checkout_authorization.is_some() {
-                        bail!("The task now uses Isolated worktree. Refresh its workspace choice before Queue task.")
-                    }
-                    None
-                }
-                crate::domain::WorkspaceMode::MainCheckout if starting => {
-                    bail!("Original folder requires Automatic mode. Review the folder and use Queue task.")
-                }
-                crate::domain::WorkspaceMode::MainCheckout => {
-                    let current = task_checkout_scope(&transaction, task_id)?;
-                    match checkout_authorization {
-                        Some(authorization) if authorization.scope_hash == current.scope_hash => {}
-                        Some(_) => bail!("The checkout or writer configuration changed. Refresh this task and authorize the displayed checkout again with Queue task."),
-                        None if recorded_checkout_authorization(&transaction, task_id)?.as_ref() == Some(&current) => {}
-                        None => bail!("Authorize write access to the displayed Main checkout before Queue task."),
-                    }
-                    Some(current)
-                }
-            };
             let single =
                 task_family(&transaction, task_id)? == crate::domain::WorkflowFamily::SingleAgent;
             if single {
                 validate_ready_scope(&transaction, task_id)?;
-                if checkout_scope.is_some() {
-                    // Original folder does not pass through the separate workspace review.
-                    crate::workspace::reservation::starting_project(
-                        &transaction,
-                        &project_id,
-                        task_id,
-                    )?;
-                }
                 if was_ready {
                     require_current_single_admission(&transaction, task_id, *expected_version)?;
                 }
@@ -3038,8 +3061,6 @@ fn execute_human_once(
                     &now,
                 )?;
                 ready.detail = serde_json::json!({"task_access":true,"grant_id":operation_id,"scope_hash":scope_hash});
-            } else if let Some(scope) = checkout_scope {
-                ready.detail = serde_json::json!({"checkout_authorization": scope});
             }
             ready
         }
@@ -4665,6 +4686,7 @@ fn execute_human_once(
                     )?;
                     let lineage = stage_rework_lineage(
                         &transaction,
+                        &store.compatibility_bundles,
                         &LineageChild {
                             task_id,
                             parent_attempt_id: attempt_id,
@@ -4743,6 +4765,7 @@ fn execute_human_once(
             )?;
             let (child, detail) = stage_terminal_replan(
                 &transaction,
+                &store.compatibility_bundles,
                 runtime,
                 operation_id,
                 &TerminalReplan {
@@ -5220,10 +5243,13 @@ fn execute_human_once(
                          WHERE rc.attempt_id=?1 AND rc.state='resumed' AND s.status='running')",
                         params![attempt_id],|row|row.get(0)
                     )?;
+                    let retired = uses_original_folder(&transaction, task_id)?;
                     let (status, attention) = if return_to_validation_hold || restore_hold_active {
                         ("held", "paused")
                     } else if let Some(disposition) = conflict {
                         disposition
+                    } else if retired {
+                        ("held", "paused")
                     } else if explicit_restart_hold && !active_restored_lane {
                         ("restart_parked", "restart_parked")
                     } else {
@@ -5234,7 +5260,7 @@ fn execute_human_once(
                             "UPDATE attempts SET status=?1,updated_at=?2 WHERE id=?3",
                             params![status, now, attempt_id],
                         )?;
-                        if !restore_hold_active {
+                        if !restore_hold_active && !retired {
                             transaction.execute("UPDATE claims SET state='running',updated_at=?1 WHERE attempt_id=?2 AND state='unknown'",params![now,attempt_id])?;
                         }
                     }
@@ -5248,7 +5274,7 @@ fn execute_human_once(
                             AND f.closed_reason='ambiguous_delivery_resolved') THEN 'needs_input'
                         ELSE 'none' END,version=version+1,updated_at=?3 WHERE id=?4",
                         params![remaining,attention,now,task_id,attempt_id])?;
-                    if remaining == 0 && !restore_hold_active && !explicit_restart_hold && conflict.is_none() {
+                    if remaining == 0 && !restore_hold_active && !retired && !explicit_restart_hold && conflict.is_none() {
                         Store::release_restart_hold_for_fresh_dispatch_in(
                             &transaction,
                             attempt_id,
@@ -7743,11 +7769,10 @@ fn project_state(
     )?;
     let mut active_sessions = active_sessions;
     for session in &mut active_sessions {
-        session["terminal_input_supported"] = crate::store::terminal_input_supported(
-            &connection,
-            session["id"].as_str().context("Missing session id")?,
-        )?
-        .into();
+        let id = session["id"].as_str().context("Missing session id")?;
+        let input_supported = crate::store::terminal_input_supported(&connection, id)?
+            && crate::store::session_workspace_supported(&connection, id)?;
+        session["terminal_input_supported"] = input_supported.into();
         let current = capabilities.iter().find(|capability| {
             capability.get("rowid") == session.get("current_capability_rowid")
                 && capability.get("config_hash") == session.get("capability_key")
@@ -7930,6 +7955,16 @@ fn project_state(
            AND t.lifecycle='in_progress' ORDER BY ri.updated_at DESC",
     )?);
     for record in &mut recovery {
+        if matches!(
+            json_text(&record["detail"], "kind"),
+            Some("workspace_reservation" | "rework_materialization")
+        ) {
+            if let Some(attempt) = json_text(record, "attempt_id") {
+                if let Some(reason) = attempt_checkout_problem(&connection, attempt)? {
+                    record["retry_prerequisite"] = serde_json::json!(reason);
+                }
+            }
+        }
         let detail = record.get("detail");
         let failed_step = json_text(record, "state") == Some("attention_required")
             && detail.and_then(|detail| json_text(detail, "kind")) == Some("coordinator_failure");
@@ -8029,6 +8064,21 @@ fn project_state(
         &store.cleanup,
     )?;
     decisions.extend(queue_decisions);
+    let repair_waits: HashMap<_, _> = decisions
+        .iter()
+        .filter_map(|decision| {
+            let blocker = decision.primary_blocker.as_ref()?;
+            matches!(
+                blocker.code.as_str(),
+                "scheduler.run_alone_wait" | "scheduler.rework_workspace_held"
+            )
+            .then_some((
+                decision.subject.attempt_id.as_deref()?,
+                blocker.message.as_deref()?,
+            ))
+        })
+        .collect();
+    let mut retired_workspaces = HashSet::new();
     for task in &mut tasks {
         if let Some(starts) = &permission_starts {
             task.permission_waiting =
@@ -8037,6 +8087,22 @@ fn project_state(
         task.workspace_mode = task_workspace_mode(&connection, &task.id)?;
         task.workflow =
             task_workflow_projection(&connection, &task.id, &store.compatibility_bundles)?;
+        let retired = match &task.workflow {
+            Some(workflow) => workflow.checkout_authorization_reason.is_some(),
+            None => uses_original_folder(&connection, &task.id)?,
+        };
+        if retired {
+            retired_workspaces.insert(task.id.clone());
+        }
+        if let Some(run) = task
+            .workflow
+            .as_mut()
+            .and_then(|workflow| workflow.run.as_mut())
+        {
+            if let Some(reason) = repair_waits.get(run.attempt_id.as_str()) {
+                run.stage_reason = (*reason).to_owned();
+            }
+        }
         // Neither compact desktop reply exposes the grant or its approval preview.
         if !poll {
             task.task_access = task_access::projection(&connection, store, task)?;
@@ -8212,6 +8278,7 @@ fn project_state(
     let mut continuation_actions = continuation_actions(
         &projects,
         &tasks,
+        &retired_workspaces,
         &capabilities,
         &active_sessions,
         &controls,
@@ -8523,6 +8590,7 @@ fn backlog_readiness_decision(
         })
     };
     let scope = validate_task(&task.title, &task.acceptance_criteria).and_then(|()| {
+        require_workspace_execution_supported(connection, &task.id)?;
         if single_agent && task.acceptance_criteria.is_empty() {
             bail!("A Single agent task needs at least one acceptance criterion so its result can account for it")
         }
@@ -10417,6 +10485,7 @@ fn runtime_probe_attention_is_superseded(
 fn continuation_actions(
     projects: &[ProjectDto],
     tasks: &[TaskDto],
+    retired_workspaces: &HashSet<String>,
     capabilities: &[serde_json::Value],
     sessions: &[serde_json::Value],
     controls: &[serde_json::Value],
@@ -10431,6 +10500,9 @@ fn continuation_actions(
 ) -> Vec<ContinuationAction> {
     let mut actions = Vec::new();
     for task in tasks {
+        if retired_workspaces.contains(&task.id) {
+            continue;
+        }
         let active = task.active_attempt.as_ref();
         if let Some(attempt) = active {
             let attempt_id = attempt.get("id").and_then(serde_json::Value::as_str);
@@ -10645,11 +10717,16 @@ fn continuation_actions(
             .and_then(serde_json::Value::as_bool)
             == Some(true)
             || record.get("actionable").and_then(serde_json::Value::as_i64) == Some(1);
-        let binding = serde_json::json!({
+        let mut binding = serde_json::json!({
             "recovery_id":record.get("id"),"attempt_id":record.get("attempt_id"),
             "session_id":record.get("session_id"),"workspace_id":detail.get("workspace_id"),
             "detail":detail
         });
+        let retry_hold = json_text(record, "retry_prerequisite");
+        if let Some(reason) = retry_hold.filter(|_| kind != Some("coordinator_failure")) {
+            binding["retry_enabled"] = false.into();
+            binding["retry_prerequisite"] = reason.into();
+        }
         if kind == Some("workspace_reservation") {
             if !actionable {
                 actions.push(continuation(
@@ -10669,7 +10746,9 @@ fn continuation_actions(
             actions.push(continuation(
                 ContinuationActionKind::RecoverWorkspaceReservation,
                 true,
-                workspace_recovery_reason(&detail),
+                retry_hold
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| workspace_recovery_reason(&detail)),
                 "human",
                 None,
                 record
@@ -10778,19 +10857,15 @@ fn continuation_actions(
                 .and_then(serde_json::Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let prerequisite = record
-                .get("retry_prerequisite")
-                .and_then(serde_json::Value::as_str);
-            let mut binding = binding;
             binding["decisions"] = serde_json::json!(["retry_failed_step", "cancel"]);
             binding["retry_enabled"] =
-                serde_json::json!(blocked_by.is_empty() && prerequisite.is_none());
+                serde_json::json!(blocked_by.is_empty() && retry_hold.is_none());
             binding["retry_blocked_by"] = serde_json::json!(blocked_by);
-            binding["retry_prerequisite"] = serde_json::json!(prerequisite);
+            binding["retry_prerequisite"] = serde_json::json!(retry_hold);
             actions.push(continuation(
                 ContinuationActionKind::RecoverFailedStep,
                 true,
-                failed_step_reason(&detail, &blocked_by, prerequisite.is_some()),
+                failed_step_reason(&detail, &blocked_by, retry_hold.is_some()),
                 "human",
                 None,
                 record.get("updated_at").and_then(serde_json::Value::as_str).map(str::to_owned),
@@ -10836,7 +10911,9 @@ fn continuation_actions(
                     ContinuationActionKind::RefreshAndReconcile
                 },
                 true,
-                if restoring_end && exact_process_or_check {
+                if let Some(reason) = retry_hold {
+                    reason
+                } else if restoring_end && exact_process_or_check {
                     "Choose Check recovery and continue to verify this record. Work stays stopped. Release the restore hold offline before retrying End."
                 } else if exact_process_or_check {
                     "AgentPane must confirm that the agent's processes have stopped before automatic work can continue. Describe what you saw, then choose Check recovery and continue."
@@ -10917,7 +10994,9 @@ fn continuation_actions(
             if native_resume_fenced
                 || id.is_some_and(|id| malformed_restarts.contains(id))
                 || ordinary_task.is_some_and(|task| {
-                    task.archived || matches!(task.lifecycle.as_str(), "done" | "cancelled")
+                    task.archived
+                        || matches!(task.lifecycle.as_str(), "done" | "cancelled")
+                        || retired_workspaces.contains(&task.id)
                 })
             {
                 continue;
@@ -10925,38 +11004,14 @@ fn continuation_actions(
             let trip_task = ordinary_task
                 .and_then(|task| task.workflow.as_ref())
                 .is_some_and(|workflow| workflow.family == crate::domain::WorkflowFamily::Trip);
-            let unfinished_main_verification = trip_task
-                && controls.iter().any(|control| {
-                    control["kind"] == "main_checkout_verify"
-                        && control["state"] != "finished"
-                        && control["attempt_id"] == session["attempt_id"]
-                        && control["payload"]["session_id"] == session["id"]
-                });
-            let completed_main_verification = trip_task
-                && controls.iter().any(|control| {
-                    let payload = &control["payload"];
-                    control["kind"] == "main_checkout_verify"
-                        && control["state"] == "finished"
-                        && control["attempt_id"] == session["attempt_id"]
-                        && payload["actor"] == session["role"]
-                        && payload["session_id"] == session["id"]
-                        && payload["role_generation_id"] == session["role_generation_id"]
-                        && payload["transcript_epoch"] == session["transcript_epoch"]
-                        && payload["capability_key"]
-                            .as_str()
-                            .is_some_and(|key| session["capability_key"].as_str() == Some(key))
-                        && payload["coding_started"] != true
-                });
             let completed_turn = (trip_task && session["manager_transition_completed"] == true)
                 || session
                     .get("reported_in_latest_invocation")
                     .is_some_and(|value| {
                         value.as_bool() == Some(true) || value.as_i64() == Some(1)
                     });
-            let historical_role_session = ordinary_task.is_some()
-                && (!session_generation_current
-                    || unfinished_main_verification
-                    || (!completed_main_verification && completed_turn));
+            let historical_role_session =
+                ordinary_task.is_some() && (!session_generation_current || completed_turn);
             let matching_rejection = resume_refusals.iter().find(|event| {
                 event.get("event_code").and_then(serde_json::Value::as_str)
                     == Some("session.resume.rejected")
@@ -11498,9 +11553,7 @@ fn continuation_actions(
                         ContinuationActionKind::AuthorizationRequired
                     },
                     resumable,
-                    if resumable && completed_main_verification {
-                        "Main verification is complete. Resume this qualified conversation to continue the task; Continue releases any separate resume-failure hold."
-                    } else if resumable {
+                    if resumable {
                         "The session stopped before reporting its result. You can resume the same session where it left off."
                     } else if !quiescent {
                         "The session stopped before reporting its result. It can be resumed once AgentPane confirms it has fully exited."
@@ -11616,7 +11669,7 @@ fn continuation_actions(
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
             && extension.get("authorized_at").is_none()
-            && task.is_some()
+            && task.is_some_and(|task| !retired_workspaces.contains(&task.id))
         {
             let task = task.expect("checked above");
             actions.push(continuation(ContinuationActionKind::AuthorizeAdditionalExplorer, true, "The manager asked for one more Explorer call. It runs only if you approve it with a short reason.", "human", None, decision.get("created_at").and_then(serde_json::Value::as_str).map(str::to_owned), None, "authorize_additional_explorer", serde_json::json!({"task_id":task.id,"attempt_id":attempt_id,"expected_task_version":task.version,"stage":"rescue"}), Some("Approving allows exactly one extra Explorer call.")));
@@ -13434,7 +13487,7 @@ pub(crate) fn plain_scheduler_reason(reason_code: &str) -> Option<String> {
             "The maximum number of tasks is already running. This task starts automatically when one finishes."
         }
         "scheduler.queue_paused" => {
-            "Automatic start is off for this project. Original folder tasks need Automatic. Eligible separate workspaces can be prepared individually."
+            "Automatic start is off for this project. Eligible tasks can be started individually."
         }
         "scheduler.run_paused" => {
             "You paused automatic starts for this run. Resume starts in the queue."
@@ -14207,6 +14260,7 @@ fn validated_profile_capability(
     if probe_task_id.trim().is_empty() || attempt_id.trim().is_empty() {
         bail!("Activation requires the reviewed probe task and attempt.")
     }
+    require_workspace_execution_supported(connection, probe_task_id)?;
     let reviewed_check = |task: &str, attempt: &str| -> Result<serde_json::Value> {
         if task != probe_task_id || attempt != attempt_id {
             bail!("The writer check changed. Review the completed test again before enabling it.")
@@ -14295,6 +14349,90 @@ fn validated_profile_capability(
     Ok((capability_key, proof, detail))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct WriterProfileHeld(&'static str);
+
+fn require_protected_writer(
+    bundles: &crate::provider_compatibility::BundleSet,
+    binding: &crate::provider_compatibility::PolicyBinding,
+) -> Result<()> {
+    if binding.provider == crate::domain::Provider::Codex
+        && binding.mode == crate::provider_compatibility::PolicyMode::SingleAgentWriter
+        && !bundles.is_synthetic()
+    {
+        if let Some(reason) = crate::providers::codex::task_writer_blocker(
+            binding.profile_version(),
+            crate::domain::ExecutionActor::SingleAgent,
+        ) {
+            return Err(WriterProfileHeld(reason).into());
+        }
+    }
+    Ok(())
+}
+
+fn require_probe_writer(
+    store: &Store,
+    project: &str,
+    admission: &str,
+    expectation: Option<&crate::domain::ProbeExpectation>,
+) -> Result<()> {
+    use crate::domain::Provider::Codex;
+
+    let bundles = &store.compatibility_bundles;
+    if bundles.is_synthetic() {
+        return Ok(());
+    }
+    let inputs = single_agent_probe_inputs(&*store.lock()?, bundles, project, admission)?;
+    if inputs.profile.provider == Codex {
+        let cli = crate::providers::inspect_installation(Codex)?;
+        require_probe_installation(
+            bundles,
+            &cli,
+            expectation.map(|e| e.writer_installation_key.as_str()),
+        )?;
+    }
+    Ok(())
+}
+
+fn require_probe_installation(
+    bundles: &crate::provider_compatibility::BundleSet,
+    cli: &crate::providers::ProviderInstallation,
+    expected_key: Option<&str>,
+) -> Result<()> {
+    use crate::domain::Provider::Codex;
+    use crate::provider_compatibility::PolicyMode;
+
+    if cli.provider != Codex {
+        bail!("{PROBE_CHANGED}")
+    }
+    let binding = bundles.resolve_policy(
+        Codex,
+        &cli.executable_version,
+        PolicyMode::SingleAgentWriter,
+    )?;
+    if let Some(reason) = binding.native_calls_disabled_reason() {
+        bail!("{reason}")
+    }
+    let profile = crate::providers::checked_profile(bundles, cli, "writer")?;
+    if binding.profile_version() != profile {
+        bail!("{PROBE_CHANGED}")
+    }
+    require_protected_writer(bundles, &binding)?;
+    if let Some(expected) = expected_key {
+        let key = crate::store::writer_installation_key(
+            Codex,
+            &cli.executable_version,
+            &cli.executable,
+            &binding.effective_hash,
+        );
+        if key.as_deref() != Some(expected) {
+            bail!("{PROBE_CHANGED}")
+        }
+    }
+    Ok(())
+}
+
 fn validated_writer_identity(
     bundles: &crate::provider_compatibility::BundleSet,
     profile: &BoundProfileRevision,
@@ -14338,6 +14476,7 @@ fn validated_writer_identity(
     if native.executable.sha256.is_none() {
         bail!("The earlier check did not verify the installed CLI. Return to the draft and choose Queue task.")
     }
+    require_protected_writer(bundles, &binding)?;
     Ok(native)
 }
 
@@ -14345,22 +14484,29 @@ fn require_installed_writer(
     bundles: &crate::provider_compatibility::BundleSet,
     native: &crate::providers::SingleAgentNativeIdentity,
 ) -> Result<()> {
-    // Updaters can leave the verified binary intact and switch only the
-    // executable symlink. Refuse stale activation before replacing a good one.
-    // Synthetic fixtures use the test binary and cannot spawn a provider.
-    if !bundles.is_synthetic()
-        && crate::providers::locate_provider_executable(native.provider)?
-            != native.executable.canonical_path
-    {
-        bail!("The installed CLI changed. Return to the draft and choose Queue task to check it again.")
-    }
-    crate::providers::require_unchanged_artifact(
+    require_installed_writer_files(
         bundles,
         native.provider,
         &native.executable_version,
         &native.executable,
-        "writer",
     )
+}
+
+pub(crate) fn require_installed_writer_files(
+    bundles: &crate::provider_compatibility::BundleSet,
+    provider: crate::domain::Provider,
+    version: &str,
+    executable: &crate::domain::ExecutableFingerprint,
+) -> Result<()> {
+    // Updaters can leave the verified binary intact and switch only the
+    // executable symlink. Refuse stale activation before replacing a good one.
+    // Synthetic fixtures use the test binary and cannot spawn a provider.
+    if !bundles.is_synthetic()
+        && crate::providers::locate_provider_executable(provider)? != executable.canonical_path
+    {
+        bail!("The installed CLI changed. Return to the draft and choose Queue task to check it again.")
+    }
+    crate::providers::require_unchanged_artifact(bundles, provider, version, executable, "writer")
 }
 
 /// Read-side membership only. The caller supplies the occurrence's immutable root and
@@ -14790,50 +14936,8 @@ pub(crate) fn require_workspace_execution_supported(
     connection: &Connection,
     task_id: &str,
 ) -> Result<()> {
-    if task_workspace_mode(connection, task_id)? == crate::domain::WorkspaceMode::MainCheckout {
-        let scope = task_checkout_scope(connection, task_id)?;
-        if recorded_checkout_authorization(connection, task_id)?.as_ref() != Some(&scope) {
-            bail!("The Main checkout scope changed. Stop or cancel the current run, then authorize the displayed checkout with Queue task.")
-        }
-        let pending: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM controls WHERE kind='main_checkout_verify' AND state IN ('native_requested','native_running')
-               AND json_extract(payload_json,'$.authorization.scope_hash')=?1)",
-            params![scope.scope_hash], |row| row.get(0),
-        )?;
-        let functional = task_family(connection, task_id)? == crate::domain::WorkflowFamily::Trip;
-        let mut statement = connection.prepare(
-            "SELECT id,config_hash,proof_json FROM capabilities WHERE mode='main_checkout' AND status='supported'
-               AND json_extract(proof_json,'$.authorization.scope_hash')=?1",
-        )?;
-        let proofs = statement
-            .query_map(params![scope.scope_hash], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let verified = proofs.iter().any(|(id, key, proof)| {
-            let Ok(proof) = serde_json::from_str::<serde_json::Value>(proof) else {
-                return false;
-            };
-            let selected = if proof.get("direct_writer_contract").is_some() {
-                !functional && proof["actor"] == "single_agent"
-            } else {
-                crate::domain::QualificationContract::from_record(&proof)
-                    == Ok(if functional {
-                        crate::domain::QualificationContract::FunctionalV2
-                    } else {
-                        crate::domain::QualificationContract::Legacy
-                    })
-            };
-            selected
-                && crate::store::require_capability_record_contract_in(connection, id, key).is_ok()
-        });
-        if !verified && !pending && pending_checkout_verification(connection, task_id)?.is_none() {
-            bail!("Verify this Main checkout's native permissions before starting it. Existing worktree proof cannot authorize Main checkout execution.")
-        }
+    if let Some(reason) = checkout_authorization_problem(connection, task_id)? {
+        bail!("{reason}")
     }
     Ok(())
 }
@@ -14851,8 +14955,7 @@ fn change_queue_intent(
     if start::pending(transaction, task_id)? {
         bail!("Withdraw Start before changing the queue order or choosing Prepare only.")
     }
-    let queued_verification = pending_checkout_verification(transaction, task_id)?
-        .filter(|(_, detail)| detail["queued_task_version"].is_i64());
+    require_workspace_execution_supported(transaction, task_id)?;
     let state = if let Some(order) = manual_order {
         transaction.execute(
             "UPDATE tasks SET manual_order=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4",
@@ -14873,17 +14976,13 @@ fn change_queue_intent(
            AND admitted_task_version=?4",
         params![expected_version + 1, now, task_id, expected_version],
     )?;
-    let mut prepared = result(
+    Ok(result(
         operation_id,
         "task",
         task_id.to_owned(),
         Some(expected_version + 1),
         state,
-    );
-    if let Some((id, _)) = queued_verification {
-        prepared.detail = serde_json::json!({"queued_checkout_operation_id": id});
-    }
-    Ok(prepared)
+    ))
 }
 
 pub(crate) fn pending_checkout_verification(
@@ -14895,6 +14994,8 @@ pub(crate) fn pending_checkout_verification(
          WHERE actor_key='human_control' AND operation_kind='workflow_command'
            AND json_extract(result_json,'$.entity_id')=?1
            AND json_extract(result_json,'$.state')='main_verification_requested'
+           AND EXISTS(SELECT 1 FROM task_workflow_selections
+             WHERE task_id=?1 AND workspace_mode='main_checkout')
            AND (json_extract(result_json,'$.detail.deadline_at')>?2
              OR (json_type(result_json,'$.detail.queued_task_version')='integer'
                  AND json_type(result_json,'$.detail.deadline_at') IS NULL
@@ -14918,22 +15019,12 @@ pub(crate) fn workspace_policy_for_task(
     connection: &Connection,
     task_id: &str,
 ) -> Result<serde_json::Value> {
-    let mode = task_workspace_mode(connection, task_id)?;
-    let mut policy = serde_json::json!({
-        "workspace_mode": mode,
+    require_workspace_execution_supported(connection, task_id)?;
+    Ok(serde_json::json!({
+        "workspace_mode": crate::domain::WorkspaceMode::IsolatedWorktree,
         "workspace_ownership": "owned_worktree",
         "no_auto_commit": true, "no_auto_merge": true, "eligible_untracked": true,
-    });
-    if mode == crate::domain::WorkspaceMode::MainCheckout {
-        let scope = task_checkout_scope(connection, task_id)?;
-        if recorded_checkout_authorization(connection, task_id)?.as_ref() != Some(&scope) {
-            bail!("Authorize the displayed checkout with Queue task before preparing this task.")
-        }
-        policy["workspace_ownership"] = "borrowed_checkout".into();
-        policy["checkout_authorization"] = serde_json::to_value(scope)?;
-        policy["writing_lane"] = "default".into();
-    }
-    Ok(policy)
+    }))
 }
 
 pub(crate) fn validate_workspace_checkout(
@@ -14983,14 +15074,40 @@ pub(crate) fn checkout_authorization_problem(
     connection: &Connection,
     task_id: &str,
 ) -> Result<Option<String>> {
-    if task_workspace_mode(connection, task_id)? == crate::domain::WorkspaceMode::IsolatedWorktree {
-        return Ok(None);
+    Ok(uses_original_folder(connection, task_id)?
+        .then(|| crate::domain::ORIGINAL_FOLDER_RETIRED.to_owned()))
+}
+
+pub(crate) fn attempt_checkout_problem(db: &Connection, attempt: &str) -> Result<Option<String>> {
+    let task: String = db.query_row(
+        "SELECT task_id FROM attempts WHERE id=?1",
+        [attempt],
+        |row| row.get(0),
+    )?;
+    checkout_authorization_problem(db, &task)
+}
+
+fn uses_original_folder(db: &Connection, task: &str) -> Result<bool> {
+    if !task_workspace_mode(db, task)?.is_isolated_worktree() {
+        return Ok(true);
     }
-    let current = task_checkout_scope(connection, task_id)?;
-    if recorded_checkout_authorization(connection, task_id)?.as_ref() != Some(&current) {
-        return Ok(Some("The checkout, workspace choice or writer configuration needs authorization. Refresh this task and authorize the displayed checkout with Queue task.".into()));
-    }
-    Ok(None)
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspaces w JOIN attempts a ON a.id=w.attempt_id
+           JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+           WHERE a.task_id=?1 AND (w.path=p.repository_path OR CASE WHEN json_valid(w.policy_json) THEN
+             json_extract(w.policy_json,'$.workspace_mode')='main_checkout'
+             OR json_extract(w.policy_json,'$.workspace_ownership')='borrowed_checkout'
+             OR json_extract(w.policy_json,'$.checkout_authorization') IS NOT NULL
+             OR json_extract(w.policy_json,'$.main_verification') IS NOT NULL END))
+         OR EXISTS(SELECT 1 FROM attempts a WHERE a.task_id=?1 AND (
+             EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id AND c.kind='main_checkout_verify')
+             OR EXISTS(SELECT 1 FROM role_generations g JOIN sessions s ON s.role_generation_id=g.id
+                 WHERE g.attempt_id=a.id AND CASE WHEN json_valid(s.launch_config_json) THEN
+                   json_extract(s.launch_config_json,'$.checkout_scope') IS NOT NULL
+                   OR json_extract(s.launch_config_json,'$.security_policy.checkout_scope') IS NOT NULL END)))",
+        [task],
+        |row| row.get(0),
+    )?)
 }
 
 /// The family the task's next attempt uses. Ready, claim and recovery all
@@ -15593,6 +15710,7 @@ fn admit_single_agent_ready(
     ready_version: i64,
     now: &str,
 ) -> Result<()> {
+    require_workspace_execution_supported(transaction, task_id)?;
     let occurrence: Option<String> = transaction.query_row(
         "SELECT id FROM recipe_schedule_fires WHERE task_id=?1 AND authorization_id IS NOT NULL",
         [task_id], |row| row.get(0),
@@ -15671,15 +15789,15 @@ fn admit_single_agent_ready(
     {
         bail!("The selected configuration or profile changed after it was chosen; choose the workflow again")
     }
-    let admission: Option<(String,String,bool)> = transaction
+    let admission: Option<(String, String)> = transaction
         .query_row(
-            "SELECT id,prepared_scope_hash,first_use_id IS NOT NULL FROM profile_admissions
+            "SELECT id,prepared_scope_hash FROM profile_admissions
              WHERE profile_revision_id=?1 AND execution_config_revision_id=?2 AND state='activated'",
             params![profile_id, config_id],
-            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((admission, admitted_scope, local)) = admission else {
+    let Some((admission, admitted_scope)) = admission else {
         bail!(
             "The selected agent profile is not admitted for this execution configuration. {}",
             admission_pending_reason(bundles, profile.provider, profile.purpose)
@@ -15693,14 +15811,6 @@ fn admit_single_agent_ready(
         &config_id,
         &config_hash,
     )?;
-    if local
-        && task_workspace_mode(transaction, task_id)?
-            != crate::domain::WorkspaceMode::IsolatedWorktree
-    {
-        bail!(
-            "First use is limited to a separate worktree. Check Original folder access separately."
-        )
-    }
     if activated_writer_identity(transaction, bundles, &admission)?.is_none() {
         bail!("The saved writer check is no longer current. Check this agent again.")
     }
@@ -15766,6 +15876,9 @@ fn single_agent_selection_problem(
 ) -> Result<Option<String>> {
     if let Some(reason) = task_execution_retirement_problem(connection, task_id)? {
         return Ok(Some(reason));
+    }
+    if let Some(problem) = checkout_authorization_problem(connection, task_id)? {
+        return Ok(Some(problem));
     }
     let row: Option<(String, String, Option<i64>, Option<String>, Option<String>, Option<String>, String, String, i64)> = connection
         .query_row(
@@ -15894,32 +16007,104 @@ fn single_agent_selection_problem(
         ));
     }
     if let Some((id, _)) = admission {
-        if task_workspace_mode(connection, task_id)?
-            != crate::domain::WorkspaceMode::IsolatedWorktree
-            && connection.query_row(
-                "SELECT first_use_id IS NOT NULL FROM profile_admissions WHERE id=?1",
-                [&id],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
-            return Ok(Some(
-                "Check Original folder access separately before using this agent.".into(),
-            ));
+        if single_agent_probe_admission(connection, task_id)?.as_ref() == Some(&id) {
+            return Ok(None);
         }
-        if single_agent_probe_admission(connection, task_id)?.as_ref() != Some(&id)
-            && activated_writer_identity(connection, bundles, &id)?.is_none()
-        {
-            return Ok(Some(
-                "The saved writer check is no longer available. Check this agent again.".into(),
-            ));
-        }
-    }
-    if require_ready {
-        if let Some(problem) = checkout_authorization_problem(connection, task_id)? {
-            return Ok(Some(problem));
+        match activated_writer_identity(connection, bundles, &id) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Ok(Some(
+                    "The saved writer check is no longer available. Check this agent again.".into(),
+                ))
+            }
+            Err(error) if error.is::<WriterProfileHeld>() => return Ok(Some(error.to_string())),
+            Err(error) => return Err(error),
         }
     }
     Ok(None)
+}
+
+fn current_writer_binding(
+    bundles: &crate::provider_compatibility::BundleSet,
+    provider: crate::domain::Provider,
+    version: &str,
+    policy_hash: &str,
+) -> Result<Option<crate::provider_compatibility::PolicyBinding>> {
+    let Ok(binding) = bundles.resolve_policy(
+        provider,
+        version,
+        crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+    ) else {
+        return Ok(None);
+    };
+    if binding.native_calls_disabled_reason().is_some() || binding.effective_hash != policy_hash {
+        return Ok(None);
+    }
+    require_protected_writer(bundles, &binding)?;
+    Ok(Some(binding))
+}
+
+#[test]
+fn saved_writer_needs_both_a_current_contract_and_a_protected_profile() -> Result<()> {
+    use crate::domain::Provider::Codex;
+    use crate::provider_compatibility::{BundleSet, PolicyMode};
+    use crate::providers::codex::{CATALOG_BRIDGE_VERSION, EXACT_CODEX_VERSION};
+
+    let bundles = BundleSet::embedded();
+    let mode = PolicyMode::SingleAgentWriter;
+    let legacy = bundles.resolve_policy(Codex, EXACT_CODEX_VERSION, mode)?;
+    assert!(
+        current_writer_binding(&bundles, Codex, EXACT_CODEX_VERSION, &legacy.effective_hash)
+            .unwrap_err()
+            .is::<WriterProfileHeld>()
+    );
+    let mut cli = crate::providers::ProviderInstallation {
+        provider: Codex,
+        executable_version: EXACT_CODEX_VERSION.into(),
+        executable: crate::domain::ExecutableFingerprint {
+            canonical_path: "/fixture/codex".into(),
+            device: 1,
+            inode: 2,
+            bytes: 3,
+            modified_seconds: 4,
+            modified_nanos: 5,
+            sha256: Some("0".repeat(64)),
+            helper_sha256: Default::default(),
+        },
+    };
+    assert!(require_probe_installation(&bundles, &cli, None)
+        .unwrap_err()
+        .is::<WriterProfileHeld>());
+    let installed = "codex-cli 0.180.0";
+    let mapped = bundles.with_catalog(crate::catalog::Catalog::for_tests(
+        Codex,
+        installed,
+        CATALOG_BRIDGE_VERSION,
+        "writer",
+    ));
+    let structured = mapped.resolve_policy(Codex, installed, mode)?;
+    assert_eq!(structured.profile_version(), CATALOG_BRIDGE_VERSION);
+    assert!(current_writer_binding(&mapped, Codex, installed, &legacy.effective_hash)?.is_none());
+    assert!(
+        current_writer_binding(&mapped, Codex, installed, &structured.effective_hash)?.is_some()
+    );
+    cli.executable_version = installed.into();
+    let expected = crate::store::writer_installation_key(
+        Codex,
+        installed,
+        &cli.executable,
+        &structured.effective_hash,
+    )
+    .context("Missing fixture writer installation key")?;
+    require_probe_installation(&mapped, &cli, Some(&expected))?;
+    cli.executable.inode += 1;
+    assert_eq!(
+        require_probe_installation(&mapped, &cli, Some(&expected))
+            .unwrap_err()
+            .to_string(),
+        PROBE_CHANGED,
+    );
+    Ok(())
 }
 
 pub(crate) fn activated_writer_identity(
@@ -15946,31 +16131,32 @@ pub(crate) fn activated_writer_identity(
             Err(_) => return Ok(None),
         };
         let native: crate::providers::SingleAgentNativeIdentity = serde_json::from_value(raw)?;
-        let binding = bundles.resolve_policy(
-            native.provider,
-            &native.executable_version,
-            crate::provider_compatibility::PolicyMode::SingleAgentWriter,
-        );
-        if !binding.is_ok_and(|b| {
-            b.native_calls_disabled_reason().is_none()
-                && b.effective_hash == native.policy_binding_hash
-                && crate::providers::require_first_use_mapping(
-                    bundles,
-                    native.provider,
-                    &native.executable_version,
-                    b.profile_version(),
-                    &native.executable,
-                    "writer",
-                )
-                .is_ok()
-        }) || crate::providers::require_unchanged_artifact(
+        let Some(binding) = current_writer_binding(
             bundles,
             native.provider,
             &native.executable_version,
+            &native.policy_binding_hash,
+        )?
+        else {
+            return Ok(None);
+        };
+        if crate::providers::require_first_use_mapping(
+            bundles,
+            native.provider,
+            &native.executable_version,
+            binding.profile_version(),
             &native.executable,
             "writer",
         )
         .is_err()
+            || crate::providers::require_unchanged_artifact(
+                bundles,
+                native.provider,
+                &native.executable_version,
+                &native.executable,
+                "writer",
+            )
+            .is_err()
         {
             return Ok(None);
         }
@@ -16034,7 +16220,109 @@ pub(crate) fn activated_writer_identity(
     {
         return Ok(None);
     }
+    if native.provider == crate::domain::Provider::Codex
+        && !bundles.is_synthetic()
+        && current_writer_binding(
+            bundles,
+            native.provider,
+            &native.executable_version,
+            &native.policy_binding_hash,
+        )?
+        .is_none()
+    {
+        return Ok(None);
+    }
     Ok(Some(native))
+}
+
+// A pending check has no activated identity yet. Inspect the CLI before taking
+// the publication lock, then match it to the original request in the transaction.
+pub(crate) fn inspect_pending_probe(
+    db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    task: &str,
+) -> Result<Option<crate::providers::ProviderInstallation>> {
+    if bundles.is_synthetic() {
+        return Ok(None);
+    }
+    let pending: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM profile_admissions pa
+         JOIN agent_profile_revisions r ON r.id=pa.profile_revision_id
+         WHERE pa.probe_task_id=?1 AND pa.state='pending'
+           AND r.provider='codex' AND r.purpose='workspace_writer')",
+        [task],
+        |row| row.get(0),
+    )?;
+    pending
+        .then(|| crate::providers::inspect_installation(crate::domain::Provider::Codex))
+        .transpose()
+}
+
+pub(crate) fn require_queued_probe_writer(
+    db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    task: &str,
+) -> Result<()> {
+    if bundles.is_synthetic() {
+        return Ok(());
+    }
+    let Some(admission) = single_agent_probe_admission(db, task)? else {
+        return Ok(());
+    };
+    let key = pending_probe_key(db, task, &admission, None)?;
+    let cli = crate::providers::inspect_installation(crate::domain::Provider::Codex)?;
+    require_probe_installation(bundles, &cli, key.as_deref())
+}
+
+fn pending_probe_key(
+    db: &Connection,
+    task: &str,
+    admission: &str,
+    attempt: Option<&str>,
+) -> Result<Option<String>> {
+    let receipt = verified_probe_receipt(db, task, admission, attempt)?.context(PROBE_CHANGED)?;
+    if receipt
+        .expectation
+        .as_ref()
+        .is_some_and(|e| e.base_revision != receipt.current_base)
+    {
+        bail!("{PROBE_CHANGED}")
+    }
+    Ok(receipt.expectation.map(|e| e.writer_installation_key))
+}
+
+pub(crate) fn require_attempt_writer(
+    db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    attempt: &str,
+    probe: Option<&crate::providers::ProviderInstallation>,
+) -> Result<()> {
+    if bundles.is_synthetic() {
+        return Ok(());
+    }
+    if attempt_family(db, attempt)? == crate::domain::WorkflowFamily::Trip {
+        return crate::trip::require_attempt_writer(db, bundles, attempt);
+    }
+    let (task, admission, codex_writer, pending): (String, String, bool, bool) = db.query_row(
+        "SELECT a.task_id,rp.admission_id,r.provider='codex' AND r.purpose='workspace_writer',
+                pa.state='pending' AND pa.probe_task_id IS a.task_id
+         FROM attempts a JOIN workflow_run_profiles rp ON rp.attempt_id=a.id AND rp.slot_key='single_agent'
+         JOIN agent_profile_revisions r ON r.id=rp.profile_revision_id
+         JOIN profile_admissions pa ON pa.id=rp.admission_id AND pa.profile_revision_id=r.id
+         WHERE a.id=?1",
+        [attempt],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?.context("Review the saved writer before continuing this task.")?;
+    if !codex_writer {
+        return Ok(());
+    }
+    if pending {
+        let key = pending_probe_key(db, &task, &admission, Some(attempt))?;
+        return require_probe_installation(bundles, probe.context(PROBE_CHANGED)?, key.as_deref());
+    }
+    activated_writer_identity(db, bundles, &admission)?
+        .context("The saved writer check is no longer available. Check this agent again.")?;
+    Ok(())
 }
 
 /// The admission a task's run binds: the activated one, or for the
@@ -16129,11 +16417,15 @@ pub(crate) fn single_agent_resume_target_for_verification(
     if let Some(reason) = task_execution_retirement_problem(connection, &task)? {
         return Ok(Err(reason));
     }
+    if let Some(reason) = checkout_authorization_problem(connection, &task)? {
+        return Ok(Err(reason));
+    }
     type ResumeRow = (
         (String, String, String, String, bool),
         (String, Option<String>, String, String),
         (String, String, String, String, i64, bool, bool),
         (String, String, String, bool),
+        (String, Option<String>),
     );
     let row: Option<ResumeRow> = connection
         .query_row(
@@ -16151,7 +16443,9 @@ pub(crate) fn single_agent_resume_target_for_verification(
                           AND c.role='single_agent' AND c.mode='single_agent_writer' AND c.status='supported'
                           AND json_extract(c.proof_json,'$.admission_id')=pa.id
                           AND json_extract(c.proof_json,'$.prepared_scope_hash')=pa.prepared_scope_hash)))
-                        OR (pa.state='pending' AND pa.probe_task_id=a.task_id)))
+                        OR (pa.state='pending' AND pa.probe_task_id=a.task_id))),
+                    COALESCE(s.executable_version,''),CASE WHEN g.provider='codex' AND json_valid(s.capability_identity_json)
+                        THEN json_extract(s.capability_identity_json,'$.policy_binding_hash') END
              FROM attempts a JOIN tasks t ON t.id=a.task_id
              JOIN workflow_run_bindings b ON b.attempt_id=a.id AND b.family='single_agent'
              JOIN execution_bindings eb ON eb.attempt_id=a.id AND eb.actor='single_agent'
@@ -16166,6 +16460,7 @@ pub(crate) fn single_agent_resume_target_for_verification(
                     (row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?),
                     (row.get(9)?, row.get(10)?, row.get(11)?, row.get(12)?, row.get(13)?, row.get(14)?, row.get(15)?),
                     (row.get(16)?, row.get(17)?, row.get(18)?, row.get(19)?),
+                    (row.get(20)?, row.get(21)?),
                 ))
             },
         )
@@ -16183,6 +16478,7 @@ pub(crate) fn single_agent_resume_target_for_verification(
             desired_running,
         ),
         (native_session_id, session_contract, policy_hash, admission_current),
+        (version, binding_hash),
     )) = row
     else {
         return Ok(Err(
@@ -16257,6 +16553,9 @@ pub(crate) fn single_agent_resume_target_for_verification(
         if error.is::<rusqlite::Error>() {
             return Err(error);
         }
+        if error.is::<WriterProfileHeld>() {
+            return refuse(&error.to_string());
+        }
         return refuse(
             "First use could not be verified. Review the saved work and check this agent again.",
         );
@@ -16285,6 +16584,22 @@ pub(crate) fn single_agent_resume_target_for_verification(
     }
     if crate::store::failure_stop_fence(connection, attempt_id)?.is_some() {
         return refuse("The failed-session stop keeps this task paused");
+    }
+    if provider == crate::domain::Provider::Codex && !bundles.is_synthetic() {
+        match current_writer_binding(
+            bundles,
+            provider,
+            &version,
+            binding_hash.as_deref().unwrap_or_default(),
+        ) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return refuse(
+                    "The saved writer check is no longer current. Check this agent again.",
+                )
+            }
+            Err(error) => return refuse(&error.to_string()),
+        }
     }
     Ok(Ok(SingleAgentResumeTarget {
         session_id,
@@ -16741,6 +17056,7 @@ pub(crate) fn settle_single_agent_probe(store: &Store, attempt_id: &str) -> Resu
     else {
         return Ok(false);
     };
+    require_workspace_execution_supported(&transaction, &task_id)?;
     for (blocker, sql) in SINGLE_AGENT_QUIESCENCE_FENCES {
         if transaction.query_row(sql, params![attempt_id], |row| row.get::<_, bool>(0))? {
             bail!("the probe cannot settle because {blocker}")
@@ -16812,6 +17128,17 @@ pub(crate) fn settle_single_agent_probe(store: &Store, attempt_id: &str) -> Resu
         bail!("the probe session's recorded identity is inconsistent with its admission")
     }
     crate::store::require_fresh_qualification(&transaction, &session_id, &key)?;
+    if native.provider == crate::domain::Provider::Codex
+        && !store.compatibility_bundles.is_synthetic()
+    {
+        current_writer_binding(
+            &store.compatibility_bundles,
+            native.provider,
+            &native.executable_version,
+            &native.policy_binding_hash,
+        )?
+        .context("The writer contract changed. Check this agent again.")?;
+    }
     let proof = serde_json::json!({
         "admission_id": admission_id,
         "prepared_scope_hash": scope,
@@ -17031,6 +17358,7 @@ pub(crate) fn require_single_agent_workspace_recovery_state(
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,
                 row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?,row.get(12)?)),
         ).optional()?.context("Single agent workspace recovery requires its current, never-started run and exact admitted profile, configuration and repository claim")?;
+    require_workspace_execution_supported(connection, &task_id)?;
     let profile = writer_profile_revision(connection, &project_id, &profile_id)?;
     let current_config_hash = execution_configuration_hash(connection, &project_id, &config_id)?;
     let current_scope = json_hash(&serde_json::json!({
@@ -17196,21 +17524,19 @@ pub(crate) fn task_workflow_projection(
     } else {
         None
     };
-    let (checkout_scope, checkout_authorized, checkout_authorization_reason) =
+    let checkout_authorization_reason = checkout_authorization_problem(connection, task_id)?;
+    let (checkout_scope, checkout_authorized) =
         if workspace_mode == crate::domain::WorkspaceMode::MainCheckout {
             match task_checkout_scope(connection, task_id) {
                 Ok(scope) => {
                     let authorized = recorded_checkout_authorization(connection, task_id)?.as_ref()
                         == Some(&scope);
-                    let reason = (!authorized).then(|| {
-                        "Authorize write access to the displayed checkout with Queue task.".into()
-                    });
-                    (Some(scope), authorized, reason)
+                    (Some(scope), authorized)
                 }
-                Err(error) => (None, false, Some(format!("{error:#}"))),
+                Err(_) => (None, false),
             }
         } else {
-            (None, false, None)
+            (None, false)
         };
     let run_row: Option<(String, Option<String>, String, Option<String>, Option<String>, String, String, Option<String>)> = connection
         .query_row(
@@ -17279,7 +17605,7 @@ pub(crate) fn task_workflow_projection(
             let repair_wait = if matches!(status.as_str(), "held" | "materialization_pending")
                 && connection.query_row(
                     "SELECT EXISTS(SELECT 1 FROM rework_intents
-                    WHERE new_attempt_id=?1 AND state IN ('paused','reserved'))",
+                    WHERE new_attempt_id=?1 AND state IN ('paused','reserved','materializing'))",
                     [&attempt_id],
                     |row| row.get::<_, bool>(0),
                 )? {
@@ -17345,7 +17671,8 @@ pub(crate) fn task_workflow_projection(
                 (_, "awaiting_human", _) => (SingleAgentStage::AwaitingHuman, "Waiting for you to accept the result or request changes.".into()),
                 _ => (SingleAgentStage::Blocked, format!("The run is {status} in {phase}.")),
             };
-            let retirement_reason = task_execution_retirement_problem(connection, task_id)?;
+            let retirement_reason = task_execution_retirement_problem(connection, task_id)?
+                .or_else(|| checkout_authorization_reason.clone());
             let (stage, stage_reason) = if status != "done" && status != "cancelled" {
                 match retirement_reason.as_ref() {
                     Some(reason) => (SingleAgentStage::Blocked, reason.clone()),
@@ -17439,6 +17766,7 @@ pub(crate) fn task_workflow_projection(
                     Err(_) => {}
                 }
                 if phase == "awaiting_checks"
+                    && retirement_reason.is_none()
                     && matches!(status.as_str(), "running" | "needs_input")
                     && !checks.is_empty()
                     && crate::checks::single_agent_check_clear(connection, &attempt_id, None)?
@@ -17487,8 +17815,20 @@ pub(crate) fn task_workflow_projection(
                 None => false,
             };
             if retirement_reason.is_some() {
-                available_actions.retain(|action| action == "cancel");
+                available_actions.retain(|action| {
+                    action == "cancel"
+                        || (action == "accept_result" && checkout_authorization_reason.is_some())
+                });
             }
+            let (stage, stage_reason) = if checkout_authorization_reason.is_some()
+                && available_actions
+                    .iter()
+                    .any(|action| action == "accept_result")
+            {
+                (SingleAgentStage::AwaitingHuman, "Review the saved result for acceptance. This task cannot run again in the Original folder.".to_owned())
+            } else {
+                (stage, stage_reason)
+            };
             Some(SingleAgentRunDto {
                 preset: run_preset(connection, &attempt_id)?,
                 review: single_agent_review_projection(connection, &attempt_id)?,
@@ -18346,6 +18686,15 @@ fn execute_workflow_once(
         _ => Vec::new(),
     };
     let local_writer = match command {
+        WorkflowCommand::ProbeProfileAdmission {
+            project_id,
+            admission_id,
+            expectation,
+            ..
+        } => {
+            require_probe_writer(store, project_id, admission_id, expectation.as_ref())?;
+            None
+        }
         WorkflowCommand::ActivateFirstUse {
             project_id,
             admission_id,
@@ -18423,161 +18772,8 @@ fn execute_workflow_once(
     let now = Utc::now().to_rfc3339();
     let mut plan_alias = false;
     let result = match command {
-        WorkflowCommand::VerifyMainCheckout {
-            task_id,
-            expected_version,
-            role,
-            writer_admission_id,
-            publish_functional,
-            ..
-        } => {
-            require_task_state(
-                &transaction,
-                task_id,
-                *expected_version,
-                &["ready", "in_progress"],
-            )?;
-            let authorization = task_checkout_scope(&transaction, task_id)?;
-            if authorization.workspace_mode != crate::domain::WorkspaceMode::MainCheckout {
-                bail!("Project verification requires an explicit Main checkout selection")
-            }
-            if recorded_checkout_authorization(&transaction, task_id)?.as_ref()
-                != Some(&authorization)
-            {
-                bail!("Authorize this Main checkout with Queue task before verifying its native permissions")
-            }
-            let actor = match task_family(&transaction, task_id)? {
-                crate::domain::WorkflowFamily::SingleAgent if role.is_none() => {
-                    "single_agent".to_owned()
-                }
-                crate::domain::WorkflowFamily::SingleAgent => {
-                    bail!("Single agent verification has no TRIP role")
-                }
-                crate::domain::WorkflowFamily::Trip if *publish_functional && role.is_none() => {
-                    bail!("Automatic recording requires one explicitly selected TRIP role.")
-                }
-                crate::domain::WorkflowFamily::Trip => role
-                    .unwrap_or(crate::domain::RoleKind::Implementer)
-                    .to_string(),
-            };
-            let actor_settings: String = if actor == "single_agent" {
-                transaction.query_row("SELECT json_object('provider',r.provider,'model',r.model,'effort',r.effort,'profile_revision_id',r.id)
-                    FROM task_workflow_selections s JOIN agent_profile_revisions r ON r.id=s.profile_revision_id WHERE s.task_id=?1",params![task_id], |row|row.get(0))?
-            } else {
-                transaction.query_row("SELECT json_set(config_json,'$.settings_revision',revision) FROM role_settings WHERE task_id=?1 AND role=?2 ORDER BY revision DESC LIMIT 1",params![task_id,actor], |row|row.get(0))?
-            };
-            let pending: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM controls WHERE kind='main_checkout_verify' AND state IN ('native_requested','native_running','native_stopping','awaiting_native_evidence','recovery_required')
-                 AND json_extract(payload_json,'$.task_id')=?1)", params![task_id], |row| row.get(0),
-            )?;
-            if pending || pending_checkout_verification(&transaction, task_id)?.is_some() {
-                bail!("This checkout already has a verification in progress; reconcile or cancel that exact verification before starting another")
-            }
-            let mut detail = serde_json::json!({"task_id":task_id,"actor":actor,"authorization":authorization,
-                "actor_settings":serde_json::from_str::<serde_json::Value>(&actor_settings)?,
-                "phase":"first","deadline_at":(Utc::now()+chrono::Duration::seconds(300)).to_rfc3339(),
-                "max_turns":if actor=="final_verifier" {1} else {2},"nonce":uuid::Uuid::new_v4().simple().to_string(),"probe_id":uuid::Uuid::new_v4().simple().to_string()});
-            if writer_admission_id.is_some() && (actor != "single_agent" || !*publish_functional) {
-                bail!("A writer admission applies only to a local Single agent folder check.")
-            }
-            if actor != "single_agent" {
-                detail["qualification_contract"] = "functional-v2".into();
-            } else if *publish_functional {
-                detail["local_writer_check"] = true.into();
-                detail["max_turns"] = 0.into();
-                detail["writer_admission"] = crate::store::direct_writer::admission(
-                    &transaction,
-                    &store.compatibility_bundles,
-                    task_id,
-                )?;
-                if writer_admission_id
-                    .as_deref()
-                    .is_none_or(|id| id.is_empty() || detail["writer_admission"]["id"] != id)
-                {
-                    bail!("The approved writer changed. Review Single agent access again.")
-                }
-            } else if crate::store::direct_writer::admission(
-                &transaction,
-                &store.compatibility_bundles,
-                task_id,
-            )
-            .is_ok()
-            {
-                bail!("This writer uses a local folder check. Choose Check original folder access.")
-            }
-            if *publish_functional {
-                detail["publish_functional"] = true.into();
-            }
-            let mut queued = result(
-                operation_id,
-                "task",
-                task_id.to_owned(),
-                Some(*expected_version),
-                "main_verification_requested",
-            );
-            queued.detail = detail;
-            let existing: Option<String>=transaction.query_row("SELECT a.id FROM attempts a JOIN workspaces w ON w.attempt_id=a.id
-                WHERE a.task_id=?1 AND a.status IN ('running','held','needs_input') AND w.state='ready'
-                ORDER BY a.created_at DESC LIMIT 1",params![task_id], |row|row.get(0)).optional()?;
-            if let Some(attempt) = existing {
-                let attention: String = transaction.query_row(
-                    "SELECT attention FROM tasks WHERE id=?1",
-                    params![task_id],
-                    |row| row.get(0),
-                )?;
-                if attention == "resume_failed" {
-                    if *publish_functional {
-                        bail!("Review the failed session separately before checking this role")
-                    }
-                    let status: String = transaction.query_row(
-                        "SELECT status FROM attempts WHERE id=?1",
-                        params![attempt],
-                        |row| row.get(0),
-                    )?;
-                    if !matches!(status.as_str(), "needs_input" | "running") {
-                        bail!("The rejected Manager attempt is not waiting for a recovery decision")
-                    }
-                    queued.detail["resume_rejection"] = main_verification_resume_rejection(
-                        &transaction,
-                        task_id,
-                        &attempt,
-                        &actor,
-                        &queued.detail["actor_settings"],
-                        None,
-                    )?;
-                    queued.detail["admitted_under_hold"] = true.into();
-                    queued.detail["task_version"] = (*expected_version).into();
-                    queued.detail["attempt_id"] = attempt.clone().into();
-                }
-                if actor == "single_agent" {
-                    let retained: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM role_generations WHERE attempt_id=?1 AND role='single_agent')",params![attempt], |row|row.get(0))?;
-                    if retained {
-                        bail!("This run already owns a retained writer. Finish its recorded Main evidence, or cancel and verify fresh authorized lineage when native inputs changed")
-                    }
-                    if *publish_functional && attention != "none" {
-                        bail!("This run is on hold. Review its status and cancel it before starting a new task.")
-                    }
-                }
-                let active: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
-                    WHERE g.attempt_id=?1 AND (s.status NOT IN ('exited','launch_failed') OR (s.status='exited' AND COALESCE(json_extract(s.exit_json,'$.process_group_quiescent'),0)!=1)))
-                    OR EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=?1 AND status IN ('launch_reserved','running','recovery_required'))",params![attempt], |row|row.get(0))?;
-                if active {
-                    bail!("Stop the exact current owners before verifying another Main role")
-                }
-                transaction.execute("INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at,requested_operation_id)
-                    VALUES(?1,?2,'main_checkout_verify','native_requested',?3,?4,?5,?5,?1)",params![operation_id,attempt,expected_version,queued.detail.to_string(),now])?;
-            } else {
-                // This receipt approves one unchanged queued task. Start the
-                // short verification window only inside its claim transaction.
-                require_task_state(&transaction, task_id, *expected_version, &["ready"])?;
-                queued.detail["queued_task_version"] = (*expected_version).into();
-                queued
-                    .detail
-                    .as_object_mut()
-                    .context("missing checkout verification details")?
-                    .remove("deadline_at");
-            }
-            queued
+        WorkflowCommand::VerifyMainCheckout { .. } => {
+            bail!(crate::domain::ORIGINAL_FOLDER_RETIRED)
         }
         WorkflowCommand::SaveExecutionConfiguration {
             project_id,
@@ -19021,6 +19217,7 @@ fn execute_workflow_once(
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             if family.as_deref() != Some(selection.family.as_str()) {
+                selection.workspace_mode.require_isolated()?;
                 project_setup::require_selection(
                     &transaction,
                     &project,
@@ -19383,6 +19580,7 @@ fn prepare_next_run_knowledge(
     runtime: Option<&crate::trip::CapabilityRuntime>,
 ) -> Result<OperationResult> {
     require_supported_attempt_execution(transaction, &request.parent_attempt_id)?;
+    require_workspace_execution_supported(transaction, &request.task_id)?;
     target_admission::current(transaction, &request.parent_attempt_id)?;
     use crate::domain::{KnowledgeConsumer, KnowledgePreparationAction, KnowledgePreviewRequest};
     use crate::knowledge::{NextRunAuthorization, NextRunKnowledge, TaskKnowledgeConfirmation};
@@ -19644,6 +19842,7 @@ fn prepare_next_run_knowledge(
                 && old_config == scope.configuration_hash;
             stage_rework_lineage(
                 transaction,
+                &store.compatibility_bundles,
                 &LineageChild {
                     task_id: &request.task_id,
                     parent_attempt_id: &request.parent_attempt_id,
@@ -19674,6 +19873,7 @@ fn prepare_next_run_knowledge(
         } => {
             stage_terminal_replan(
                 transaction,
+                &store.compatibility_bundles,
                 runtime,
                 &request.operation_id,
                 &TerminalReplan {

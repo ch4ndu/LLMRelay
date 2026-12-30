@@ -1195,7 +1195,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         let slack = workspace.slack.wantsSnapshot(boot: boot, revision: snapshot.revision, sources: sources.ids)
         let visible = workspaceVisible
         let force = visible && (forceWorkspace || degraded || decision == .truncated)
-        if visible || desktop.preparation != nil || !desktop.queuedFolderChecks.isEmpty {
+        if visible || desktop.preparation != nil {
             guard let identity, let runner else { readFailed(.changed); return }
             let target = DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot)
             let client = runner.desktopClient(root: identity.data_dir, identity: target)

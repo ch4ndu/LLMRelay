@@ -104,8 +104,8 @@ extension J {
     }
 
     var taskConcurrency: String {
-        if self["workspace_mode"] == "main_checkout" { return "Original folder · Starts when the project is idle" }
-        return self["workflow"]["allow_parallel"].flag ? "May run alongside other tasks" : "Run alone in this project"
+        if mainCheckout { return "Original folder · Legacy" }
+        return self["workflow"]["allow_parallel"].flag ? "May run alongside other tasks" : "Run alone in this repository"
     }
 
     func capacityScope(_ owner: J) -> [J]? {
@@ -122,8 +122,8 @@ struct RunAloneChoice: View {
 
     var body: some View {
         Toggle("Run alone", isOn: Binding(get: { !parallel }, set: { parallel = !$0 }))
-        Text(parallel ? "This task can run alongside other tasks when there is room." :
-                "Wait for other tasks in this project to free their places. Keep other tasks from starting while this one runs.")
+        Text(parallel ? "This task can run alongside compatible tasks when there is room. It still waits for Run alone tasks." :
+                "Wait for other work in this repository to finish. Keep other tasks in the repository from starting while this task runs.")
             .font(.callout).fixedSize(horizontal: false, vertical: true)
     }
 }

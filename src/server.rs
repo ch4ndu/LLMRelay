@@ -2608,12 +2608,22 @@ pub(crate) mod web_operation_tests {
         std::fs::remove_dir_all(destination).unwrap();
     }
 
-    pub(crate) fn server_test_application() -> (
+    type ServerTestApplication = (
         std::path::PathBuf,
         Application,
         AttachmentBinding,
         AttachmentBinding,
-    ) {
+    );
+
+    pub(crate) fn server_test_application() -> ServerTestApplication {
+        build_server_test_application(false)
+    }
+
+    pub(crate) fn server_test_application_with_ready_worktree() -> ServerTestApplication {
+        build_server_test_application(true)
+    }
+
+    fn build_server_test_application(ready_worktree: bool) -> ServerTestApplication {
         let (root, paths, store) = server_test_store();
         let connection = store.lock().unwrap();
         connection.execute_batch(
@@ -2625,6 +2635,16 @@ pub(crate) mod web_operation_tests {
                VALUES('attempt','task','context','planning','base',1,'running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
         )
         .unwrap();
+        if ready_worktree {
+            connection.execute(
+                "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
+                                        policy_json,state,created_at,updated_at)
+                 VALUES('workspace','attempt','server-boundary-project','/worktree','base','base',
+                        json_object('workspace_mode','isolated_worktree','workspace_ownership','owned_worktree'),
+                        'ready','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                [],
+            ).unwrap();
+        }
         drop(connection);
         let app = Application::new(paths, store, std::env::current_exe().unwrap()).unwrap();
         let target = seed_binding(&app, "manager", 1, "target");
@@ -2731,7 +2751,9 @@ pub(crate) mod web_operation_tests {
             .execute(
                 "INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,
                                       process_identity_json,transcript_epoch,created_at,updated_at)
-                 VALUES(?1,?2,'codex','running','{}','fixture',?3,?4,
+                 VALUES(?1,?2,'codex','running',
+                        COALESCE((SELECT json_object('cwd',path) FROM workspaces WHERE attempt_id='attempt'),'{}'),
+                        'fixture',?3,?4,
                         '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
                 params![
                     binding.session_id,
@@ -3064,7 +3086,7 @@ pub(crate) mod web_operation_tests {
             )?;
             db.execute(
                 "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
-                   policy_json,state,created_at,updated_at)
+                                        policy_json,state,created_at,updated_at)
                  VALUES('workspace','attempt',?1,?2,?3,?3,'{}','ready','now','now')",
                 params![repository.identity, repository.root.to_string_lossy(), repository.head],
             )?;
@@ -4781,7 +4803,7 @@ updated: 2026-01-01T00:00:00Z
 
     #[tokio::test]
     async fn stage_a_permission_preview_handler_is_read_only_and_bound_to_revision() {
-        let (root, app, binding, _) = server_test_application();
+        let (root, app, binding, other) = server_test_application_with_ready_worktree();
         let repository_path = root.join("preview-repository");
         std::fs::create_dir(&repository_path).unwrap();
         for arguments in ["init -q", "-c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null commit --allow-empty -qm fixture"] {
@@ -4818,13 +4840,21 @@ updated: 2026-01-01T00:00:00Z
                 params![rp, identity, head],
             ).unwrap();
             connection.execute(
-                "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
-                 VALUES('preview-workspace','attempt',?1,?2,?3,?3,'{}','ready','2026-01-01','2026-01-01')",
+                "UPDATE workspaces SET repository_identity=?1,path=?2,base_revision=?3,worktree_head=?3
+                 WHERE attempt_id='attempt'",
                 params![identity, wp, head],
             ).unwrap();
+            connection
+                .execute(
+                    "UPDATE sessions SET launch_config_json=json_set(launch_config_json,'$.cwd',?1)
+                 WHERE id IN (?2,?3)",
+                    params![wp, sid, other.session_id],
+                )
+                .unwrap();
             connection.execute(
-                "UPDATE sessions SET native_session_id='preview-native',capability_key='preview-policy' WHERE id=?1",
-                params![sid],
+                "UPDATE sessions SET native_session_id='preview-native',capability_key='preview-policy'
+                 WHERE id=?1",
+                [sid],
             ).unwrap();
             connection.execute(
                 "INSERT INTO permission_requests(id,hook_invocation_nonce,connection_nonce,provider,project_id,task_id,attempt_id,session_id,role_generation_id,role,service_boot_id,native_session_id,cwd,policy_fingerprint,tool_name,input_digest,input_json,family_json,created_at,deadline_at,state,updated_at)
@@ -6070,7 +6100,7 @@ updated: 2026-01-01T00:00:00Z
     #[tokio::test]
     async fn browser_keyboard_control_handler_rejects_foreign_prior_and_stale_routes_without_leases(
     ) {
-        let (root, app, target, other) = server_test_application();
+        let (root, app, target, other) = server_test_application_with_ready_worktree();
         let service_boot_id = app.service_boot_id().to_owned();
         let surface = open_persistent_surface(&app, &service_boot_id, &target);
         app.supervisor

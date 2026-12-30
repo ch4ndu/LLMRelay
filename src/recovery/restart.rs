@@ -221,6 +221,7 @@ pub(super) fn load_restart_session_facts(
                 admission_review_authorized: row.get(22)?,
                 queue_open: row.get(23)?,
                 task_access_hold: None,
+                original_folder: false,
                 controls_clear: row.get(24)?,
                 active_restored_peer: row.get(25)?,
                 task_version: row.get(26)?,
@@ -242,6 +243,8 @@ pub(super) fn load_restart_session_facts(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for facts in &mut rows {
+        facts.original_folder =
+            crate::workflow::checkout_authorization_problem(connection, &facts.task_id)?.is_some();
         facts.current_capability = crate::store::session_capability_is_current_in(
             connection,
             &facts.session_id,
@@ -259,6 +262,9 @@ pub(super) fn load_restart_session_facts(
             }
             if Store::has_resume_conflict(connection, &facts.attempt_id)? {
                 facts.task_access_hold = Some(RestartGate::NativeBindingUnavailable);
+                continue;
+            }
+            if facts.original_folder {
                 continue;
             }
             use crate::workflow::task_access::restart_allowed_in;
@@ -543,8 +549,16 @@ pub fn reconcile_restart_candidates(store: &Store) -> Result<Vec<serde_json::Val
                 }
                 let mut candidate_result = RestartCandidateResult::parse(&result_json)?;
                 candidate_result.validate_candidate_state("pending_reconciliation", &session)?;
+                let retired =
+                    crate::workflow::checkout_authorization_problem(&tx, &task)?.is_some();
                 let queued = candidate_result.restart.active_batch().is_some();
-                if let Some(batch) = candidate_result.restart.batch.as_mut() {
+                if retired {
+                    candidate_result.restart.terminalize_batch();
+                    tx.execute(
+                        "UPDATE sessions SET desired_running=0 WHERE id=?1",
+                        [&session],
+                    )?;
+                } else if let Some(batch) = candidate_result.restart.batch.as_mut() {
                     if batch.membership.active() {
                         batch.membership = RestartBatchMembership::Queued;
                     }
@@ -562,7 +576,11 @@ pub fn reconcile_restart_candidates(store: &Store) -> Result<Vec<serde_json::Val
                 tx.execute("UPDATE role_generations SET status='exited',updated_at=?1 WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?2) AND status NOT IN ('replaced','revoked')",params![now,session])?;
                 tx.execute("UPDATE role_credentials SET revoked_at=COALESCE(revoked_at,?1) WHERE role_generation_id=(SELECT role_generation_id FROM sessions WHERE id=?2)",params![now,session])?;
                 let (status, attention) = Store::resume_conflict_disposition(&tx, &attempt)?
-                    .unwrap_or(("restart_parked", "restart_parked"));
+                    .unwrap_or(if retired {
+                        ("held", "paused")
+                    } else {
+                        ("restart_parked", "restart_parked")
+                    });
                 tx.execute(
                     "UPDATE attempts SET status=?3,updated_at=?1 WHERE id=?2
                      AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=?2
@@ -575,16 +593,25 @@ pub fn reconcile_restart_candidates(store: &Store) -> Result<Vec<serde_json::Val
                        WHERE a.task_id=?2 AND r.state='attention_required')",
                     params![now, task, attention],
                 )?;
+                let (state, reason) = if retired {
+                    ("skipped", RestartGate::OriginalFolderRetired.message())
+                } else if queued {
+                    (
+                        "queued_capacity",
+                        "machine-verified quiescent; durable batch member returned to its queue",
+                    )
+                } else {
+                    (
+                        "parked",
+                        "machine-verified quiescent; exact native resume is available",
+                    )
+                };
                 tx.execute(
                     "UPDATE restart_candidates SET state=?1,reason=?2,result_json=?3,updated_at=?4
                      WHERE session_id=?5 AND state='pending_reconciliation' AND result_json=?6",
                     params![
-                        if queued { "queued_capacity" } else { "parked" },
-                        if queued {
-                            "machine-verified quiescent; durable batch member returned to its queue"
-                        } else {
-                            "machine-verified quiescent; exact native resume is available"
-                        },
+                        state,
+                        reason,
                         candidate_result.encode()?,
                         now,
                         session,
@@ -592,7 +619,9 @@ pub fn reconcile_restart_candidates(store: &Store) -> Result<Vec<serde_json::Val
                     ],
                 )?;
                 tx.commit()?;
-                results.push(serde_json::json!({"session_id":session,"state":if queued{"queued_capacity"}else{"parked"},"verification":verified}));
+                results.push(
+                    serde_json::json!({"session_id":session,"state":state,"verification":verified}),
+                );
             }
             Err(error) => {
                 let reason = format!("{error:#}");

@@ -64,12 +64,18 @@ fn validate_draft(db: &Connection, idea: &IdeaInput) -> Result<()> {
         );
     }
     let Some(choice) = &idea.selection else {
+        if idea.expected_version > 0 {
+            let original: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ideas WHERE id=?1 AND version=?2
+                 AND json_extract(snapshot_json,'$.selection.workspace_mode')='main_checkout')",
+                params![idea.id, idea.expected_version],
+                |row| row.get(0),
+            )?;
+            ensure!(!original, crate::domain::ORIGINAL_FOLDER_RETIRED);
+        }
         return Ok(());
     };
-    ensure!(
-        !choice.allow_parallel || choice.workspace_mode.is_isolated_worktree(),
-        "Parallel tasks require a separate workspace."
-    );
+    choice.workspace_mode.require_isolated()?;
     choice.preset.require_supported()?;
     ensure!(
         choice.reviewer_profile_revision_id.is_none(),
@@ -291,6 +297,7 @@ pub(super) fn convert(
         .selection
         .as_ref()
         .context("Choose an agent or TRIP team for this idea.")?;
+    choice.workspace_mode.require_isolated()?;
     match choice.family {
         WorkflowFamily::SingleAgent => ensure!(
             choice.profile_revision_id.is_some() && choice.execution_config_revision_id.is_some(),

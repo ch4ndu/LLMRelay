@@ -716,18 +716,17 @@ pub(crate) fn prepare(store: &Store, attempt: &str) -> Result<()> {
         );
         let root = PathBuf::from(path);
         let source = PathBuf::from(project);
+        super::require_isolated_worktree(&source, &root)?;
         let repo = inspect_for_registration(&root)?;
         super::branch::verify_preparation(&db, attempt)?;
         ensure!(
             repo.root == root
-                && root != source
                 && repo.identity == identity
                 && (repo.branch.is_none() || super::branch::managed(&db, attempt)?)
                 && root == db_workspace_root(&db)?.canonicalize()?.join(attempt)
                 && repo.head == head
                 && super::is_ancestor(&repo, &base, &head)?
-                && root.file_name().is_some_and(|name| name == attempt)
-                && root.metadata()?.uid() == unsafe { libc::geteuid() },
+                && root.file_name().is_some_and(|name| name == attempt),
             "The isolated workspace changed. Review the task."
         );
         check_workspace(&repo, &base, &review)?;
@@ -754,6 +753,7 @@ pub(crate) fn prepare(store: &Store, attempt: &str) -> Result<()> {
 
     let mut command_uncertain = false;
     let prepared = (|| -> Result<Inventory> {
+        super::require_isolated_worktree(&source, &root)?;
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -800,6 +800,7 @@ pub(crate) fn prepare(store: &Store, attempt: &str) -> Result<()> {
                     "Task access or workspace setup changed before the command could start."
                 );
             }
+            super::require_isolated_worktree(&source, &root)?;
             let output = run_script(&root, &directory, &script, &files, &mut command_uncertain)?;
             files.push(output);
         }
@@ -937,11 +938,14 @@ fn reviewed_exclusions(
     review: &reservation::Review,
 ) -> Result<Exclusions> {
     let mut result = Exclusions::default();
-    let (path, base): (String, String) = db.query_row(
-        "SELECT path,base_revision FROM workspaces WHERE attempt_id=?1",
+    let (path, base, source): (String, String, String) = db.query_row(
+        "SELECT w.path,w.base_revision,p.repository_path FROM workspaces w
+         JOIN attempts a ON a.id=w.attempt_id JOIN tasks t ON t.id=a.task_id
+         JOIN projects p ON p.id=t.project_id WHERE w.attempt_id=?1",
         [attempt],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    super::require_probe_storage(Path::new(&source))?;
     let root = Path::new(&path);
     let repo = inspect_for_registration(root)?;
     check_workspace(&repo, &base, review)?;

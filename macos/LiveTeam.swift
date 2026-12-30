@@ -24,6 +24,7 @@ struct LiveTaskControls: View {
                 !$0["state"].oneOf("finished", "cancelled", "rejected", "failed", "expired", "superseded")
         }
         if decision.task["attention"] == "paused" {
+            guard decision.task.isolatedTask else { return nil }
             let fresh = decision.actions.contains { $0["kind"].oneOf("continue_fresh_dispatch", "fresh_accounted_retry") }
             if decision.allows("continue"), pending == nil, !fresh, !decision.queuedWriterTest,
                !decision.run["probe_admission_id"].present { return .resume }

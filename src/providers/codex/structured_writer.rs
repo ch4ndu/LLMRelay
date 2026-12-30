@@ -1599,20 +1599,148 @@ fn resolve_bridge_executable(
     Ok((release, installed))
 }
 
-pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
+pub(super) fn writer_effort(arguments: &[String]) -> Result<&'static str> {
+    let effort = argument_effort(arguments)?;
     ensure!(
-        cfg!(target_os = "macos")
-            && arguments.len() > 5
-            && arguments[2..5] == ["app-server", "--stdio", "--strict-config"],
+        arguments.len() >= 3
+            && arguments[..3] == ["app-server", "--stdio", "--strict-config"]
+            && channel_effort(Channel::Writer, effort)
+            && super::config_key_count(arguments, "approval_policy") == 1
+            && super::argument_pair_count(arguments, "--config", "approval_policy=\"never\"") == 1,
         "Invalid writer launch"
     );
+    Ok(effort)
+}
+
+#[test]
+fn task_bridges_bind_host_profile_role_and_resume_arguments() -> Result<()> {
+    use crate::domain::{ExecutionActor, RoleKind};
+    use crate::providers::{ProviderProcess, CODEX_TRIP_BRIDGE, CODEX_WRITER_BRIDGE};
+
+    let host = std::env::current_exe()?;
+    let root = std::env::temp_dir()
+        .canonicalize()?
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&root)?;
+    let scope = SingleAgentReadScope {
+        worktree: root.join("task"),
+        denied_roots: vec![],
+        write_denials: vec![],
+        executable_read: None,
+    };
+    let server = arguments(
+        &scope,
+        &root.join("role.sock"),
+        &BTreeSet::new(),
+        Channel::Writer,
+        "high",
+    )?;
+    let fixture = root.join("native");
+    std::fs::write(&fixture, "fixture")?;
+    let native = providers::executable_fingerprint(&fixture)?;
+    let writer = ExecutionActor::SingleAgent;
+    let implementer = ExecutionActor::TripRole(RoleKind::Implementer);
+    for (installed, profile, prior) in [
+        (ORIGINAL_BRIDGE_VERSION, ORIGINAL_BRIDGE_VERSION, ""),
+        (
+            "codex-cli 0.179.0",
+            super::CATALOG_BRIDGE_VERSION,
+            "01a0fad1-a051-7941-84b4-e64979f74d26",
+        ),
+    ] {
+        let mut args = vec![
+            CODEX_WRITER_BRIDGE.into(),
+            "--".into(),
+            bound_executable(installed, profile, &root, &native)?,
+            prior.into(),
+        ];
+        args.extend_from_slice(&server);
+        args.push(INSTRUCTIONS.into());
+        let launch = ProviderProcess {
+            executable_version: installed,
+            provider: Provider::Codex,
+            executable: &host,
+            arguments: &args,
+            environment: &[],
+            cwd: &scope.worktree,
+            supervision_executable: &host,
+        };
+        let check = |process: ProviderProcess<'_>, actor| {
+            process.require_codex_binding(actor, profile, &native, &root, prior)
+        };
+        check(launch, writer)?;
+        assert!(check(launch, implementer).is_err());
+        let other_host = ProviderProcess {
+            executable: &native.canonical_path,
+            supervision_executable: &native.canonical_path,
+            ..launch
+        };
+        assert!(check(other_host, writer).is_err());
+        let legacy = super::EXACT_CODEX_VERSION;
+        let error = launch
+            .require_codex_binding(writer, legacy, &native, &root, prior)
+            .unwrap_err();
+        assert_eq!(
+            Some(error.to_string().as_str()),
+            super::task_writer_blocker(legacy, writer)
+        );
+        let mut changed = args.clone();
+        changed[3] = "different".into();
+        assert!(check(
+            ProviderProcess {
+                arguments: &changed,
+                ..launch
+            },
+            writer
+        )
+        .is_err());
+        changed[3] = prior.into();
+        let approval = changed
+            .iter_mut()
+            .find(|arg| arg.starts_with("approval_policy="))
+            .context("Missing approval policy in writer arguments")?;
+        *approval = "approval_policy=\"on-request\"".into();
+        assert!(check(
+            ProviderProcess {
+                arguments: &changed,
+                ..launch
+            },
+            writer
+        )
+        .is_err());
+        let mut trip = args[..4].to_vec();
+        trip[0] = CODEX_TRIP_BRIDGE.into();
+        trip.extend([
+            "implementer".into(),
+            root.display().to_string(),
+            "[]".into(),
+            "prompt".into(),
+        ]);
+        let role = ProviderProcess {
+            arguments: &trip,
+            ..launch
+        };
+        check(role, implementer)?;
+        assert!(check(role, writer).is_err());
+    }
+    std::fs::remove_file(fixture)?;
+    std::fs::remove_dir(root)?;
+    Ok(())
+}
+
+pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
+    ensure!(
+        cfg!(target_os = "macos") && arguments.len() > 5,
+        "Invalid writer launch"
+    );
+    let prompt = arguments.pop().context("Missing prompt")?;
+    let effort = writer_effort(&arguments[2..])?;
     let reserved = arguments[0].clone();
     let (release, current) =
         tokio::task::spawn_blocking(move || resolve_bridge_executable(&reserved, None)).await??;
-    let prompt = arguments.pop().context("Missing prompt")?;
     let resume = (!arguments[1].is_empty()).then_some(arguments[1].as_str());
     let role = Role {
-        effort: argument_effort(&arguments[2..])?,
+        effort,
         channel: Channel::Writer,
         socket: std::env::var_os("AGENTPANE_ROLE_SOCKET")
             .context("Missing role socket")?

@@ -128,12 +128,13 @@ pub(crate) fn manager_for_reply(
     let capability: Option<String> = row.get(6)?;
     let structured = store::interactive_codex_manager(db, session)?;
     if !live_session(db, live, session, &generation_id)?
-        || !store::terminal_input_supported(db, session)?
         || (structured && row.get::<_, String>(7)? != "needs_input")
-        || workflow::native_prompt(db, session)?.is_some()
         || (!structured
-            && crate::roles::guidance_submission(&provider, capability.as_deref(), "Continue")
-                .is_err())
+            && (!store::session_workspace_supported(db, session)?
+                || !store::terminal_input_supported(db, session)?
+                || crate::roles::guidance_submission(&provider, capability.as_deref(), "Continue")
+                    .is_err()))
+        || workflow::native_prompt(db, session)?.is_some()
         || !workflow::mobile::input_clear(db, session)?
     {
         return Ok(None);
@@ -225,6 +226,8 @@ pub(crate) struct Permission {
     command: String,
     workspace: String,
     created_at: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deny_only: bool,
 }
 
 // A command and cwd are the only effects represented by this protocol.
@@ -296,7 +299,7 @@ pub(crate) fn permissions(
 ) -> Result<Vec<Permission>> {
     let mut statement = db.prepare(&format!("SELECT a.id,g.generation,s.id,pr.id,pr.revision,
         s.provider,g.role,pr.tool_name,pr.input_json,pr.input_digest,pr.cwd,pr.created_at,g.id,
-        json_extract(w.policy_json,'$.workspace_mode'),w.path=p.repository_path
+        json_extract(w.policy_json,'$.workspace_mode')='main_checkout'
         FROM tasks t JOIN projects p ON p.id=t.project_id JOIN attempts a ON a.task_id=t.id
         JOIN workspaces w ON w.attempt_id=a.id AND w.repository_identity=p.repository_identity
         JOIN role_generations g ON g.attempt_id=a.id JOIN sessions s ON s.role_generation_id=g.id
@@ -312,6 +315,10 @@ pub(crate) fn permissions(
               AND profile.authority='workspace_write'))
             OR (g.provider='claude' AND pr.tool_name='Bash'))
           AND w.state='ready' AND w.path=pr.cwd AND pr.cwd!='' AND pr.native_session_id=s.native_session_id
+          AND (json_extract(w.policy_json,'$.workspace_mode')='isolated_worktree'
+            OR (json_extract(w.policy_json,'$.workspace_mode')='main_checkout'
+              AND json_extract(w.policy_json,'$.workspace_ownership')='borrowed_checkout'
+              AND w.path=p.repository_path))
           AND pr.policy_fingerprint=s.capability_key AND pr.service_boot_id=?3 AND pr.connection_nonce!=''
           AND pr.delivery_state='not_reserved' AND julianday(pr.deadline_at)>julianday('now')
           AND pr.requested_access_json IS NULL
@@ -334,7 +341,10 @@ pub(crate) fn permissions(
             request_boot: boot.into(),
             revision: row.get(4)?,
         };
-        if !live_session(db, live, &target.session, &row.get::<_, String>(12)?)? {
+        let original_folder: bool = row.get(13)?;
+        if !live_session(db, live, &target.session, &row.get::<_, String>(12)?)?
+            || (!original_folder && !store::session_workspace_supported(db, &target.session)?)
+        {
             continue;
         }
         let provider: String = row.get(5)?;
@@ -356,20 +366,19 @@ pub(crate) fn permissions(
             id(&role) && id(&target.attempt) && id(&target.request) && id(&target.session),
             Failure::Blocked
         );
-        let mode = row.get::<_, Option<String>>(13)?;
-        let original = row.get::<_, bool>(14)?;
-        let workspace = match (mode.as_deref(), original) {
-            (Some("main_checkout"), true) => "Original folder (.)",
-            (Some("isolated_worktree"), false) => "Separate copy (.)",
-            _ => continue,
-        };
         permissions.push(Permission {
             target,
             provider,
             role,
             command,
-            workspace: workspace.into(),
+            workspace: if original_folder {
+                "Original folder (.)"
+            } else {
+                "Separate copy (.)"
+            }
+            .into(),
             created_at: millis(&row.get::<_, String>(11)?)?,
+            deny_only: original_folder,
         });
     }
     Ok(permissions)

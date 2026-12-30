@@ -1,7 +1,6 @@
 use super::{
-    probe_refused, resume_failure_has_current_replacement_authority, start, target_admission,
-    task_access, task_execution_retirement_problem, task_family, task_workspace_mode,
-    SINGLE_AGENT_SLOT,
+    attempt_checkout_problem, probe_refused, start, target_admission, task_access,
+    task_execution_retirement_problem, uses_original_folder, SINGLE_AGENT_SLOT,
 };
 use crate::store::Store;
 use anyhow::Result;
@@ -160,6 +159,7 @@ pub(crate) fn restart_hold_continue_allowed(
     if attention != "restart_parked"
         || attempt_status != "restart_parked"
         || rework.is_some()
+        || uses_original_folder(connection, task_id)?
         || !ordinary_control_allowed(
             lifecycle,
             "paused",
@@ -237,7 +237,8 @@ pub(crate) fn task_pause_control_matches(
                     SELECT 1 FROM controls WHERE attempt_id=a.id AND kind='continue' AND state='requested'))))))",
         params![attempt,action], |row| row.get(0),
     )?;
-    Ok(eligible)
+    Ok(eligible
+        && (action == "pause_now" || attempt_checkout_problem(connection, attempt)?.is_none()))
 }
 
 pub(super) fn prepared_single_agent_continue_allowed(
@@ -245,7 +246,9 @@ pub(super) fn prepared_single_agent_continue_allowed(
     task_id: &str,
     attempt_id: &str,
 ) -> Result<bool> {
-    if task_execution_retirement_problem(connection, task_id)?.is_some() {
+    if task_execution_retirement_problem(connection, task_id)?.is_some()
+        || uses_original_folder(connection, task_id)?
+    {
         return Ok(false);
     }
     let definition = connection.query_row("SELECT definition_id FROM workflow_run_bindings WHERE attempt_id=?1 AND family='single_agent'",[attempt_id],|row|row.get::<_,String>(0)).optional()?;
@@ -323,7 +326,8 @@ pub(crate) fn ordinary_control_policy(
         || lifecycle == "ending"
         || (lifecycle == "ready"
             && (task_access::has_grant(connection, task_id)?
-                || start::pending(connection, task_id)?))
+                || start::pending(connection, task_id)?
+                || uses_original_folder(connection, task_id)?))
     {
         return Ok(Vec::new());
     }
@@ -433,15 +437,6 @@ pub(crate) fn ordinary_control_policy(
                 }
             }
         }
-        if attention == "resume_failed"
-            && lifecycle == "in_progress"
-            && task_family(connection, task_id)? == crate::domain::WorkflowFamily::Trip
-            && task_workspace_mode(connection, task_id)?
-                == crate::domain::WorkspaceMode::MainCheckout
-            && resume_failure_has_current_replacement_authority(connection, task_id, attempt_id)?
-        {
-            controls.push("continue".to_owned());
-        }
         if crate::store::failure_stop_fence(connection, attempt_id)? == Some(false) {
             controls.retain(|control| !matches!(control.as_str(), "continue" | "run_next"));
         }
@@ -470,11 +465,13 @@ pub(crate) fn ordinary_control_policy(
             controls.retain(|control| control != "retry");
         }
     }
-    if task_execution_retirement_problem(connection, task_id)?.is_some() {
+    if task_execution_retirement_problem(connection, task_id)?.is_some()
+        || uses_original_folder(connection, task_id)?
+    {
         controls.retain(|control| {
             matches!(
                 control.as_str(),
-                "cancel" | "pause_now" | "pause_after_role"
+                "cancel" | "pause_now" | "pause_after_role" | "stop_manager"
             )
         });
     }

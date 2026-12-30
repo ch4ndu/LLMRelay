@@ -597,10 +597,19 @@ class MobileStateTest {
     @Test
     fun confirmationBindsBothTheToolAndDisplayedContext() {
         val tool = Tool(manager.attempt, 2, manager.session, RequestId("r"), "boot", 1)
-        fun view(target: Tool = tool, command: String = "check", workspace: String = "Original checkout · .") = snapshot.copy(
-            detail = detail.copy(permissions = listOf(Permission(target, "provider", "worker", command, workspace, 100))),
+        fun view(
+            target: Tool = tool,
+            command: String = "check",
+            workspace: String = "Original checkout · .",
+            denyOnly: Boolean = false,
+        ) = snapshot.copy(
+            detail = detail.copy(
+                permissions = listOf(Permission(target, "provider", "worker", command, workspace, 100, denyOnly)),
+            ),
         )
         val original = view()
+        val restricted = view(denyOnly = true)
+        val restrictedPermission = checkNotNull(restricted.detail).permissions.single()
         for (decision in Decision.entries) {
             val permission = checkNotNull(original.detail).permissions.single()
             val review = Review(1, original, Kind.DECIDE, permission = permission, decision = decision)
@@ -617,6 +626,22 @@ class MobileStateTest {
             assertIs<Change.Decide>(second.revalidate(separate))
             assertNull(second.revalidate(original))
             assertNull(review.revalidate(snapshot))
+            assertNull(review.revalidate(restricted))
+            val denial = Review(1, restricted, Kind.DECIDE, permission = restrictedPermission, decision = decision)
+            assertEquals(decision == Decision.DENY, denial.revalidate(restricted) != null)
+            assertNull(denial.revalidate(original))
         }
+        var live = restricted
+        val editor = TaskActionState(1, { live }, { true }) { _, _ -> error("Unsupported decision") }
+        editor.accept(editor.view, restricted, TaskIntent.Decide(restrictedPermission, Decision.ALLOW_ONCE))
+        assertNull(editor.view.confirming)
+        val forged = checkNotNull(original.detail).permissions.single()
+        editor.accept(editor.view, restricted, TaskIntent.Decide(forged, Decision.ALLOW_ONCE))
+        assertNull(editor.view.confirming)
+        editor.accept(editor.view, restricted, TaskIntent.Decide(restrictedPermission, Decision.DENY))
+        assertEquals(Decision.DENY, editor.view.confirming?.decision)
+        live = original
+        editor.accept(editor.view, restricted, TaskIntent.Confirm)
+        assertTrue(editor.view.expired)
     }
 }

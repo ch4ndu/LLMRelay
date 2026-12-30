@@ -162,6 +162,15 @@ impl InspectedRole {
         if row.issue.is_some() {
             return row;
         }
+        if provider == Provider::Codex {
+            if let Some(reason) = codex::task_writer_blocker(
+                profile,
+                crate::domain::ExecutionActor::TripRole(self.role),
+            ) {
+                row.issue = Some(reason.into());
+                return row;
+            }
+        }
         if let Err(error) = providers::require_installed_trip_selection(
             provider,
             version,
