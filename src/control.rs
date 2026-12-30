@@ -3924,8 +3924,41 @@ mod tests {
     #[tokio::test]
     async fn desktop_pause_now_progresses_under_worker_pressure() -> Result<()> {
         use anyhow::ensure;
-        use serde_json::json;
-        use tokio::time::{timeout, Duration, Instant};
+        use serde_json::{json, Value};
+        use tokio::time::{timeout, timeout_at, Duration, Instant};
+
+        fn pause_target<'a>(state: &'a Value, boot: &str) -> Result<(&'a Value, i64)> {
+            ensure!(
+                state["status"] == 200,
+                "preflight status {}",
+                state["status"]
+            );
+            let task = &state["body"]["tasks"][0];
+            let version = task["version"].as_i64().context("task version")?;
+            let decision = &state["body"]["decisions"][0];
+            let controls = &decision["control_policy"]["allowed_controls"];
+            ensure!(
+                state["body"]["incarnation"] == boot
+                    && state["body"]["revision"].is_string()
+                    && task["id"] == "task"
+                    && task["active_attempt"]["id"] == "attempt"
+                    && decision["subject"]["task_id"] == task["id"]
+                    && decision["subject"]["attempt_id"] == "attempt"
+                    && decision["observed_revision"]["task_version"] == version
+                    && controls
+                        .as_array()
+                        .is_some_and(|c| c.contains(&json!("pause_now"))),
+                "preflight did not offer Pause now for the current task"
+            );
+            Ok((task, version))
+        }
+
+        fn report_timing(phase: &str, method: &str, elapsed: Duration, timed_out: bool) {
+            eprintln!(
+                "desktop_timing phase={phase} method={method} elapsed_us={} timed_out={timed_out}",
+                elapsed.as_micros()
+            );
+        }
 
         let wait = Duration::from_secs(5);
         let setup = tokio::task::spawn_blocking(|| {
@@ -3938,6 +3971,23 @@ mod tests {
             timeout(wait, setup).await.context("fixture startup")???;
         let (key, boot) = (app.paths.root_key(), app.service_boot_id());
         let socket = &app.paths.control_socket;
+        let desktop_request = |method: &str, path: &str, body| ControlRequest::Desktop {
+            instance_key: key.clone(),
+            request: DesktopRequest {
+                incarnation: boot.into(),
+                method: method.into(),
+                path: path.into(),
+                body,
+            },
+        };
+        let desktop_reply = |path: &str, response: ControlResponse| -> Result<_> {
+            let reply = response.result;
+            ensure!(
+                reply["instance_key"] == key && reply["incarnation"] == boot,
+                "{path} returned a different service"
+            );
+            Ok(reply)
+        };
         let exchange =
             async |method: &str, path: &str, body, queued: &mut [ControlConnection]| -> Result<_> {
                 let pressure = app.blocking_operations.try_acquire_many(16)?;
@@ -3991,36 +4041,28 @@ mod tests {
                     }
                     Ok::<_, anyhow::Error>(())
                 };
-                let request = ControlRequest::Desktop {
-                    instance_key: key.clone(),
-                    request: DesktopRequest {
-                        incarnation: boot.into(),
-                        method: method.into(),
-                        path: path.into(),
-                        body,
-                    },
-                };
+                let request = desktop_request(method, path, body);
                 let mut pending = std::pin::pin!(client.request(&request));
                 let limit = Duration::from_millis(1_000);
                 let desktop = async {
                     let start = Instant::now();
                     let first = timeout(limit, &mut pending).await;
-                    let timely = first.is_ok() && start.elapsed() <= limit;
-                    (first, timely)
+                    let elapsed = start.elapsed();
+                    let timely = first.is_ok() && elapsed <= limit;
+                    (first, elapsed, timely)
                 };
-                let ((first, timely), observed) = tokio::join!(desktop, timeout(wait, observe));
+                let ((first, elapsed, timely), observed) =
+                    tokio::join!(desktop, timeout(wait, observe));
                 drop(pressure);
+                report_timing("loaded", method, elapsed, first.is_err());
                 // Settle the original frame to expose both waits without resending a mutation.
-                let ControlResponse { result: reply, .. } = match first {
+                let response = match first {
                     Ok(reply) => reply?,
                     Err(_) => timeout(wait, pending)
                         .await
                         .with_context(|| format!("{path} did not settle after timeout"))??,
                 };
-                ensure!(
-                    reply["instance_key"] == key && reply["incarnation"] == boot,
-                    "{path} returned a different service"
-                );
+                let reply = desktop_reply(path, response)?;
                 observed.context("companion reads stalled under pressure")??;
                 for peer in queued {
                     let reader = peer.reader.as_mut().context("queued reader")?;
@@ -4034,6 +4076,22 @@ mod tests {
                 Ok((reply, timely))
             };
         let trial = async {
+            {
+                let deadline = Instant::now() + wait;
+                let connect = ControlConnection::connect_desktop(socket, &key, boot);
+                let mut client = timeout_at(deadline, connect)
+                    .await
+                    .context("initial desktop negotiation")??;
+                let request = desktop_request("GET", "/api/state", json!(null));
+                let start = Instant::now();
+                let first = timeout_at(deadline, client.request(&request)).await;
+                let end = Instant::now();
+                report_timing("initial", "GET", end - start, first.is_err());
+                let response = first.context("initial desktop state")??;
+                ensure!(end <= deadline, "initial state exceeded setup budget");
+                let state = desktop_reply("/api/state", response)?;
+                pause_target(&state, boot)?;
+            }
             let mut watcher =
                 ControlConnection::connect_for_kind(socket, ClientKind::Attachment).await?;
             let attached = watcher
@@ -4060,41 +4118,27 @@ mod tests {
                 writer.write_all(b" ").await?;
             }
             let (state, preflight) = exchange("GET", "/api/state", json!(null), queued).await?;
-            ensure!(
-                state["status"] == 200,
-                "preflight status {}",
-                state["status"]
-            );
-            let task = &state["body"]["tasks"][0];
-            let version = task["version"].as_i64().context("task version")?;
-            let decision = &state["body"]["decisions"][0];
-            let controls = &decision["control_policy"]["allowed_controls"];
-            ensure!(
-                state["body"]["incarnation"] == boot
-                    && state["body"]["revision"].is_string()
-                    && task["id"] == "task"
-                    && task["active_attempt"]["id"] == "attempt"
-                    && decision["subject"]["task_id"] == task["id"]
-                    && decision["subject"]["attempt_id"] == "attempt"
-                    && decision["observed_revision"]["task_version"] == version
-                    && controls
-                        .as_array()
-                        .is_some_and(|c| c.contains(&json!("pause_now"))),
-                "preflight did not offer Pause now for the current task"
-            );
-            // Complete the partial lines on survivors and refill only the two released slots.
+            let (task, version) = pause_target(&state, boot)?;
+            // Reconnecting before all partial lines finish can displace another reader.
             let mut released = 0;
-            for peer in idle {
-                if let Err(error) = peer.request(&ControlRequest::Status).await {
-                    ensure!(peer.is_poisoned(), "idle status refused: {error}");
-                    released += 1;
-                    *peer = ControlConnection::connect(socket).await?;
+            for peer in &mut *idle {
+                match peer.request(&ControlRequest::Status).await {
+                    Ok(status) => ensure!(status.result["instance"]["boot_id"] == boot),
+                    Err(error) => {
+                        ensure!(peer.is_poisoned(), "idle status refused: {error}");
+                        released += 1;
+                    }
                 }
             }
             ensure!(
                 released == 2,
                 "two waiting sockets displaced {released} readers"
             );
+            for peer in idle {
+                if peer.is_poisoned() {
+                    *peer = ControlConnection::connect(socket).await?;
+                }
+            }
             let operation = uuid::Uuid::new_v4().to_string();
             let command = json!({"kind":"control","action":"pause_now","payload":{},
                 "task_id":task["id"],"expected_version":version,"operation_id":operation});
