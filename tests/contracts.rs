@@ -61340,7 +61340,7 @@ const STATE_PROJECTED_TABLES: [&str; 122] = [
 ];
 
 // No per-row cursor trigger. Some commands explicitly advance the revision instead.
-const STATE_UNPROJECTED_TABLES: [&str; 30] = [
+const STATE_UNPROJECTED_TABLES: [&str; 31] = [
     "chat_members",
     "chat_output",
     "check_processes",
@@ -61373,6 +61373,8 @@ const STATE_UNPROJECTED_TABLES: [&str; 30] = [
     // updates remaining_count in the same transaction.
     "workspace_cleanup",
     "reviews",
+    // First install captures this evidence once, then seals it against every write.
+    "target_inherited_reviews",
     // Result and publication transactions advance the cursor. Documents are read separately.
     "task_report_documents",
     "trip_apply_journal",
@@ -61483,6 +61485,48 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
         tables, classified,
         "every table must be classified for the state cursor"
     );
+
+    let before = committed_state_revision(&connection);
+    let insert_inherited = "INSERT INTO target_inherited_reviews(id) VALUES('sealed-review')";
+    let assert_sealed = |statement: &str| {
+        let refused = connection.execute(statement, []).unwrap_err().to_string();
+        assert_eq!(
+            refused, "Inherited review evidence is sealed.",
+            "{statement}"
+        );
+        assert_eq!(committed_state_revision(&connection), before, "{statement}");
+    };
+    assert_sealed(insert_inherited);
+    // UPDATE and DELETE seals fire only on an existing row.
+    connection
+        .execute_batch("DROP TRIGGER target_inherited_reviews_insert;")
+        .unwrap();
+    assert_eq!(connection.execute(insert_inherited, []).unwrap(), 1);
+    assert_eq!(committed_state_revision(&connection), before);
+    for statement in [
+        "UPDATE target_inherited_reviews SET id='changed-review' WHERE id='sealed-review'",
+        "DELETE FROM target_inherited_reviews WHERE id='sealed-review'",
+    ] {
+        assert_sealed(statement);
+        fixture.assert_scalar(
+            "SELECT group_concat(id) FROM target_inherited_reviews",
+            "sealed-review".to_string(),
+        );
+    }
+    connection
+        .execute_batch(
+            "DROP TRIGGER target_inherited_reviews_update;
+             DROP TRIGGER target_inherited_reviews_delete;",
+        )
+        .unwrap();
+    let removed = connection
+        .execute(
+            "DELETE FROM target_inherited_reviews WHERE id='sealed-review'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(committed_state_revision(&connection), before);
 
     // Placeholder rows must reach every column, so row-validity constraints are
     // relaxed on this connection only.
