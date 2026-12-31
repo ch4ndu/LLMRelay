@@ -1,4 +1,5 @@
 use super::{RoleResultReport, Store};
+use crate::domain::{ChatPlanReport, ChatPlanReportPin};
 use crate::workspace;
 use anyhow::{ensure, Context, Result};
 use nix::dir::Dir;
@@ -760,6 +761,74 @@ fn document(
     Ok(())
 }
 
+pub(crate) enum SavedReference {
+    Current(Box<ChatPlanReport>),
+    Changed,
+    Superseded,
+    Unavailable,
+}
+
+/// Resolves only the exact pinned document, never a replacement for it.
+pub(crate) fn saved_reference(
+    db: &Connection,
+    project: &str,
+    pin: &ChatPlanReportPin,
+) -> Result<SavedReference> {
+    if !project_task(db, project, &pin.task_id)? {
+        return Ok(SavedReference::Unavailable);
+    }
+    let mut reply = json!({});
+    document(
+        db,
+        &pin.task_id,
+        &pin.attempt_id,
+        &pin.document_id,
+        &pin.sha256,
+        &mut reply,
+    )?;
+    match reply["unavailable"].as_str() {
+        Some("stale") => return Ok(SavedReference::Changed),
+        Some(_) => return Ok(SavedReference::Unavailable),
+        None => {}
+    }
+    let info = &reply["document"];
+    if info["result_id"] != pin.result_id {
+        return Ok(SavedReference::Unavailable);
+    }
+    if info["superseded"] != false {
+        return Ok(SavedReference::Superseded);
+    }
+    if pin.revision.is_empty() || info["revision"] != pin.revision {
+        return Ok(SavedReference::Changed);
+    }
+    let Some(format) = info["format"].as_str() else {
+        return Ok(SavedReference::Unavailable);
+    };
+    let text = |key: &str| {
+        info[key]
+            .as_str()
+            .map(str::to_owned)
+            .context("Missing report")
+    };
+    Ok(SavedReference::Current(Box::new(ChatPlanReport {
+        pin: pin.clone(),
+        name: text("name")?,
+        format: format.to_owned(),
+        role: text("role")?,
+        provider: text("provider")?,
+        created_at: text("created_at")?,
+    })))
+}
+
+fn project_task(db: &Connection, project: &str, task: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id
+         WHERE t.id=?1 AND p.id=?2 AND p.internal_purpose IS NULL)",
+        params![task, project],
+        |r| r.get(0),
+    )?)
+}
+
 fn normalize(destination: &str, root: &Path) -> Option<String> {
     if destination.len() > 8192 || destination.chars().any(char::is_control) {
         return None;
@@ -1009,12 +1078,7 @@ pub fn read(store: &Store, request: Request) -> Result<Value> {
             .collect(),
     );
     ensure!(
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id
-        WHERE t.id=?1 AND p.id=?2 AND p.internal_purpose IS NULL)",
-            params![task, project],
-            |r| r.get::<_, bool>(0)
-        )?,
+        project_task(&db, project, task)?,
         "Refresh the task and select its project."
     );
     match &request {

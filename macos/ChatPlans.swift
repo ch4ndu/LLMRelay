@@ -41,6 +41,11 @@ struct LinkedIdeaReview: View {
                 let plan = check.status["review"]["plan"]
                 let suggestion = plan.row("items", source["item_id"].text)
                 Text(verbatim: "Approved suggestion · " + suggestion.draftTitle + ". Later edits have their own version.")
+                let brief = plan.planBrief(suggestion)
+                if !brief.isNull {
+                    Text(verbatim: "Reviewed inputs · " + plan["handoff"]["source"].planSourceLabel + " · " + brief.planInputCount +
+                        ". Open the original Chat plan to review them.").textSelection(.enabled)
+                }
                 if row["blocked"].flag {
                     Text(verbatim: check.status.holdMessage(row)).foregroundColor(studio.colors.warning)
                 } else if row["prerequisite"]["task_id"].present {
@@ -179,12 +184,11 @@ extension J {
     }
 
     var selectedPlanItems: [J] { self["items"].items.filter { $0["selected"].flag } }
-    var planDescription: String { self["scope"].text + "\n\nExclusions\n" + self["exclusions"].text }
 
     func planIssue(thread: J) -> String? {
         let prior = self["expected_head"], requests = self["requests"].items, items = self["items"].items
         let version = prior["version"].number ?? 0
-        guard fields.count == 5, fields["expected_head"] != nil, prior.isNull || prior.validPlanHead,
+        guard fields.count == (hasPlanInputs ? 6 : 5), fields["expected_head"] != nil, prior.isNull || prior.validPlanHead,
               version < Int64.max, (self["project_version"].number ?? 0) > 0, self["repository_digest"].validWorkspaceKey
         else { return "Refresh the project and plan version." }
         guard (1...32).contains(requests.count), (1...32).contains(items.count) else {
@@ -204,8 +208,10 @@ extension J {
             else { return "Assign each request once and give every group at least one request." }
             guard item.has("title", "rationale", "scope", "exclusions", "finish_line"),
                   item.draftTitle == item["title"].text, item.draftTitle.unicodeScalars.count <= 200,
-                  J.validDraftContent(description: item.planDescription, criteria: [item["finish_line"].text]) else {
-                return "Complete each group. Trim titles to 200 characters, scope and exclusions to 16 KB together, and finish line to 2,000 bytes."
+                  J.validDraftContent(description: planDescription(for: item), criteria: [item["finish_line"].text]) else {
+                return hasPlanInputs
+                    ? "Complete each group. Trim titles to 200 characters, the scope, exclusions, requests and brief to 16 KB together, and finish line to 2,000 bytes."
+                    : "Complete each group. Trim titles to 200 characters, scope and exclusions to 16 KB together, and finish line to 2,000 bytes."
             }
             var next = item["prerequisite_id"], chain: Set<String> = [item.id]
             while !next.isNull {
@@ -218,12 +224,7 @@ extension J {
         }
         guard remaining.isEmpty else { return "Choose a group for every request." }
         guard !selectedPlanItems.isEmpty else { return "Select at least one draft." }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        let payload: [J] = [thread, .int(version + 1), self]
-        guard let data = try? encoder.encode(payload), data.count <= 65536
-        else { return "Keep the complete plan within 64 KB." }
-        return nil
+        return planInputsIssue ?? planSizeIssue(thread: thread)
     }
 
     func planItem(_ id: J) -> J { self["items"].items.first { $0["item_id"] == id } ?? .null }
@@ -279,6 +280,7 @@ extension J {
             if command["kind"] == "delete_idea" { return true }
             let entries = command["ideas"].items
             return entries.count == 1 && entries[0]["project_id"] == thread["project_id"] && entries[0]["expected_version"] != 0
+        case "inputs": return lookup.fields.count == 2 && lookup["request"].validPlanInputRequest
         default: return false
         }
     }
@@ -357,21 +359,26 @@ extension J {
 
     func matchesPlanRead(_ query: J) -> Bool {
         let lookup = query["lookup"], project = self["project"], head = self["head"], review = self["review"]
-        guard query.validPlanQuery, fields.count == 6, self["thread"] == query["thread"], project.fields.count == 4,
+        let inputs = fields["inputs"], context = fields["context"]
+        guard query.validPlanQuery, fields.count == 6 + (inputs == nil ? 0 : 1) + (context == nil ? 0 : 1),
+              (inputs != nil) == (lookup["kind"] == "inputs"), self["thread"] == query["thread"], project.fields.count == 4,
               (project["project_version"].number ?? 0) > 0, project["repository_digest"].validWorkspaceKey,
               case .bool = project["eligible"], case .bool = project["recording_available"],
               !project["eligible"].flag || project["recording_available"].flag,
               fields["head"] != nil, head.isNull ? project["recording_available"].flag : head.validPlanHead,
               fields["review"] != nil, let receipt = fields["receipt"], case .array(let rows) = self["items"],
               rows.count <= 32 else { return false }
+        if let inputs {
+            return review.isNull && receipt.isNull && rows.isEmpty && context == nil && inputs.matchesPlanInputs(lookup["request"])
+        }
         if lookup["kind"] == "operation" {
-            guard review.isNull else { return false }
+            guard review.isNull, context == nil else { return false }
             if receipt.isNull { return rows.isEmpty }
             let request = DesktopRequest(path: "/api/operation", body: ["kind": "workflow", "command": lookup["command"]])
             return !head.isNull && !rows.isEmpty && request.matchesPlanReceipt(receipt)
         }
         guard receipt.isNull else { return false }
-        if review.isNull { return head.isNull && rows.isEmpty && lookup == ["kind": "review"] }
+        if review.isNull { return context == nil && head.isNull && rows.isEmpty && lookup == ["kind": "review"] }
         let plan = review["plan"], saved = review["head"]
         guard let latest = head["version"].number, let version = saved["version"].number,
               saved.validPlanHead, version <= latest, version != latest || saved == head,
@@ -379,7 +386,8 @@ extension J {
               review["saved_at"].present, plan.planIssue(thread: query["thread"]) == nil,
               (plan["expected_head"]["version"].number ?? 0) == version - 1,
               review["creation_id"].isNull || !review["approval_id"].isNull,
-              validPlanRows(rows, version: version, latest: latest) else { return false }
+              validPlanRows(rows, version: version, latest: latest), plan.matchesPlanBriefs(rows, version: version),
+              plan.hasPlanInputs ? context?.matchesPlanContext(plan) == true : context == nil else { return false }
         for (key, time) in [("approval_id", "approved_at"), ("creation_id", "created_at")] {
             guard let id = review.fields[key], let date = review.fields[time],
                   id.isNull ? date.isNull : id.planUUID && date.present else { return false }
@@ -434,7 +442,7 @@ extension J {
                 if idea["version"] == 1 && source["head"] == self["review"]["head"] {
                     let item = self["review"]["plan"].row("items", row["item_id"].text)
                     guard idea["title"].text.utf8.elementsEqual(item.draftTitle.utf8),
-                          idea["description"].text.utf8.elementsEqual(item.planDescription.utf8),
+                          idea["description"].text.utf8.elementsEqual(self["review"]["plan"].planDescription(for: item).utf8),
                           idea["acceptance_criteria"] == [item["finish_line"]], idea["priority"] == 0,
                           idea["selection"].isNull else { return false }
                 }
@@ -509,6 +517,8 @@ private struct ChatPlanSheet: View {
     @State private var failure = ""
     @State private var confirmation = ""
     @State private var leaving = false
+    @State private var inputComparison: PlanInputComparison?
+    @State private var keepingSaved = false
 
     private var thread: J { location.thread }
     private var key: String { location.identity.planKey(thread) }
@@ -521,6 +531,10 @@ private struct ChatPlanSheet: View {
     private var version: Int64 { head["version"].number ?? 0 }
     private var latest: Int64 { status["head"]["version"].number ?? 0 }
     private var projectID: String { thread["project_id"].text }
+    private var inputScope: PlanInputScope {
+        PlanInputScope(identity: location.identity, route: location.route, thread: thread)
+    }
+    private var reportIssue: String? { status.savedReportIssue ?? inputComparison?.reportIssue(in: status) }
     private var here: Bool {
         guard model.planClient?.identity == location.identity, model.preparationRoute == location.route,
               model.visibleProjectID.isEmpty || model.visibleProjectID == projectID else { return false }
@@ -538,7 +552,7 @@ private struct ChatPlanSheet: View {
             HStack {
                 Text(draft.isNull ? "Review plan" : "Plan tasks").font(studio.title)
                 Spacer()
-                Button("Refresh") { confirmation = ""; model.refresh(); retry += 1 }.disabled(model.busy)
+                Button("Refresh") { confirmation = ""; inputComparison = nil; model.refresh(); retry += 1 }.disabled(model.busy)
                 Button("Close") {
                     if draft.isNull { dismiss() } else { leaving = true }
                 }.keyboardShortcut(.cancelAction).disabled(model.busy)
@@ -547,7 +561,7 @@ private struct ChatPlanSheet: View {
                 Text("The workspace or project changed. Return to the original project to continue.")
             } else {
                 Text(verbatim: model.state.row("projects", projectID)["display_name"].text).font(studio.body.weight(.semibold))
-                Text("Only text you enter here is saved. The project plan is separate from Chat and stays after recording deletion. The local human CLI can read it with this reference.")
+                Text("Only the text and inputs you select here are saved. The project plan is separate from Chat and stays after recording deletion. The local human CLI can read it with this reference.")
                 Text(verbatim: thread.planReference).textSelection(.enabled).font(studio.secondary)
                 if model.pending != nil {
                     Text("Delivery unconfirmed. Close this sheet and choose Check request status. Nothing will be resent automatically.")
@@ -564,8 +578,11 @@ private struct ChatPlanSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: studio.gap) {
                         if !draft.isNull {
-                            PlanEditor(draft: Binding(get: { draft }, set: { if here && !model.busy { update($0) } }), status: status)
-                                .disabled(model.busy || model.pending != nil || status.isNull)
+                            let edits = Binding(get: { draft }, set: { if here && !model.busy { update($0) } })
+                            Group {
+                                PlanEditor(draft: edits, status: status)
+                                PlanInputsEditor(model: model, scope: inputScope, draft: edits, status: status)
+                            }.disabled(model.busy || model.pending != nil || status.isNull)
                             save
                         } else if !status.isNull {
                             savedVersion
@@ -600,7 +617,7 @@ private struct ChatPlanSheet: View {
                   location.link.isNull || request.lookup != location.lookup || result.matchesOrigin(location.link)
             else { throw DesktopError.stale }
             if !review.isNull && head != result["review"]["head"] { comparison = review }
-            if !DesktopRequest.samePlan(status, result) { confirmation = "" }
+            if !DesktopRequest.samePlan(status.planDecisionView, result.planDecisionView) { confirmation = "" }
             status = result
             verified = request
         } catch {
@@ -622,19 +639,43 @@ private struct ChatPlanSheet: View {
                        "repository_digest": status["project"]["repository_digest"],
                        "requests": plan.fields["requests"] ?? [], "items": plan.fields["items"] ?? []]
         if review.isNull { next["requests"] = [["id": .string(UUID().uuidString), "text": ""]] }
+        if plan.hasPlanInputs { next["handoff"] = plan.revisedPlanInputs(in: status) }
+        confirmation = ""
         update(next)
     }
 
     @ViewBuilder private var save: some View {
+        let proposed = status.proposedPlan(draft)
+        PlanRetention(plan: proposed, thread: thread)
+        if !status.isNull { omittedBriefs(from: proposed) }
         if draft["expected_head"] != status["head"] || !draft.matches(status["project"], "project_version", "repository_digest") {
             Text("The project or saved plan changed. Copy your edits before discarding them and revising the latest version.")
                 .foregroundColor(studio.colors.warning)
-        } else if let issue = draft.planIssue(thread: thread) ?? status.selectionIssue(draft) {
+        } else if let issue = status.briefIssue(proposed) ?? proposed.planIssue(thread: thread) ?? status.selectionIssue(proposed) {
             Text(verbatim: issue).foregroundColor(studio.colors.warning)
         } else if canWrite {
             Button("Save version") { send("save_chat_plan", title: "Save version") }.desktopAction(.primary)
         } else if !model.busy {
             Text(verbatim: model.chatBlock() ?? "A verified project Chat and current plan are required to save.")
+        }
+    }
+
+    @ViewBuilder private func omittedBriefs(from proposed: J) -> some View {
+        let omitted = draft["handoff"]["briefs"].items.filter { brief in
+            proposed.planBrief(["id": brief["item_id"]]).isNull &&
+                ["constraints", "decisions", "open_questions", "changes", "reports"].contains { !brief[$0].items.isEmpty }
+        }
+        if !omitted.isEmpty {
+            VStack(alignment: .leading, spacing: studio.rowGap) {
+                Text("Briefs not included in Save").font(studio.body.weight(.semibold))
+                Text("Save version leaves out these briefs because their groups are not selected or already have linked drafts. Copy anything you need before you discard your edits.")
+                    .foregroundColor(studio.colors.warning)
+                ForEach(omitted, id: \.["item_id"].text) { brief in
+                    let title = draft.row("items", brief["item_id"].text).draftTitle
+                    Text(verbatim: "Brief · " + (title.isEmpty ? "Untitled group" : title)).font(studio.body.weight(.semibold))
+                    PlanBriefView(brief: brief)
+                }
+            }.textSelection(.enabled).studioCard()
         }
     }
 
@@ -656,8 +697,19 @@ private struct ChatPlanSheet: View {
             decision("Saved", "save_id", "saved_at")
             decision("Approved", "approval_id", "approved_at")
             decision("Drafts recorded", "creation_id", "created_at")
+            if plan.hasPlanInputs {
+                SavedPlanInputs(model: model, scope: inputScope, status: status, enabled: current,
+                                comparison: Binding(get: { inputComparison }, set: { next in
+                                    inputComparison = next
+                                    keepingSaved = false
+                                    if next?.reportIssue(in: status) != nil { confirmation = "" }
+                                }))
+            } else {
+                Text("Text only. This version has no reviewed branch, commit, unfinished changes or reports.")
+            }
             Text("Approval covers these suggestions only. Later edits, execution choices and tasks are separate.")
-            Text("Normal priority · Workflow, team, folder and parallel work stay unset until Run with.")
+            Text("Normal priority · Workflow and team stay unset until Run with.")
+            Text("Starting work is a separate decision. A Separate workspace task uses its starting branch and latest eligible local commit, not automatically this plan’s commit, file versions or diffs. To include unfinished edits, select them later in Workspace setup.")
             ForEach(plan["items"].items, id: \.id) { group in
                 planCard(group)
             }
@@ -698,6 +750,8 @@ private struct ChatPlanSheet: View {
         } else if review["creation_id"].isNull {
             if let issue = status.selectionIssue(plan) {
                 Text(verbatim: issue).foregroundColor(studio.colors.warning)
+            } else if let issue = reportIssue {
+                Text(verbatim: issue).foregroundColor(studio.colors.warning)
             } else if confirmation == kind {
                 Text(verbatim: "\(title) · Version \(version) · " + head["digest"].text).textSelection(.enabled)
                 if approving {
@@ -712,24 +766,48 @@ private struct ChatPlanSheet: View {
                             (row["blocked"].flag ? " · Held for prerequisite" : ""))
                     }
                 }
+                if plan.hasPlanInputs { savedInputChoice }
                 HStack {
                     Button("Cancel") { confirmation = "" }
                     Button(approving ? "Confirm approval" : "Confirm creation") {
                         send(kind, title: title, displayed: displayed)
-                    }.desktopAction(.primary)
+                    }.desktopAction(.primary).disabled(plan.hasPlanInputs && !keepingSaved)
                 }
             } else {
                 Button(title + "…") {
                     guard canWrite, DesktopRequest.samePlan(displayed, status) else { return }
+                    keepingSaved = false
                     confirmation = kind
                 }.desktopAction(.primary)
             }
         }
     }
 
+    private var comparisonSummary: String {
+        guard let inputComparison, inputComparison.applies(to: status) else { return "Not compared with the current source." }
+        return inputComparison.summary(for: plan)
+    }
+
+    @ViewBuilder private var savedInputChoice: some View {
+        Text(verbatim: "Saved inputs · " + plan["handoff"]["source"].planSourceLabel).textSelection(.enabled)
+        ForEach(plan.selectedPlanItems, id: \.id) { item in
+            ForEach(plan.planInputLines(item), id: \.self) { Text(verbatim: item.draftTitle + " · " + $0) }
+        }
+        Text(verbatim: comparisonSummary)
+        if status["context"]["recording"] == "newer_output" {
+            Text("The Chat has newer output. It is not part of this version.").foregroundColor(studio.colors.warning)
+        }
+        Text("New Ideas receive the brief text. Diffs and report references stay with this saved plan. No files transfer to a task.")
+        Toggle("Use saved version \(version) without newer changes", isOn: $keepingSaved)
+        Button("Revise plan instead") { revise() }
+    }
+
     private func send(_ kind: String, title: String, displayed: J? = nil) {
         let saving = kind == "save_chat_plan"
-        guard canWrite, saving ? !draft.isNull : (draft.isNull && confirmation == kind) else { return }
+        let edits = draft, proposed = status.proposedPlan(edits)
+        guard canWrite, saving ? !draft.isNull && status.briefIssue(proposed) == nil :
+                (draft.isNull && confirmation == kind && reportIssue == nil && (keepingSaved || !plan.hasPlanInputs))
+        else { return }
         if !saving {
             verified = nil
             guard let displayed, DesktopRequest.samePlan(displayed, status) else {
@@ -739,13 +817,16 @@ private struct ChatPlanSheet: View {
             }
         }
         var command: J = ["kind": .string(kind), "operation_id": .string(UUID().uuidString), "thread": thread]
-        command[saving ? "plan" : "head"] = saving ? draft : head
-        let detail = saving ? "Save the supplied requests and groups for review." : "Version \(version) · " + head["digest"].text
+        command[saving ? "plan" : "head"] = saving ? proposed : head
+        var detail = saving ? "Save the supplied requests and groups for review." : "Version \(version) · " + head["digest"].text
+        if !saving && plan.hasPlanInputs {
+            detail += "\nYou kept the saved inputs. " + comparisonSummary
+        }
         confirmation = ""
         model.submitPlan(command, reviewedStatus: displayed, title: title,
                          detail: detail, origin: model.binding) { result in
             guard here, result["thread"] == thread else { return }
-            if saving && DesktopRequest.samePlan(draft, command["plan"]) { update(.null) }
+            if saving && DesktopRequest.samePlan(draft, edits) && proposed.matchesSavedEdits(edits) { update(.null) }
             if !review.isNull && head != result["review"]["head"] { comparison = review }
             status = result
             lookup = ["kind": "review", "version": result["review"]["head"]["version"]]
@@ -790,6 +871,10 @@ private struct ChatPlanSheet: View {
             Text(verbatim: "Scope · " + group["scope"].text)
             Text(verbatim: "Exclusions · " + group["exclusions"].text)
             Text(verbatim: "Finish line · " + group["finish_line"].text)
+            let brief = plan.planBrief(group)
+            if !brief.isNull {
+                StudioDisclosure("Reviewed brief · " + brief.planInputCount) { PlanBriefView(brief: brief) }
+            }
             let required = plan.row("items", group["prerequisite_id"].text)
             Text(verbatim: required.isNull ? "No prerequisite" : "Requires · " + required.draftTitle)
             Text(verbatim: "Group · " + group.id).font(studio.secondary).foregroundColor(studio.muted)
@@ -899,7 +984,7 @@ private struct PlanEditor: View {
                     draft["items"] = .array(groups + [group])
                 }.disabled(groups.count >= 32)
             }
-            Text("Only title, scope, exclusions and finish line enter new Ideas. Choose workflow, team, folder and parallel work later in Run with.")
+            Text("New Ideas receive the title, scope, exclusions, finish line and any reviewed brief, including its requests. Diffs and reports stay with this plan. Choose workflow and team later in Run with. Select any unfinished edits for the task separately in Workspace setup.")
                 .font(studio.secondary)
             ForEach(groups, id: \.id) { group in
                 groupEntry(group)
@@ -940,13 +1025,7 @@ private struct PlanEditor: View {
                 Text("\(item["request_ids"].items.count) requests")
                 Spacer()
                 if published.row("items", item.id).isNull {
-                    Button("Remove group") {
-                        draft["items"] = .array(groups.filter { $0.id != item.id }.map { group in
-                            var next = group
-                            if group["prerequisite_id"] == item["id"] { next["prerequisite_id"] = .null }
-                            return next
-                        })
-                    }
+                    Button("Remove group") { draft.removePlanGroup(item) }
                 }
             }
             TextField("Title", text: text("items", item.id, "title"))

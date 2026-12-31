@@ -18,7 +18,7 @@ fn commit_setup(source: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn confirm_watch_ownership(store: &Store, role: &str) -> Result<()> {
+fn confirm_watch_ownership(store: &Store, role: &str, worktree: &std::path::Path) -> Result<()> {
     use crate::domain::{AttachmentBinding, ProcessIdentity};
     let binding = AttachmentBinding {
         session_id: "watch".into(),
@@ -32,6 +32,7 @@ fn confirm_watch_ownership(store: &Store, role: &str) -> Result<()> {
         },
     };
     let process = serde_json::to_string(&binding.process)?;
+    let launch = serde_json::json!({"cwd": worktree.to_str()}).to_string();
     store.lock()?.execute(
         "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
          VALUES('generation','attempt',?1,'codex',1,1,'running','fixture','now','now')",
@@ -39,8 +40,8 @@ fn confirm_watch_ownership(store: &Store, role: &str) -> Result<()> {
     )?;
     store.lock()?.execute(
         "INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at,process_identity_json)
-         VALUES('watch','generation','codex','running','{}','fixture','epoch','now','now',?1)",
-        [&process],
+         VALUES('watch','generation','codex','running',?2,'fixture','epoch','now','now',?1)",
+        [&process, &launch],
     )?;
     store.acquire_input_lease(
         "watch",
@@ -412,12 +413,19 @@ fn workspace_setup_reviews_exact_inputs_and_blocks_private_snapshot_bytes() -> R
     setup::prepare(&store, "attempt")?;
     assert_eq!(fs::read(worktree.join("setup.local"))?, fs::read(&local)?);
     assert!(!worktree.join("global.local").exists());
+    // Match the scheduler, which publishes the worktree before any session starts.
+    let published = store.lock()?.execute(
+        "UPDATE workspaces SET state='ready',updated_at='now'
+         WHERE id='workspace' AND attempt_id='attempt' AND path=?1 AND state='reserved'",
+        [worktree.to_str()],
+    )?;
+    assert_eq!(published, 1);
     store.lock()?.execute_batch(
         "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
          SELECT 'watch-other',project_id,'Other','in_progress','now','now' FROM tasks WHERE id='task';",
     )?;
-    confirm_watch_ownership(&store, "manager")?;
-    confirm_watch_ownership(&store, "single_agent")?;
+    confirm_watch_ownership(&store, "manager", &worktree)?;
+    confirm_watch_ownership(&store, "single_agent", &worktree)?;
     store
         .lock()?
         .execute("DELETE FROM tasks WHERE id='watch-other'", [])?;

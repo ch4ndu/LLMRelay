@@ -11,6 +11,9 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+mod inputs;
+pub(super) use inputs::verify_save;
+
 pub(crate) const MAX_PLAN_BYTES: usize = 64 * 1024;
 const STALE: &str = "The plan changed. Refresh and review the saved version.";
 const HOLD: &str =
@@ -76,8 +79,32 @@ pub(crate) fn validate(command: &WorkflowCommand) -> Result<()> {
     }
 }
 
-fn description(item: &ChatPlanItem) -> String {
-    format!("{}\n\nExclusions\n{}", item.scope, item.exclusions)
+fn description(plan: &ChatPlanInput, item: &ChatPlanItem) -> String {
+    let mut text = format!("{}\n\nExclusions\n{}", item.scope, item.exclusions);
+    let Some(brief) = inputs::brief(plan, &item.id) else {
+        return text;
+    };
+    let requirements: Vec<_> = item
+        .request_ids
+        .iter()
+        .filter_map(|id| plan.requests.iter().find(|request| request.id == *id))
+        .map(|request| request.text.clone())
+        .collect();
+    for (heading, entries) in [
+        ("Requirements", &requirements),
+        ("Constraints", &brief.constraints),
+        ("Decisions", &brief.decisions),
+        ("Open questions", &brief.open_questions),
+    ] {
+        text.push_str(&format!("\n\n{heading}"));
+        if entries.is_empty() {
+            text.push_str("\nNone");
+        }
+        for entry in entries {
+            text.push_str(&format!("\n- {entry}"));
+        }
+    }
+    text
 }
 
 fn proposed_version(plan: &ChatPlanInput) -> Result<i64> {
@@ -96,11 +123,15 @@ fn validate_plan(thread: &ChatPlanThread, plan: &ChatPlanInput) -> Result<()> {
         plan.project_version > 0 && valid_digest(&plan.repository_digest),
         "Refresh the project."
     );
+    let size = serde_json::to_vec(&(thread, proposed_version(plan)?, plan))?.len();
+    ensure!(
+        plan.handoff.is_none() || size <= MAX_PLAN_BYTES,
+        "This plan uses {size} of {MAX_PLAN_BYTES} bytes. Remove a change or shorten a brief."
+    );
     ensure!(
         (1..=32).contains(&plan.requests.len())
             && (1..=32).contains(&plan.items.len())
-            && serde_json::to_vec(&(thread, proposed_version(plan)?, plan))?.len()
-                <= MAX_PLAN_BYTES,
+            && size <= MAX_PLAN_BYTES,
         "Use 1 to 32 requests and groups. Keep the plan within 64 KiB."
     );
     let mut ids = HashSet::new();
@@ -136,7 +167,7 @@ fn validate_plan(thread: &ChatPlanThread, plan: &ChatPlanInput) -> Result<()> {
         );
         let criteria = std::slice::from_ref(&item.finish_line);
         super::validate_task(&item.title, criteria)?;
-        super::validate_draft_content(&description(item), criteria)?;
+        super::validate_draft_content(&description(plan, item), criteria)?;
         let mut next = item.prerequisite_id.as_ref();
         let mut visited = HashSet::from([&item.id]);
         while let Some(id) = next {
@@ -155,7 +186,7 @@ fn validate_plan(thread: &ChatPlanThread, plan: &ChatPlanInput) -> Result<()> {
         plan.items.iter().any(|item| item.selected),
         "Select at least one draft."
     );
-    Ok(())
+    inputs::validate(plan)
 }
 
 pub(super) fn verified_folders(
@@ -434,14 +465,13 @@ fn alias(db: &Connection, command: &WorkflowCommand, id: &str) -> Result<Decisio
     Ok(Decision::Alias(saved))
 }
 
-fn require_current(project: &Project, plan: &ChatPlanInput) -> Result<()> {
+fn require_current(project: &Project, version: i64, repository_digest: &str) -> Result<()> {
     ensure!(
         project.eligible,
         "Choose a verified open or closed project Chat."
     );
     ensure!(
-        plan.project_version == project.project_version
-            && plan.repository_digest == project.repository_digest,
+        version == project.project_version && repository_digest == project.repository_digest,
         "The project changed. Refresh it and save a new plan version."
     );
     Ok(())
@@ -451,6 +481,7 @@ pub(super) fn apply(
     tx: &Transaction<'_>,
     command: &WorkflowCommand,
     verified: &[crate::chat::Folder],
+    checked_inputs: Option<&inputs::Scope>,
     now: &str,
 ) -> Result<Decision> {
     let thread = command
@@ -470,13 +501,22 @@ pub(super) fn apply(
                 return alias(tx, command, &prior.save_id);
             }
             ensure!(plan.expected_head == current, STALE);
-            require_current(&project(tx, thread, verified)?, plan)?;
+            require_current(
+                &project(tx, thread, verified)?,
+                plan.project_version,
+                &plan.repository_digest,
+            )?;
             let links = links(tx, thread)?;
-            if let Some(head) = current {
-                let previous = review(tx, thread, head.version)?;
-                check_revision(plan, &previous.plan, &links)?;
+            let previous = current
+                .map(|head| review(tx, thread, head.version))
+                .transpose()?
+                .map(|saved| saved.plan);
+            if let Some(previous) = &previous {
+                check_revision(plan, previous, &links)?;
             }
             check_selection(plan, &links)?;
+            inputs::check_briefs(plan, previous.as_ref(), &links)?;
+            inputs::recheck_save(tx, thread, plan, verified, checked_inputs)?;
             tx.execute(
                 "INSERT INTO chat_plan_versions(project_id,chat_id,epoch,version,digest,plan_json,save_id,saved_at)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -507,9 +547,14 @@ pub(super) fn apply(
                 return alias(tx, command, id);
             }
             ensure!(current.as_ref() == Some(head), STALE);
-            require_current(&project(tx, thread, verified)?, &saved.plan)?;
+            require_current(
+                &project(tx, thread, verified)?,
+                saved.plan.project_version,
+                &saved.plan.repository_digest,
+            )?;
             let links = links(tx, thread)?;
             check_selection(&saved.plan, &links)?;
+            inputs::check_reports(tx, thread, &saved.plan)?;
             let (state, sql) = if create {
                 ensure!(
                     saved.approval_id.is_some(),
@@ -589,7 +634,7 @@ fn create_drafts(
                 id: id.clone(),
                 expected_version: 0,
                 title: item.title.clone(),
-                description: description(item),
+                description: description(&saved.plan, item),
                 acceptance_criteria: vec![item.finish_line.clone()],
                 priority: 0,
                 project_id: Some(thread.project_id.clone()),
@@ -641,6 +686,18 @@ pub struct ChatPlanStatus {
     review: Option<Review>,
     items: Vec<ItemStatus>,
     pub receipt: Option<OperationResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<inputs::LaterContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inputs: Option<inputs::InputReview>,
+}
+
+fn require_schema(db: &Connection) -> Result<()> {
+    ensure!(
+        chat_plan_extension(db)?,
+        "Chat plans are unavailable in this workspace."
+    );
+    Ok(())
 }
 
 fn item_status(item: &ChatPlanItem, links: &Links) -> ItemStatus {
@@ -722,12 +779,14 @@ fn status(
 ) -> Result<ChatPlanStatus> {
     let thread = &query.thread;
     validate_thread(thread)?;
+    // Git reads finish before this function takes the store lock.
+    let inputs = match &query.lookup {
+        ChatPlanLookup::Inputs { request } => Some(inputs::read(store, thread, request, verified)?),
+        _ => None,
+    };
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    ensure!(
-        chat_plan_extension(&tx)?,
-        "Chat plans are unavailable in this workspace."
-    );
+    require_schema(&tx)?;
     let head = latest(&tx, thread)?;
     let project = project(&tx, thread, verified)?;
     ensure!(
@@ -752,8 +811,13 @@ fn status(
             checked = receipt(&tx, command)?;
             checked.as_ref().map(|_| version)
         }
+        ChatPlanLookup::Inputs { .. } => None,
     };
     let saved = version.map(|v| review(&tx, thread, v)).transpose()?;
+    let context = match &saved {
+        Some(saved) if checked.is_none() => inputs::later_context(&tx, thread, &saved.plan)?,
+        _ => None,
+    };
     let items = saved
         .iter()
         .flat_map(|r| &r.plan.items)
@@ -767,6 +831,8 @@ fn status(
         review: if checked.is_some() { None } else { saved },
         items,
         receipt: checked,
+        context,
+        inputs,
     })
 }
 

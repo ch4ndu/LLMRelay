@@ -156,6 +156,7 @@ result. Use the exact version and digest returned by the host.
 ```bash
 ref=(--project "$project" --chat "$chat" --epoch "$epoch")
 agentpane workflow chat-plan-status "${ref[@]}"
+agentpane workflow chat-plan-status "${ref[@]}" --inputs < inputs.json
 agentpane workflow --operation-id "$save" save-chat-plan "${ref[@]}" < plan.json
 agentpane workflow chat-plan-status "${ref[@]}" --version "$version"
 agentpane workflow --operation-id "$approval" approve-chat-plan "${ref[@]}" --version "$version" --digest "$digest"
@@ -169,6 +170,22 @@ arrays. Each `requests` entry needs a unique UUID `id` and `text`. Each
 `items` entry needs its own UUID `id`, `request_ids`, `title`, `rationale`,
 `scope`, `exclusions`, `finish_line`, a Boolean `selected` and a
 `prerequisite_id` (another group UUID or `null`).
+
+`--inputs` reads only what you select and saves nothing. Supply
+`project_version`, `repository_digest`, `changes` (each with `path` and
+`source`, `index` or `working`) and `reports` (each with `task_id`,
+`attempt_id`, `result_id`, `document_id`, `revision` and `sha256`) within
+32 KiB. Use empty arrays to read just the branch and commit. To compare a
+saved version, leave both arrays empty and set `compare` to its `head`.
+
+To save reviewed inputs, add `handoff` to the plan with `format`
+(`chat_inputs_v1`), the returned `source` and `briefs`. Write one brief
+for each new selected group with `item_id`, `constraints`, `decisions`,
+`open_questions`, `changes` and `reports`. Copy each returned `change` and
+`report` object exactly. Use an empty array for none. Omit `handoff` for a
+text-only plan. Include up to 8 changes and 8 reports. A revision of a plan
+with a `handoff` needs a newly reviewed one. Linked groups keep their
+original brief.
 
 Use `--idea ID` or `--task ID` instead of `--version` to find the original
 decision. To check a lost reply, use `agentpane workflow --operation-id

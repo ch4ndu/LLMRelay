@@ -230,16 +230,33 @@ a backup. A backup can contain saved terminal output.
    the grouping reason, scope, exclusions and finish line. Choose a
    prerequisite if needed and select **Include draft** for each group
    to keep. A new dependent needs its prerequisite selected or linked.
-3. Choose **Save version**. Review the saved suggestions, selected groups,
-   prerequisites and digest. **Approve plan… → Confirm approval** records
-   only your decision. **Create selected drafts… → Confirm creation**
-   adds new Ideas to the project. Skipped groups create nothing.
-4. Open a draft or resume local edits from the plan. In **Tasks → Ideas**,
+3. To save reviewed inputs, choose **Review project source → Use this
+   source**. In each new selected group, add its constraints, decisions
+   and open questions. To add an unfinished change, enter its path,
+   choose **Staged** or **Working file**, then choose **Review change**.
+   Read the full diff before you choose **Include this change**. For a
+   saved report, choose its task, then **Review report version → Include
+   this report**. Nothing is selected for you. Without reviewed inputs,
+   the version saves text only.
+4. Choose **Save version**. If the branch, commit or an included change
+   differs from your review, Save stops. Review that input again. Check
+   the saved suggestions, selected groups, prerequisites and digest.
+   **Compare with current source** checks later changes when you ask. It
+   never changes the saved version.
+5. **Approve plan… → Confirm approval** records only your decision.
+   **Create selected drafts… → Confirm creation** adds new Ideas to the
+   project. For a version with reviewed inputs, first turn on **Use saved
+   version**, or choose **Revise plan instead**. A changed, replaced or
+   unavailable saved report blocks both decisions until you revise.
+   Skipped groups create nothing.
+6. Open a draft or resume local edits from the plan. In **Tasks → Ideas**,
    **Reject draft…** removes the Idea permanently. A later version cannot
    recreate it. Rejecting a prerequisite leaves its dependents on hold.
    You can reject those separately.
    **Revise plan** keeps published groups and request assignments. A new
    approval covers the new suggestions. Existing Ideas keep their own edits.
+   A revision keeps the brief text for new groups. Review the source,
+   changes and reports again.
 
 Unsubmitted plan edits kept for this session are lost when you quit.
 Deleting a recording leaves saved versions, decisions and links in the

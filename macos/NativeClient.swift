@@ -1345,7 +1345,8 @@ struct NativeClient: Sendable {
             guard status.planLinksMatch(snapshot), status["project"]["eligible"].flag,
                   plan.matches(status["project"], "project_version", "repository_digest"),
                   status["head"] == (saving ? plan["expected_head"] : command["head"]),
-                  status.selectionIssue(plan) == nil, saving || (saved.matchesReviewedPlan(status) && review["creation_id"].isNull &&
+                  status.selectionIssue(plan) == nil, saving ? status.briefIssue(plan) == nil : status.savedReportIssue == nil,
+                  saving || (saved.matchesReviewedPlan(status) && review["creation_id"].isNull &&
                     (command["kind"] == "approve_chat_plan") == review["approval_id"].isNull)
             else { throw DesktopError.stale }
         } else if let command = request.ideaCommand {
@@ -1409,6 +1410,13 @@ struct NativeClient: Sendable {
         return try decode(output, for: request)
     }
 
+    private func planRefusal(_ body: J) -> String? {
+        let reason = body["error"].text
+        guard body["error"].present, reason.utf8.count <= 512, reason.rangeOfCharacter(from: .controlCharacters) == nil,
+              !sensitivePermissionText(reason) else { return nil }
+        return reason
+    }
+
     func decode(_ data: Data, for request: DesktopRequest) throws -> J {
         let limit = request.path == BoardBaseline.path ? BoardBaseline.responseLimit : Self.responseLimit
         guard data.count <= limit + (data.last == 10 ? 1 : 0) else { throw DesktopError.tooLarge }
@@ -1459,6 +1467,10 @@ struct NativeClient: Sendable {
                 if status == 404 || !body["protocol_error"].isNull { throw DesktopError.unsupported }
                 if [408, 429, 502, 503, 504].contains(status) { throw DesktopError.unavailable }
                 if (request.path == "/api/ledger/lessons" || request.isRestartRead), status == 409 { throw DesktopError.stale }
+                if request.path == "/api/chat-plan/status", request.body?["lookup"]["kind"] == "inputs",
+                   let reason = planRefusal(body) {
+                    throw DesktopError.chatRefused("Couldn’t read these inputs. \(reason)", terminal: false)
+                }
                 throw DesktopError.refused(terminal: false)
             }
             if request.isRestartResume {
@@ -1509,6 +1521,9 @@ struct NativeClient: Sendable {
                     }
                     throw DesktopError.localCheckRefused("Local check stopped. \(reason) Review AI tools and Project setup.", terminal: terminal)
                 }
+            }
+            if exact, request.planCommand != nil, let reason = planRefusal(body) {
+                throw DesktopError.chatRefused("The service refused this plan change. \(reason)", terminal: terminal)
             }
             throw DesktopError.refused(terminal: terminal)
         }
@@ -8702,10 +8717,12 @@ final class DesktopModel: ObservableObject {
                 detail += "\nSource v\(source["version"].number ?? 0) · " + source["digest"].text
             }
             if command["kind"] == "save_chat_plan" {
+                if command["plan"].hasPlanInputs { detail += "\n" + command["plan"]["handoff"]["source"].planSourceLabel }
                 for group in command["plan"]["items"].items {
                     detail += "\n\n" + group.draftTitle + (group["selected"].flag ? " · Selected" : " · Skipped")
                     for id in group["request_ids"].items { detail += "\n" + command["plan"].row("requests", id.text)["text"].text }
-                    detail += "\n" + group["rationale"].text + "\n" + group.planDescription + "\n" + group["finish_line"].text
+                    detail += "\n" + group["rationale"].text + "\n" + command["plan"].planDescription(for: group) + "\n" + group["finish_line"].text
+                    for input in command["plan"].planInputLines(group) { detail += "\n" + input }
                     if group["prerequisite_id"].present {
                         detail += "\nRequires · " + command["plan"].row("items", group["prerequisite_id"].text).draftTitle
                     }
@@ -9311,7 +9328,7 @@ final class DesktopModel: ObservableObject {
         var note = "Plan v\(version) · \(saved.title) confirmed · \(original)"
         if connected == saved.identity, let command = saved.request?.planCommand, command["kind"] == "save_chat_plan" {
             let key = saved.identity.planKey(command["thread"])
-            if let edits = chatPlanEdits[key], DesktopRequest.samePlan(edits, command["plan"]) { chatPlanEdits[key] = nil }
+            if let edits = chatPlanEdits[key], command["plan"].matchesSavedEdits(edits) { chatPlanEdits[key] = nil }
         }
         if result["entity_kind"] == "task" { note += "\nCreated in Backlog · " + result["entity_id"].text }
         let states = status["items"].items.filter { !$0["link"].isNull }.map { $0["blocked"].flag ? "held" : $0["state"].text }

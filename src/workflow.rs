@@ -18694,6 +18694,12 @@ fn execute_workflow_once(
         }
         _ => Vec::new(),
     };
+    let plan_inputs = match command {
+        WorkflowCommand::SaveChatPlan { thread, plan, .. } => {
+            chat_plans::verify_save(store, thread, plan, &verified)?
+        }
+        _ => None,
+    };
     let local_writer = match command {
         WorkflowCommand::ProbeProfileAdmission {
             project_id,
@@ -19345,7 +19351,7 @@ fn execute_workflow_once(
         WorkflowCommand::SaveChatPlan { .. }
         | WorkflowCommand::ApproveChatPlan { .. }
         | WorkflowCommand::CreateChatDrafts { .. } => {
-            match chat_plans::apply(&transaction, command, &verified, &now)? {
+            match chat_plans::apply(&transaction, command, &verified, plan_inputs.as_ref(), &now)? {
                 chat_plans::Decision::Applied(result) => result,
                 chat_plans::Decision::Alias(result) => {
                     plan_alias = true;

@@ -5,6 +5,8 @@ use crate::domain::{ChatPlanHead, ChatPlanLookup, ChatPlanQuery, ChatPlanThread}
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::Read;
 
+const MAX_INPUT_REQUEST_BYTES: usize = 32 * 1024;
+
 fn read_json_file<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
@@ -68,10 +70,11 @@ pub(super) async fn run_workflow(args: WorkflowArgs) -> Result<()> {
             version,
             idea,
             task,
+            inputs,
         } => {
             let thread = ChatPlanThread::from(reference);
-            let lookup = match (explicit, version, idea, task) {
-                (true, None, None, None) => {
+            let lookup = match (explicit, inputs, version, idea, task) {
+                (true, false, None, None, None) => {
                     let command: WorkflowCommand =
                         plan_input(chat_plans::MAX_PLAN_BYTES + 4096).await?;
                     chat_plans::validate(&command)?;
@@ -84,10 +87,13 @@ pub(super) async fn run_workflow(args: WorkflowArgs) -> Result<()> {
                         command: Box::new(command),
                     }
                 }
-                (false, version, None, None) => ChatPlanLookup::Review { version },
-                (false, None, Some(idea_id), None) => ChatPlanLookup::Idea { idea_id },
-                (false, None, None, Some(task_id)) => ChatPlanLookup::Task { task_id },
-                _ => bail!("Choose one version, idea, task or operation to check."),
+                (false, true, None, None, None) => ChatPlanLookup::Inputs {
+                    request: plan_input(MAX_INPUT_REQUEST_BYTES).await?,
+                },
+                (false, false, version, None, None) => ChatPlanLookup::Review { version },
+                (false, false, None, Some(idea_id), None) => ChatPlanLookup::Idea { idea_id },
+                (false, false, None, None, Some(task_id)) => ChatPlanLookup::Task { task_id },
+                _ => bail!("Choose one version, idea, task, operation or set of inputs to check."),
             };
             let paths = InstancePaths::resolve(args.data_dir)?;
             let request = ControlRequest::ChatPlanStatus {

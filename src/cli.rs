@@ -639,6 +639,7 @@ enum WorkflowCliCommand {
     /// Save a proposed plan from JSON on stdin (64 KiB). Requires --operation-id before this command.
     SaveChatPlan(PlanReference),
     /// Review one plan or source. With --operation-id, check the exact submitted command from stdin.
+    /// With --inputs, read the unfinished changes and saved reports chosen in JSON on stdin (32 KiB).
     ChatPlanStatus {
         #[command(flatten)]
         reference: PlanReference,
@@ -648,6 +649,8 @@ enum WorkflowCliCommand {
         idea: Option<String>,
         #[arg(long)]
         task: Option<String>,
+        #[arg(long, conflicts_with_all = ["version", "idea", "task"])]
+        inputs: bool,
     },
     /// Approve the reviewed version without creating drafts. Requires --operation-id.
     ApproveChatPlan(ReviewedPlan),

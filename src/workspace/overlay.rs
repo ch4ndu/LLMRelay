@@ -1,12 +1,12 @@
 //! A selection names one complete version per path. Only evidence survives preview.
 use super::{
-    read_only_git_command,
-    reservation::{self, bounded_output, digest, Review},
+    checkout_identity, inspect_for_registration, read_only_git_command,
+    reservation::{self, bounded_output, digest, ProjectInputs, Review},
     setup, RepositoryInfo,
 };
 use crate::{
     delivery,
-    domain::{EditSource, WorkspaceEdit},
+    domain::{ChatPlanChange, ChatPlanChangeStatus, ChatPlanContent, EditSource, WorkspaceEdit},
     store::json_hash,
 };
 use anyhow::{ensure, Context, Result};
@@ -21,6 +21,18 @@ use std::{
 
 const LIMIT: usize = 64;
 const CHANGED: &str = "Selected edits changed or are unavailable. Preview workspace setup again.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum Refused {
+    #[error(
+        "This file or its content is ignored, private or a project guide, script or check input."
+    )]
+    Protected,
+    #[error("This version matches the current commit. It has no unfinished change.")]
+    NotUnfinished,
+    #[error("This version is binary or too large to review here. Choose a smaller text change.")]
+    Unreviewable,
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Version {
@@ -87,7 +99,7 @@ impl Input {
     }
 }
 
-pub(super) fn valid(edits: &[WorkspaceEdit]) -> bool {
+pub(crate) fn valid(edits: &[WorkspaceEdit]) -> bool {
     let mut names = BTreeSet::new();
     edits.len() <= LIMIT
         && edits.iter().all(|e| {
@@ -202,6 +214,14 @@ fn working_metadata(repo: &RepositoryInfo, path: &str) -> Result<(Option<String>
     Ok((Some(mode.into()), meta.len(), key))
 }
 
+struct Inspected {
+    version: Version,
+    bytes: Vec<u8>,
+    base_mode: Option<String>,
+    before: Vec<u8>,
+    binary: bool,
+}
+
 fn inspect(
     repo: &RepositoryInfo,
     excluded: &setup::Exclusions,
@@ -210,7 +230,7 @@ fn inspect(
     staged: Option<&str>,
     index: &str,
     requested: Option<EditSource>,
-) -> Result<(Version, Vec<u8>, String)> {
+) -> Result<Inspected> {
     let path = &edit.path;
     let lower = path.to_ascii_lowercase();
     ensure!(
@@ -224,14 +244,14 @@ fn inspect(
                 .iter()
                 .any(|s| p.ends_with(s)))
             && !excluded.paths.iter().any(|p| p.eq_ignore_ascii_case(path)),
-        CHANGED
+        Refused::Protected
     );
     excluded.check(path.as_bytes())?;
     let ignored = reservation::bounded_status(
         read_only_git_command(&repo.root)?.args(["check-ignore", "--no-index", "-q", "--", path]),
         4096,
     )?;
-    ensure!(ignored.status.code() == Some(1), CHANGED);
+    ensure!(ignored.status.code() == Some(1), Refused::Protected);
     let prior = base.map(blob_parts).transpose()?.map(|(mode, _)| mode);
     let (mode, size, identity) = match edit.source {
         EditSource::Index => {
@@ -240,7 +260,7 @@ fn inspect(
                     let (mode, oid) = blob_parts(entry)?;
                     let raw = git(repo, &["cat-file", "-s", oid])?;
                     let size = std::str::from_utf8(&raw)?.trim().parse::<u64>()?;
-                    ensure!(size <= crate::snapshot::FILE_LIMIT, CHANGED);
+                    ensure!(size <= crate::snapshot::FILE_LIMIT, Refused::Unreviewable);
                     (Some(mode.to_owned()), size)
                 }
                 None => (None, 0),
@@ -271,7 +291,13 @@ fn inspect(
             mode,
             identity,
         };
-        return Ok((version, Vec::new(), String::new()));
+        return Ok(Inspected {
+            version,
+            bytes: Vec::new(),
+            base_mode: None,
+            before: Vec::new(),
+            binary: false,
+        });
     }
     let (prior, before) = blob(repo, base)?;
     let bytes = match edit.source {
@@ -290,80 +316,26 @@ fn inspect(
             bytes
         }
     };
-    ensure!(
-        bytes.len() as u64 == size && (mode != prior || bytes != before),
-        CHANGED
-    );
+    ensure!(bytes.len() as u64 == size, CHANGED);
+    ensure!(mode != prior || bytes != before, Refused::NotUnfinished);
     let mut binary = false;
     for data in [&before, &bytes] {
         excluded.check(data)?;
         let text = String::from_utf8_lossy(data);
         binary |= matches!(&text, std::borrow::Cow::Owned(_)) || data.contains(&0);
-        delivery::valid_message(&text)?;
         ensure!(
-            crate::diagnostics::sanitize_value(json!(text.as_ref())) == text.as_ref(),
-            CHANGED
+            delivery::valid_message(&text).is_ok()
+                && crate::diagnostics::sanitize_value(json!(text.as_ref())) == text.as_ref(),
+            Refused::Protected
         );
     }
-    let detail = if requested != Some(edit.source) {
-        String::new()
-    } else if binary {
-        format!(
-            "Binary. Before {} bytes ({}). After {} bytes ({}).",
-            before.len(),
-            digest(&before),
-            bytes.len(),
-            digest(&bytes)
-        )
-    } else {
-        ensure!(
-            before.len() + bytes.len() <= 1024 * 1024,
-            "Text exceeds the local review limit."
-        );
-        let mut diff = format!(
-            "--- {} ({})\n+++ {} ({})\n",
-            repo.head,
-            prior.as_deref().unwrap_or("absent"),
-            path,
-            mode.as_deref().unwrap_or("absent")
-        );
-        if before != bytes {
-            crate::snapshot::comparison::append_hunk(
-                &mut diff,
-                std::str::from_utf8(&before)?,
-                std::str::from_utf8(&bytes)?,
-            )?;
-        }
-        if diff.len() <= 32 * 1024 {
-            diff
-        } else {
-            let mut pages = String::new();
-            let mut size = 0;
-            let mut page = 0;
-            for line in diff.split_inclusive('\n') {
-                ensure!(
-                    line.len() <= 32 * 1024,
-                    "A line exceeds the local review limit."
-                );
-                if size == 0 || size + line.len() > 32 * 1024 {
-                    page += 1;
-                    ensure!(page <= 16, "Select a smaller change for local review.");
-                    pages.push_str(&format!("Review page {page}\n"));
-                    size = 0;
-                }
-                pages.push_str(line);
-                size += line.len();
-            }
-            pages
-        }
-    };
     let hash = if mode.is_none() {
         digest(b"absent")
     } else {
         digest(&bytes)
     };
-    Ok((
-        Version {
+    Ok(Inspected {
+        version: Version {
             edit,
             status: status.into(),
             mode,
@@ -372,8 +344,66 @@ fn inspect(
             identity,
         },
         bytes,
-        detail,
-    ))
+        base_mode: prior,
+        before,
+        binary,
+    })
+}
+
+fn text_diff(repo: &RepositoryInfo, found: &Inspected) -> Result<String> {
+    ensure!(
+        found.before.len() + found.bytes.len() <= 1024 * 1024,
+        Refused::Unreviewable
+    );
+    let mut diff = format!(
+        "--- {} ({})\n+++ {} ({})\n",
+        repo.head,
+        found.base_mode.as_deref().unwrap_or("absent"),
+        found.version.edit.path,
+        found.version.mode.as_deref().unwrap_or("absent")
+    );
+    if found.before != found.bytes {
+        crate::snapshot::comparison::append_hunk(
+            &mut diff,
+            std::str::from_utf8(&found.before)?,
+            std::str::from_utf8(&found.bytes)?,
+        )?;
+    }
+    Ok(diff)
+}
+
+fn setup_detail(repo: &RepositoryInfo, found: &Inspected) -> Result<String> {
+    if found.binary {
+        return Ok(format!(
+            "Binary. Before {} bytes ({}). After {} bytes ({}).",
+            found.before.len(),
+            digest(&found.before),
+            found.bytes.len(),
+            digest(&found.bytes)
+        ));
+    }
+    let diff = text_diff(repo, found)?;
+    if diff.len() <= 32 * 1024 {
+        return Ok(diff);
+    }
+    let mut pages = String::new();
+    let mut size = 0;
+    let mut page = 0;
+    for line in diff.split_inclusive('\n') {
+        ensure!(
+            line.len() <= 32 * 1024,
+            "A line exceeds the local review limit."
+        );
+        if size == 0 || size + line.len() > 32 * 1024 {
+            page += 1;
+            ensure!(page <= 16, "Select a smaller change for local review.");
+            pages.push_str(&format!("Review page {page}\n"));
+            size = 0;
+        }
+        pages.push_str(line);
+        size += line.len();
+    }
+    Ok(pages)
 }
 
 pub(crate) struct Selection {
@@ -479,23 +509,13 @@ pub(crate) fn baseline(
     Ok(saved)
 }
 
-pub(super) fn read(
-    repo: &RepositoryInfo,
-    review: &Review,
-    edits: &[WorkspaceEdit],
-    preview: bool,
-) -> Result<Selection> {
-    ensure!(
-        valid(edits) && repo.branch.as_ref() == Some(&review.branch) && repo.head == review.base,
-        "Check out the exact starting branch and commit to include unfinished edits."
-    );
-    let key = index(repo)?;
-    let excluded = setup::Exclusions::for_edits(repo, &review.copies)?;
-    let mut result = Selection {
-        choices: vec![],
-        versions: vec![],
-        contents: vec![],
-    };
+struct Entries {
+    tree: BTreeMap<String, String>,
+    staged: BTreeMap<String, String>,
+    names: BTreeMap<String, String>,
+}
+
+fn entries(repo: &RepositoryInfo) -> Result<Entries> {
     let mut tree = BTreeMap::new();
     let mut staged = BTreeMap::new();
     let mut names = BTreeMap::new();
@@ -523,6 +543,195 @@ pub(super) fn read(
             );
         }
     }
+    Ok(Entries {
+        tree,
+        staged,
+        names,
+    })
+}
+
+pub(crate) struct Capture {
+    pub branch: String,
+    pub commit: String,
+    pub changes: Vec<Result<ChatPlanChange>>,
+}
+
+/// Reads only the requested versions and their committed bases.
+pub(crate) fn capture(
+    root: &Path,
+    identity: &str,
+    protected: Option<&ProjectInputs>,
+    edits: &[WorkspaceEdit],
+    diff_limit: usize,
+) -> Result<Capture> {
+    let observe = || -> Result<(RepositoryInfo, Value)> {
+        let repo = inspect_for_registration(root)?;
+        ensure!(
+            repo.root == root && repo.identity == identity,
+            "The project folder changed. Validate and relink it in Project settings."
+        );
+        let content = if edits.is_empty() {
+            None
+        } else {
+            Some((index(&repo)?, reservation::git_settings(&repo)?))
+        };
+        let evidence = json!([repo.head, repo.branch, checkout_identity(&repo)?, content]);
+        Ok((repo, evidence))
+    };
+    let (repo, before) = observe()?;
+    let branch = repo
+        .branch
+        .clone()
+        .filter(|name| super::branch::valid(name))
+        .context("Check out a named local branch in the project folder before reviewing inputs.")?;
+    let mut changes = Vec::with_capacity(edits.len());
+    if !edits.is_empty() {
+        ensure!(
+            valid(edits),
+            "Choose one version of each project-relative path."
+        );
+        let protected = protected.context("Review the project configurations.")?;
+        let entries = entries(&repo)?;
+        let index = index(&repo)?;
+        for edit in edits {
+            changes.push(capture_change(
+                &repo, protected, &entries, &index, edit, diff_limit,
+            ));
+        }
+    }
+    ensure!(
+        observe()?.1 == before,
+        "The project changed while reading it. Review the inputs again."
+    );
+    Ok(Capture {
+        branch,
+        commit: repo.head,
+        changes,
+    })
+}
+
+/// `ls-files --stage` lists an intent-to-add path as a staged empty file, so compare the index with the commit.
+fn require_staged(repo: &RepositoryInfo, path: &str, staged: Option<&str>) -> Result<()> {
+    let raw = git(
+        repo,
+        &[
+            "diff-index",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ita-invisible-in-index",
+            &repo.head,
+            "--",
+            path,
+        ],
+    )?;
+    let fields: Vec<_> = std::str::from_utf8(&raw)?.split_terminator('\0').collect();
+    let row = fields
+        .chunks_exact(2)
+        .find(|row| row[1] == path)
+        .ok_or(Refused::NotUnfinished)?;
+    let (mode, oid) = match staged {
+        Some(entry) => blob_parts(entry)?,
+        None => ("000000", "0000000000000000000000000000000000000000"),
+    };
+    let entry: Vec<_> = row[0].split(' ').collect();
+    ensure!(
+        entry.len() == 5 && entry[1] == mode && entry[3] == oid,
+        CHANGED
+    );
+    Ok(())
+}
+
+fn capture_change(
+    repo: &RepositoryInfo,
+    protected: &ProjectInputs,
+    entries: &Entries,
+    index: &str,
+    edit: &WorkspaceEdit,
+    diff_limit: usize,
+) -> Result<ChatPlanChange> {
+    let path = edit.path.as_str();
+    let base = entries.tree.get(path).map(String::as_str);
+    ensure!(
+        !protected.protects(path) && !base.is_some_and(|entry| entry.starts_with("100755 ")),
+        Refused::Protected
+    );
+    ensure!(
+        entries
+            .names
+            .get(&path.to_ascii_lowercase())
+            .is_none_or(|known| known == path),
+        CHANGED
+    );
+    reservation::require_path_attributes(repo, &repo.head, BTreeSet::from([path]), true)?;
+    let found = inspect(
+        repo,
+        &setup::Exclusions::default(),
+        edit.clone(),
+        base,
+        entries.staged.get(path).map(String::as_str),
+        index,
+        Some(edit.source),
+    )?;
+    ensure!(
+        found.version.mode.as_deref() != Some("100755"),
+        Refused::Protected
+    );
+    if edit.source == EditSource::Index {
+        require_staged(repo, path, entries.staged.get(path).map(String::as_str))?;
+    }
+    ensure!(!found.binary, Refused::Unreviewable);
+    let diff = text_diff(repo, &found)?;
+    ensure!(diff.len() <= diff_limit, Refused::Unreviewable);
+    let content = |mode: Option<String>, bytes: &[u8]| {
+        mode.map(|mode| ChatPlanContent {
+            mode,
+            bytes: bytes.len() as u64,
+            sha256: digest(bytes),
+        })
+    };
+    let before = content(found.base_mode, &found.before);
+    let after = content(found.version.mode, &found.bytes);
+    Ok(ChatPlanChange {
+        path: path.to_owned(),
+        source: edit.source,
+        status: match (&before, &after) {
+            (None, _) => ChatPlanChangeStatus::Added,
+            (Some(_), Some(_)) => ChatPlanChangeStatus::Modified,
+            (Some(_), None) => ChatPlanChangeStatus::Deleted,
+        },
+        before,
+        after,
+        diff,
+    })
+}
+
+pub(super) fn read(
+    repo: &RepositoryInfo,
+    review: &Review,
+    edits: &[WorkspaceEdit],
+    preview: bool,
+) -> Result<Selection> {
+    ensure!(
+        valid(edits) && repo.branch.as_ref() == Some(&review.branch) && repo.head == review.base,
+        "Check out the exact starting branch and commit to include unfinished edits."
+    );
+    let key = index(repo)?;
+    let excluded = setup::Exclusions::for_edits(repo, &review.copies)?;
+    let mut result = Selection {
+        choices: vec![],
+        versions: vec![],
+        contents: vec![],
+    };
+    let Entries {
+        tree,
+        staged,
+        mut names,
+    } = entries(repo)?;
     let mut paths = BTreeSet::new();
     for path in tree.keys().chain(staged.keys()) {
         if tree.get(path) != staged.get(path) {
@@ -578,12 +787,24 @@ pub(super) fn read(
                 && !review.inputs.contains_key(&path)
                 && !reservation::relevant(&path, &BTreeSet::new())
             {
-                inspect(repo, &excluded, edit, base, cached, &key, requested)
+                inspect(repo, &excluded, edit, base, cached, &key, requested).and_then(|found| {
+                    let detail = if selected {
+                        setup_detail(repo, &found)?
+                    } else {
+                        String::new()
+                    };
+                    Ok((found, detail))
+                })
             } else {
                 Err(anyhow::anyhow!(CHANGED))
             };
             match version {
-                Ok((file, bytes, detail)) => {
+                Ok((found, detail)) => {
+                    let Inspected {
+                        version: file,
+                        bytes,
+                        ..
+                    } = found;
                     if preview {
                         let mut row = file.public();
                         row["version_key"] = json!(file.identity);
@@ -615,12 +836,12 @@ pub(super) fn read(
             }
         }
     }
-    let current = super::inspect_for_registration(&repo.root)?;
+    let current = inspect_for_registration(&repo.root)?;
     ensure!(
         current.head == review.base
             && current.branch.as_ref() == Some(&review.branch)
             && current.identity == repo.identity
-            && super::checkout_identity(&current)? == review.checkout
+            && checkout_identity(&current)? == review.checkout
             && result.versions.len() == edits.len()
             && index(&current)? == key
             && serde_json::to_vec(&result.choices)?.len() <= 2 * 1024 * 1024,

@@ -213,8 +213,15 @@ pub(crate) fn guidance(db: &Connection, task: &str, project: &str) -> Result<BTr
         [task, project],
         |r| r.get(0),
     )?;
-    let guides: Vec<Value> = serde_json::from_str(&raw)?;
-    ensure!(guides.len() <= 512, "Review the project guides.");
+    guide_paths(&raw)
+}
+
+fn guide_paths(raw: &str) -> Result<BTreeSet<String>> {
+    let guides: Vec<Value> = serde_json::from_str(raw)?;
+    ensure!(
+        guides.len() <= CONFIGURED_INPUTS,
+        "Review the project guides."
+    );
     guides
         .iter()
         .map(|v| {
@@ -222,17 +229,116 @@ pub(crate) fn guidance(db: &Connection, task: &str, project: &str) -> Result<BTr
                 .as_str()
                 .or_else(|| v["path"].as_str())
                 .context("Review the project guides.")?;
-            ensure!(
-                !path.is_empty()
-                    && path.len() <= 512
-                    && Path::new(path)
-                        .components()
-                        .all(|p| matches!(p, std::path::Component::Normal(_))),
-                "Review the project guide paths."
-            );
+            ensure!(configured_path(path), "Review the project guide paths.");
             Ok(path.to_owned())
         })
         .collect()
+}
+
+/// Older configurations omit guidance. A stored value of another type is not an empty list.
+fn configured_guides(config: &str) -> Result<BTreeSet<String>> {
+    let config: BTreeMap<String, Value> = serde_json::from_str(config)
+        .context("Review the project configurations in Project settings.")?;
+    let Some(guidance) = config.get("guidance") else {
+        return Ok(BTreeSet::new());
+    };
+    ensure!(guidance.is_array(), "Review the project guides.");
+    guide_paths(&guidance.to_string())
+}
+
+const CONFIGURED_INPUTS: usize = 512;
+
+fn configured_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && Path::new(path)
+            .components()
+            .all(|p| matches!(p, std::path::Component::Normal(_)))
+}
+
+/// Guides and check inputs of every configuration this project currently offers.
+#[derive(PartialEq)]
+pub(crate) struct ProjectInputs(BTreeSet<String>);
+
+impl ProjectInputs {
+    pub(crate) fn read(db: &Connection, project: &str) -> Result<Self> {
+        ensure!(
+            db.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM trip_project_state s WHERE s.project_id=?1
+                    AND s.active_config_revision_id IS NOT NULL AND NOT EXISTS(
+                      SELECT 1 FROM trip_config_revisions r
+                      WHERE r.id=s.active_config_revision_id AND r.project_id=s.project_id))
+                 AND NOT EXISTS(SELECT 1 FROM trip_project_state s
+                    JOIN trip_verification_checks c ON c.config_revision_id=s.active_config_revision_id
+                    WHERE s.project_id=?1 AND c.enabled=1 AND c.project_id<>s.project_id)
+                 AND NOT EXISTS(SELECT 1 FROM profile_admissions a WHERE a.project_id=?1
+                    AND a.state='activated' AND NOT EXISTS(
+                      SELECT 1 FROM execution_config_revisions e
+                      WHERE e.id=a.execution_config_revision_id AND e.project_id=a.project_id))",
+                [project],
+                |r| r.get::<_, bool>(0),
+            )?,
+            "Review the project configurations in Project settings."
+        );
+        // Match the execution configurations offered by the project settings view.
+        let mut query = db.prepare(
+            "SELECT r.config_json,
+                (SELECT json_group_array(c.relevant_inputs_json) FROM trip_verification_checks c
+                 WHERE c.config_revision_id=r.id AND c.enabled=1)
+             FROM trip_project_state s JOIN trip_config_revisions r ON r.id=s.active_config_revision_id
+             WHERE s.project_id=?1
+             UNION ALL
+             SELECT e.config_json,
+                (SELECT json_group_array(c.relevant_inputs_json) FROM execution_verification_checks c
+                 WHERE c.execution_config_revision_id=e.id)
+             FROM execution_config_revisions e WHERE e.project_id=?1
+               AND (e.id IN (SELECT id FROM execution_config_revisions
+                       WHERE project_id=?1 ORDER BY revision DESC LIMIT 10)
+                 OR e.id IN (SELECT execution_config_revision_id FROM profile_admissions
+                       WHERE project_id=?1 AND state='activated'))",
+        )?;
+        let mut rows = query.query([project])?;
+        let mut protected = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            let mut configured = configured_guides(&row.get::<_, String>(0)?)?;
+            let checks: Vec<String> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            for inputs in checks {
+                let inputs: Vec<String> = serde_json::from_str(&inputs)
+                    .context("Review the verification inputs in Project settings.")?;
+                ensure!(
+                    inputs.iter().all(|path| configured_path(path)),
+                    "Review the verification inputs in Project settings."
+                );
+                configured.extend(inputs);
+            }
+            ensure!(
+                configured.len() <= CONFIGURED_INPUTS,
+                "Review the guides and verification inputs in Project settings."
+            );
+            protected.extend(configured.iter().map(|path| protected_prefix(path)));
+        }
+        Ok(Self(protected))
+    }
+
+    pub(super) fn protects(&self, path: &str) -> bool {
+        let lower = path.to_lowercase();
+        relevant(path, &BTreeSet::new())
+            || self.0.iter().any(|input| {
+                lower.strip_prefix(input.as_str()).is_some_and(|rest| {
+                    input.is_empty() || rest.is_empty() || rest.starts_with('/')
+                })
+            })
+    }
+}
+
+// A pattern protects the whole folder above its first wildcard.
+fn protected_prefix(path: &str) -> String {
+    Path::new(path)
+        .iter()
+        .map(|part| part.to_string_lossy().to_lowercase())
+        .take_while(|part| !part.contains(['*', '?', '[', '{']))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 pub(crate) fn policy_input(path: &str) -> bool {
@@ -624,6 +730,15 @@ pub(super) fn check_checkout(
     if paths.is_empty() {
         return Ok(());
     }
+    require_path_attributes(repo, revision, paths, live)
+}
+
+pub(super) fn require_path_attributes(
+    repo: &RepositoryInfo,
+    revision: &str,
+    paths: BTreeSet<&str>,
+    live: bool,
+) -> Result<()> {
     let parent = std::env::temp_dir().canonicalize()?;
     ensure!(
         !parent.starts_with(&repo.root) && !parent.starts_with(&repo.common_directory),

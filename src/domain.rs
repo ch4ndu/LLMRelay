@@ -785,6 +785,116 @@ pub struct ChatPlanInput {
     pub repository_digest: String,
     pub requests: Vec<ChatPlanRequest>,
     pub items: Vec<ChatPlanItem>,
+    /// Omitted by text-only plans, whose saved digests must stay unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "supplied_plan_field"
+    )]
+    pub handoff: Option<ChatPlanHandoff>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatPlanHandoffFormat {
+    #[serde(rename = "chat_inputs_v1")]
+    ChatInputsV1,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanHandoff {
+    pub format: ChatPlanHandoffFormat,
+    pub source: ChatPlanCapture,
+    pub briefs: Vec<ChatPlanBrief>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanCapture {
+    pub branch: String,
+    pub commit: String,
+    pub chat_version: i64,
+    /// Total terminal output observed, including omitted bytes.
+    pub output_end: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanBrief {
+    pub item_id: String,
+    pub constraints: Vec<String>,
+    pub decisions: Vec<String>,
+    pub open_questions: Vec<String>,
+    pub changes: Vec<ChatPlanChange>,
+    pub reports: Vec<ChatPlanReport>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatPlanChangeStatus {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanContent {
+    pub mode: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanChange {
+    pub path: String,
+    pub source: EditSource,
+    pub status: ChatPlanChangeStatus,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub before: Option<ChatPlanContent>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub after: Option<ChatPlanContent>,
+    pub diff: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanReportPin {
+    pub task_id: String,
+    pub attempt_id: String,
+    pub result_id: String,
+    pub document_id: String,
+    pub revision: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanReport {
+    pub pin: ChatPlanReportPin,
+    pub name: String,
+    pub format: String,
+    pub role: String,
+    pub provider: String,
+    pub created_at: String,
+}
+
+/// An explicit read of the chosen inputs. `compare` instead checks every input
+/// of one saved version, so `changes` and `reports` must then be empty.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanInputRequest {
+    pub project_version: i64,
+    pub repository_digest: String,
+    pub changes: Vec<WorkspaceEdit>,
+    pub reports: Vec<ChatPlanReportPin>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "supplied_plan_field"
+    )]
+    pub compare: Option<ChatPlanHead>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -837,6 +947,9 @@ pub enum ChatPlanLookup {
     },
     Operation {
         command: Box<WorkflowCommand>,
+    },
+    Inputs {
+        request: ChatPlanInputRequest,
     },
 }
 

@@ -446,13 +446,19 @@ deletion of a recording. Chat text stays out of task context and
 project memory.
 See [Chats and recordings](OPERATIONS.md#chats-and-recordings).
 
-**Plan tasks** uses only text you enter. A saved project plan and its
-decisions survive deletion of the recording and may appear in a backup.
-The local human CLI can read a plan using the project, chat and epoch
-reference. Keep sensitive information out of that text and any JSON
-files you save. Creating linked Ideas copies the title, scope, exclusions
-and finish line. No terminal output, tool access or execution permission
-comes with the plan. [Review the draft before conversion](WORKFLOWS.md#chat-plans-and-linked-ideas).
+**Plan tasks** uses only the text you enter and the inputs you include.
+Reviewed inputs save the branch, commit, full text diff of each included
+change and an exact reference to each saved report. Report contents stay
+out. AgentPane refuses ignored and private files, project guides, scripts,
+check inputs, binary files and links. It does not scan the diff for secrets,
+so read it before you include it. A saved project plan and its decisions
+survive deletion of the recording and may appear in a backup. The local
+human CLI can read a plan, including its diffs, using the project, chat and
+epoch reference. Keep sensitive information out of that text and any JSON
+files you save. Creating linked Ideas copies the title, scope, exclusions,
+finish line and any reviewed brief, including its requests. Diffs and report
+references stay with the plan. No terminal output, tool access, file
+transfer or execution permission comes with the plan. [Review the draft before conversion](WORKFLOWS.md#chat-plans-and-linked-ideas).
 
 ## Claude terminal permissions
 

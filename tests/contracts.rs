@@ -80431,6 +80431,362 @@ fn chat_plan_drafts_reopen_and_convert_once() -> anyhow::Result<()> {
 }
 
 #[test]
+fn chat_plan_inputs_stay_exact_after_the_source_changes() -> anyhow::Result<()> {
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+
+    let fixture = Fixture::new("chat-inputs");
+    let repo = fixture.repository("repo");
+    let commit = |message: &str| {
+        let unsigned = [
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ];
+        run(
+            &repo,
+            &[&unsigned[..], &["commit", "-qm", message]].concat(),
+        );
+    };
+    std::fs::create_dir(repo.join("docs"))?;
+    std::fs::write(repo.join("docs/style.md"), "Use short names\n")?;
+    std::fs::write(repo.join("mode.txt"), "Same text\n")?;
+    run(&repo, &["add", "docs/style.md", "mode.txt"]);
+    commit("style");
+    let project = add_project(&fixture, repo.clone(), "chat-inputs");
+    workflow_command(
+        &fixture,
+        json!({"kind":"save_execution_configuration","operation_id":"guides","project_id":project,
+            "expected_revision":0,"configuration":{"guidance_paths":["docs/style.md"],
+            "testing_coverage":"moderate","documentation_policy":"none","checks":[]}}),
+    )?;
+    let thread = json!({"project_id":project,"chat_id":Uuid::new_v4(),"epoch":Uuid::new_v4()});
+    fixture.execute(
+        "INSERT INTO chats(id,epoch,title,project_id,folder,folder_key,repository_identity,boot,state,reason,keyboard_requested,used_bytes)
+         SELECT ?1,?2,'Chat',id,repository_path,'key',repository_identity,'boot','closed','Closed',1,40
+         FROM projects WHERE id=?3",
+        params![thread["chat_id"].as_str(), thread["epoch"].as_str(), project],
+    );
+
+    fixture.execute(
+        "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+         VALUES('t',?1,'Earlier','backlog','2026-01-01','2026-01-01')",
+        [&project],
+    );
+    fixture.execute_batch(
+        "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+         VALUES('a','t','context','planning','base',1,'completed','2026-01-01','2026-01-01');",
+    );
+    seed_session(&fixture, "a", "manager", "g", "s", "exited");
+    let document = Uuid::new_v4().to_string();
+    let report_hash = sha256(b"abc");
+    fixture.execute_batch(
+        "INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
+         VALUES('r','r','s','g','plan_ready','Report','[]','{}','2026-01-02');",
+    );
+    fixture.execute(
+        "INSERT INTO task_report_documents(id,project_id,task_id,result_id,epoch,path,relative,sha256,content,revision)
+         VALUES(?1,?2,'t','r','e','findings.md','findings.md',?3,x'616263','revision-1')",
+        params![document, project, report_hash],
+    );
+    let report = json!({"task_id":"t","attempt_id":"a","result_id":"r","document_id":document,
+        "revision":"revision-1","sha256":report_hash});
+
+    let status = |lookup: Value| -> anyhow::Result<Value> {
+        let query = serde_json::from_value(json!({"thread":thread,"lookup":lookup}))?;
+        Ok(serde_json::to_value(workflow::chat_plan_status(
+            &fixture.store,
+            &query,
+        )?)?)
+    };
+    let pin = status(json!({"kind":"review"}))?["project"].clone();
+    let request = |changes: Value, reports: Value| {
+        json!({"kind":"inputs","request":{"project_version":pin["project_version"],
+            "repository_digest":pin["repository_digest"],"changes":changes,"reports":reports}})
+    };
+    let review = |changes: Value, reports: Value| -> anyhow::Result<Value> {
+        Ok(status(request(changes, reports))?["inputs"].clone())
+    };
+    let work_rows = "SELECT (SELECT count(*) FROM tasks)+(SELECT count(*) FROM attempts)
+        +(SELECT count(*) FROM workspaces)+(SELECT count(*) FROM claims)
+        +(SELECT count(*) FROM task_access_grants)+(SELECT count(*) FROM automatic_task_starts)";
+    let work: i64 = fixture.scalar(work_rows);
+
+    std::fs::write(repo.join("fixture.txt"), "staged text\n")?;
+    run(&repo, &["add", "fixture.txt"]);
+    std::fs::write(repo.join("fixture.txt"), "working text\n")?;
+    std::fs::write(repo.join("docs/style.md"), "Changed guide\n")?;
+    std::fs::write(repo.join("credentials.txt"), "name\n")?;
+    std::fs::write(repo.join("ignored.txt"), "ignored\n")?;
+    std::fs::write(repo.join(".git/info/exclude"), "ignored.txt\n")?;
+    std::fs::write(repo.join("image.dat"), [0, 159, 1])?;
+    std::fs::write(repo.join("large.txt"), "line\n".repeat(20_000))?;
+    std::os::unix::fs::symlink("fixture.txt", repo.join("linked.txt"))?;
+    let index = || std::fs::read(repo.join(".git/index")).unwrap();
+    let original = index();
+    let edit = |path: &str, source: &str| json!({"path":path,"source":source});
+    let refused = [
+        ("docs/style.md", "working", "excluded"),
+        ("credentials.txt", "working", "excluded"),
+        ("ignored.txt", "working", "excluded"),
+        ("image.dat", "working", "unreviewable"),
+        ("large.txt", "working", "unreviewable"),
+        ("linked.txt", "working", "unavailable"),
+        ("Fixture.txt", "working", "unavailable"),
+        ("missing.txt", "index", "unavailable"),
+    ];
+    let rows = review(json!(refused.map(|row| edit(row.0, row.1))), json!([]))?;
+    for (index, (path, _, state)) in refused.into_iter().enumerate() {
+        let row = &rows["changes"][index];
+        assert_eq!(row["state"], state, "{path}");
+        assert!(row["change"].is_null(), "{path}");
+    }
+    let staged = review(json!([edit("fixture.txt", "index")]), json!([]))?;
+    let reviewed = review(json!([edit("fixture.txt", "working")]), json!([report]))?;
+    let change = &reviewed["changes"][0]["change"];
+    let diff = change["diff"].as_str().unwrap();
+    assert!(diff.contains("-base\n+working text\n") && !diff.contains("staged"));
+    assert!(staged["changes"][0]["change"]["diff"]
+        .as_str()
+        .unwrap()
+        .contains("-base\n+staged text\n"));
+    assert_eq!(change["after"]["sha256"], sha256(b"working text\n"));
+    assert_eq!(
+        reviewed["source"]["commit"],
+        output(&repo, &["rev-parse", "HEAD"]).trim()
+    );
+    assert_eq!(
+        reviewed["source"]["branch"],
+        output(&repo, &["symbolic-ref", "--short", "HEAD"]).trim()
+    );
+    assert_eq!(reviewed["reports"][0]["state"], "current");
+    let mut foreign = report.clone();
+    foreign["attempt_id"] = "other".into();
+    assert_eq!(
+        review(json!([]), json!([foreign]))?["reports"][0]["state"],
+        "unavailable"
+    );
+    let mut stale = request(json!([]), json!([]));
+    stale["request"]["project_version"] = 99.into();
+    assert!(status(stale)
+        .unwrap_err()
+        .to_string()
+        .contains("project changed"));
+    assert_eq!(index(), original);
+
+    for (path, source) in [
+        ("added.txt", "working"),
+        ("added.txt", "index"),
+        ("mode.txt", "working"),
+        ("mode.txt", "index"),
+    ] {
+        let file = repo.join(path);
+        if path == "added.txt" {
+            std::fs::write(&file, "echo ready\n")?;
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
+        if source == "index" {
+            run(&repo, &["add", path]);
+        }
+        let rows = review(json!([edit(path, source)]), json!([]))?;
+        let row = &rows["changes"][0];
+        assert_eq!(row["state"], "excluded", "{path} {source}");
+        assert!(row["change"].is_null(), "{path} {source}");
+    }
+
+    std::fs::write(repo.join("intent.txt"), "Not staged\n")?;
+    run(&repo, &["add", "-N", "intent.txt"]);
+    let intent = review(json!([edit("intent.txt", "index")]), json!([]))?;
+    assert_eq!(intent["changes"][0]["state"], "not_unfinished");
+    assert!(intent["changes"][0]["change"].is_null());
+    let working = review(json!([edit("intent.txt", "working")]), json!([]))?;
+    assert_eq!(
+        working["changes"][0]["change"]["after"]["sha256"],
+        sha256(b"Not staged\n")
+    );
+    std::fs::write(repo.join("empty.txt"), "")?;
+    run(&repo, &["add", "empty.txt"]);
+    let empty = review(json!([edit("empty.txt", "index")]), json!([]))?;
+    assert_eq!(empty["changes"][0]["state"], "available");
+    let empty = &empty["changes"][0]["change"];
+    assert_eq!(empty["after"]["bytes"], 0);
+
+    let policy = |expected: &str, detail: &str| {
+        let result = review(json!([edit("fixture.txt", "working")]), json!([]));
+        if expected == "refused" {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("Review the "), "{detail}: {error}");
+        } else {
+            assert_eq!(result.unwrap()["changes"][0]["state"], expected, "{detail}");
+        }
+    };
+    let configure = |config: &str| {
+        fixture.execute(
+            "UPDATE execution_config_revisions SET config_json=?1 WHERE project_id=?2",
+            params![config, project],
+        )
+    };
+    let configuration: String = fixture.scalar(&format!(
+        "SELECT config_json FROM execution_config_revisions WHERE project_id='{project}'"
+    ));
+    for (config, expected) in [
+        ("{}", "available"),
+        (r#"{"guidance":[]}"#, "available"),
+        (r#"{"guidance":["fixture.txt"]}"#, "excluded"),
+        (r#"{"guidance":null}"#, "refused"),
+        (r#"{"guidance":{}}"#, "refused"),
+        (r#"{"guidance":"fixture.txt"}"#, "refused"),
+        ("[]", "refused"),
+    ] {
+        configure(config);
+        policy(expected, config);
+    }
+    configure(&configuration);
+    let other: String =
+        fixture.scalar("SELECT id FROM projects WHERE internal_purpose='trip_setup_fixture'");
+    fixture.execute(
+        "INSERT INTO trip_verification_checks(id,project_id,config_revision_id,check_key,category,command_kind,
+           cwd,timeout_seconds,acceptance_rows_json,relevant_inputs_json,invalidation_json,original_text)
+         SELECT 'policy',project_id,active_config_revision_id,'policy','focused','exact_shell','.',30,'[]','[]','{}','Check'
+         FROM trip_project_state WHERE project_id=?1",
+        [&project],
+    );
+    for (owner, inputs, expected) in [
+        (&project, "[]", "available"),
+        (&project, r#"["fixture.txt"]"#, "excluded"),
+        (&project, "{}", "refused"),
+        (&project, "null", "refused"),
+        (&project, "fixture.txt", "refused"),
+        (&other, "[]", "refused"),
+    ] {
+        fixture.execute(
+            "UPDATE trip_verification_checks SET project_id=?1,relevant_inputs_json=?2 WHERE id='policy'",
+            params![owner, inputs],
+        );
+        policy(expected, inputs);
+    }
+    fixture.execute("DELETE FROM trip_verification_checks WHERE id='policy'", []);
+    fixture.execute(
+        "INSERT INTO execution_verification_checks(id,execution_config_revision_id,check_key,command_kind,
+           cwd,timeout_seconds,acceptance_rows_json,relevant_inputs_json,invalidation_json,original_text)
+         SELECT 'policy',id,'policy','exact_shell','.',30,'[]','{}','{}','Check'
+         FROM execution_config_revisions WHERE project_id=?1",
+        [&project],
+    );
+    policy("refused", "execution check");
+    fixture.execute(
+        "DELETE FROM execution_verification_checks WHERE id='policy'",
+        [],
+    );
+    policy("available", "restored");
+
+    let requests = ["Keep offsets", "Show progress"].map(|t| json!({"id":Uuid::new_v4(),"text":t}));
+    let group = |request: &Value| {
+        json!({"id":Uuid::new_v4(),"request_ids":[request["id"]],"title":"Group",
+            "rationale":"One change","scope":"Update the view","exclusions":"No releases",
+            "finish_line":"Reviewed","selected":true,"prerequisite_id":null})
+    };
+    let items = [group(&requests[0]), group(&requests[1])];
+    let brief = |item: &Value, changes: Value, reports: Value| {
+        json!({"item_id":item["id"],"constraints":["Keep the public format"],"decisions":[],
+            "open_questions":[],"changes":changes,"reports":reports})
+    };
+    let plan = json!({"expected_head":null,"project_version":pin["project_version"],
+        "repository_digest":pin["repository_digest"],"requests":requests,"items":items,
+        "handoff":{"format":"chat_inputs_v1","source":reviewed["source"],"briefs":[
+            brief(&items[0], json!([change]), json!([reviewed["reports"][0]["report"]])),
+            brief(&items[1], json!([]), json!([]))]}});
+    let save = |plan: &Value| json!({"kind":"save_chat_plan","operation_id":Uuid::new_v4(),"thread":thread,"plan":plan});
+    for (pointer, value) in [
+        ("/handoff/briefs/0/changes/0/diff", json!("+pasted text\n")),
+        ("/handoff/briefs/0/reports/0/role", json!("implementer")),
+        ("/handoff/source/output_end", json!(41)),
+    ] {
+        let mut altered = plan.clone();
+        *altered.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            workflow_command(&fixture, save(&altered)).is_err(),
+            "{pointer}"
+        );
+    }
+    run(&repo, &["rm", "-qf", "--cached", "empty.txt"]);
+    run(&repo, &["add", "-N", "empty.txt"]);
+    let mut placeholder = plan.clone();
+    placeholder["handoff"]["briefs"][0]["changes"] = json!([empty]);
+    let unstaged = workflow_command(&fixture, save(&placeholder)).unwrap_err();
+    assert!(unstaged.to_string().contains("empty.txt differs"));
+    run(&repo, &["rm", "-qf", "--cached", "empty.txt", "intent.txt"]);
+    let mut null_handoff = save(&plan);
+    null_handoff["plan"]["handoff"] = Value::Null;
+    assert!(serde_json::from_value::<agentpane::domain::WorkflowCommand>(null_handoff).is_err());
+    fixture.assert_scalar("SELECT count(*) FROM chat_plan_versions", 0_i64);
+
+    let saved = workflow_command(&fixture, save(&plan))?;
+    let head = json!({"version":1,"digest":saved.detail["digest"]});
+    std::fs::write(repo.join("unrelated.txt"), "other\n")?;
+    run(&repo, &["add", "fixture.txt", "unrelated.txt"]);
+    commit("later");
+    fixture.execute(
+        "UPDATE chats SET used_bytes=10,dropped_bytes=60,version=version+1",
+        [],
+    );
+    let mut revision = plan.clone();
+    revision["expected_head"] = head.clone();
+    let obsolete = workflow_command(&fixture, save(&revision)).unwrap_err();
+    assert!(obsolete.to_string().contains("commit changed"));
+    revision.as_object_mut().unwrap().remove("handoff");
+    let downgraded = workflow_command(&fixture, save(&revision)).unwrap_err();
+    assert!(downgraded.to_string().contains("reviewed inputs"));
+    assert_eq!(
+        workflow_command(&fixture, save(&plan))?.detail,
+        saved.detail
+    );
+    fixture.assert_scalar("SELECT count(*) FROM chat_plan_versions", 1_i64);
+
+    let mut compare = request(json!([]), json!([]));
+    compare["request"]["compare"] = head.clone();
+    let compared = status(compare)?["inputs"].clone();
+    assert_eq!(compared["changes"][0]["state"], "not_unfinished");
+    assert_eq!(compared["changes"][0]["item_id"], items[0]["id"]);
+    let decision =
+        |kind| json!({"kind":kind,"operation_id":Uuid::new_v4(),"thread":thread,"head":head});
+    fixture.execute("UPDATE task_report_documents SET replaced=1", []);
+    let replaced = workflow_command(&fixture, decision("approve_chat_plan")).unwrap_err();
+    assert!(replaced.to_string().contains("findings.md"));
+    fixture.execute("UPDATE task_report_documents SET replaced=0", []);
+    workflow_command(&fixture, decision("approve_chat_plan"))?;
+    fixture.assert_scalar("SELECT count(*) FROM ideas", 0_i64);
+    let create = decision("create_chat_drafts");
+    let created = workflow_command(&fixture, create.clone())?;
+    let idea = created.detail["drafts"][0]["idea_id"].as_str().unwrap();
+    let description: String = fixture.scalar(&format!(
+        "SELECT json_extract(snapshot_json,'$.description') FROM ideas WHERE id='{idea}'"
+    ));
+    assert_eq!(
+        description,
+        "Update the view\n\nExclusions\nNo releases\n\nRequirements\n- Keep offsets\n\nConstraints\n- Keep the public format\n\nDecisions\nNone\n\nOpen questions\nNone"
+    );
+    let reopened = status(json!({"kind":"idea","idea_id":idea}))?;
+    assert_eq!(reopened["review"]["plan"], plan);
+    assert_eq!(reopened["context"]["recording"], "newer_output");
+    assert_eq!(reopened["context"]["reports"][0]["state"], "current");
+
+    fixture.execute("DELETE FROM chats", []);
+    let mut alias = create.clone();
+    alias["operation_id"] = json!(Uuid::new_v4());
+    for replay in [create, alias] {
+        assert_eq!(workflow_command(&fixture, replay)?.detail, created.detail);
+    }
+    let reopened = status(json!({"kind":"review","version":1}))?;
+    assert_eq!(reopened["review"]["plan"], plan);
+    assert_eq!(reopened["context"]["recording"], "unavailable");
+    fixture.assert_scalar("SELECT count(*) FROM ideas", 2_i64);
+    fixture.assert_scalar(work_rows, work);
+    Ok(())
+}
+
+#[test]
 fn ideas_batch_is_atomic_and_tombstones_survive_replay() -> anyhow::Result<()> {
     use serde_json::json;
     use uuid::Uuid;
