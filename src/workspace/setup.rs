@@ -711,7 +711,11 @@ pub(crate) fn prepare(store: &Store, attempt: &str) -> Result<()> {
         let observed = workspace(&db)?;
         let (id, path, project, base, identity, head) = observed.clone();
         ensure!(
-            crate::workflow::task_access::dispatch_allowed_in(&db, attempt)?,
+            crate::workflow::task_access::dispatch_allowed_in(
+                &db,
+                &store.compatibility_bundles,
+                attempt
+            )?,
             "Task access changed. Check this task before preparing files."
         );
         let root = PathBuf::from(path);
@@ -738,7 +742,11 @@ pub(crate) fn prepare(store: &Store, attempt: &str) -> Result<()> {
         ensure!(
             workspace(&tx)? == observed
                 && reservation::setup_binding(&tx, attempt)?.as_ref() == Some(&binding)
-                && crate::workflow::task_access::dispatch_allowed_in(&tx, attempt)?,
+                && crate::workflow::task_access::dispatch_allowed_in(
+                    &tx,
+                    &store.compatibility_bundles,
+                    attempt
+                )?,
             "Workspace setup authorization changed."
         );
         crate::delivery::bind_workspace(&tx, attempt)?;
@@ -796,7 +804,11 @@ pub(crate) fn prepare(store: &Store, attempt: &str) -> Result<()> {
                 let db = reader.lock()?;
                 ensure!(
                     reservation::for_attempt(&db, attempt)?.as_ref() == Some(&review)
-                        && crate::workflow::task_access::dispatch_allowed_in(&db, attempt)?,
+                        && crate::workflow::task_access::dispatch_allowed_in(
+                            &db,
+                            &store.compatibility_bundles,
+                            attempt
+                        )?,
                     "Task access or workspace setup changed before the command could start."
                 );
             }

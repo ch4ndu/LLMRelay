@@ -371,6 +371,54 @@ fn prior_attempt_changes_break_the_page_boundary_and_history_masks_detail() -> R
         failure(read(&app, &scope, history("other")).unwrap_err()),
         Failure::Replaced
     );
+    let needs = || {
+        summary::queue(
+            &app,
+            &scope,
+            summary::Queue {
+                limit: 1,
+                needs_only: true,
+                ..Default::default()
+            },
+        )
+    };
+    app.store.lock()?.execute_batch(
+        "INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at)
+         VALUES('result','attempt','accepted','base','candidate','{}',1,'2026-01-01T00:00:00Z');
+         UPDATE attempts SET phase='awaiting_human_review',accepted_snapshot_id='result',
+           candidate_hash='candidate' WHERE id='attempt';
+         INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,attempt_id,folder,scope_hash,state,created_at)
+         VALUES('limited','task',1,'attempt','attempt','/private/folder','scope','active','2026-01-01T00:00:00Z');
+         UPDATE tasks SET lifecycle='awaiting_review',attention='needs_human_review' WHERE id='task';",
+    )?;
+    let ordinary = needs()?;
+    assert_eq!(ordinary["tasks"][0]["next"], "REVIEW_RESULT");
+    assert!(ordinary["tasks"][0].get("access").is_none());
+    app.store.lock()?.execute_batch(
+        "INSERT INTO task_access_terms(grant_id,terms_version,choices_json,request_hash)
+         VALUES('limited',3,'{}',printf('%064d',0));
+         INSERT INTO task_local_acceptance(grant_id,task_id,reserved_attempt,task_version,disposition)
+         SELECT 'limited',id,'attempt',version,'reserved' FROM tasks WHERE id='task';
+         UPDATE task_local_acceptance SET disposition='retired';
+         INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,
+           old_version,new_version,detail_json,created_at)
+         SELECT 'refused','refused','service','task_access.local_declined','task',id,version,version,
+           json_object('stage','decision','reason','files','message','private','grant_id','limited',
+             'attempt_id','attempt','snapshot_id','result','candidate_hash','candidate'),
+           '2026-02-01T00:00:00Z' FROM tasks WHERE id='task';",
+    )?;
+    let declined = needs()?;
+    let task = &declined["tasks"][0];
+    assert_eq!(declined["needsCount"], ordinary["needsCount"]);
+    assert_eq!(task["access"], "DECLINED");
+    assert_eq!(task["accessReason"], "CHANGED");
+    assert_eq!(task["next"], "REVIEW_RESULT");
+    assert_eq!(task["change"], "Local acceptance declined");
+    let events = read(&app, &scope, history("task"))?.to_string();
+    assert!(events.contains("Local acceptance declined"));
+    for reply in [declined.to_string(), events] {
+        assert!(!reply.contains("limited") && !reply.contains("private"));
+    }
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

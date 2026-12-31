@@ -20,6 +20,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS repair_cycle ON trip_repair_history(attempt_id
     COALESCE(CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.replacement_of') END,''));
 CREATE UNIQUE INDEX IF NOT EXISTS repair_request ON trip_repair_history(review_request_id);
 CREATE UNIQUE INDEX IF NOT EXISTS repair_operation ON trip_repair_history(operation_id);
+-- terms.sql installs the real view after its tables exist.
+CREATE VIEW IF NOT EXISTS locally_accepted_results AS
+    SELECT NULL AS operation_id,NULL AS task_id,NULL AS attempt_id WHERE 0;
 CREATE VIEW IF NOT EXISTS trip_repair_cycles AS
     SELECT a.final_repair_round AS cycle,f.* FROM final_repair_rechecks f
     JOIN attempts a ON a.id=f.attempt_id
@@ -1012,7 +1015,8 @@ WHERE l.disposition IN ('held','consumed')
  AND NOT EXISTS(SELECT 1 FROM role_results rr JOIN role_generations g ON g.id=rr.role_generation_id
      WHERE g.attempt_id=a.id AND rr.consumed_at IS NULL
        AND NOT EXISTS(SELECT 1 FROM role_result_supersessions WHERE role_result_id=rr.id))
- AND ((t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+ AND ((t.lifecycle='done' AND a.status='done' AND (a.human_acceptance_at IS NOT NULL
+       OR EXISTS(SELECT 1 FROM locally_accepted_results l WHERE l.attempt_id=a.id))
        AND EXISTS(SELECT 1 FROM snapshots v WHERE v.id=b.accepted_snapshot_id AND v.complete=1
           AND v.attempt_id=a.id AND v.workspace_id=b.workspace_id AND v.candidate_head=b.head
           AND v.manifest_hash=b.candidate_hash))
@@ -1101,7 +1105,8 @@ WHERE c.state='running' AND w.repository_identity=c.repository_identity AND p.re
               WHERE i.parent_attempt_id=a.id AND i.state IN ('reserved','paused')
                 AND child.task_id=t.id AND ((i.state='reserved' AND child.status='materialization_pending')
                   OR (i.state='paused' AND child.status='held')))) OR
-           (t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL AND EXISTS(
+           (t.lifecycle='done' AND a.status='done' AND (a.human_acceptance_at IS NOT NULL
+             OR EXISTS(SELECT 1 FROM locally_accepted_results l WHERE l.attempt_id=a.id)) AND EXISTS(
              SELECT 1 FROM snapshots v WHERE v.id=a.accepted_snapshot_id AND v.complete=1 AND v.attempt_id=a.id
                AND v.workspace_id=w.id AND v.candidate_head=o.head AND v.manifest_hash=s.candidate_hash)))
    ))
@@ -1163,7 +1168,8 @@ WHEN OLD.parked_generation IS NOT NULL AND NEW.parked_generation IS NULL AND NEW
        AND json_extract(o.result_json,'$.request.target.task_version')=b.live_version
        AND json_extract(o.result_json,'$.request.decision.action')='cancel_link'
        AND json_extract(o.result_json,'$.request.decision.link_id')=b.link_id
-       AND NOT EXISTS(SELECT 1 FROM attempts WHERE id=b.attempt_id AND human_acceptance_at IS NOT NULL))
+       AND NOT EXISTS(SELECT 1 FROM attempts WHERE id=b.attempt_id AND human_acceptance_at IS NOT NULL)
+       AND NOT EXISTS(SELECT 1 FROM locally_accepted_results l WHERE l.attempt_id=b.attempt_id))
 BEGIN SELECT RAISE(ABORT,'Cancel the unused replacement before resuming this task.'); END;
 
 -- A null result means the file moves may have started. Only publication of

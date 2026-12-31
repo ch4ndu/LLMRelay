@@ -3,6 +3,7 @@ import SwiftUI
 
 let tripReviewTerms = "New TRIP tasks include up to five automatic plan reviews, five code reviews and one fresh final review. One final repair includes a retained recheck and a fresh final follow-up. These calls can use credits. Later runs share unused allowances. Review limits and exceptions in Decisions."
 let providerPromptNotice = "Full access covers Argus Prime’s approvals for this task. Your provider may still ask you to sign in, trust a folder or approve a tool. Check Watch for prompts when a session starts or goes quiet, even if you receive no notification."
+private let limitedPromptNotice = "These permissions cover only the choices you review for this task. Your provider may still ask you to sign in, trust a folder or approve a tool. Check Watch for prompts when a session starts or goes quiet."
 
 func taskAccessIssue(providers: [String]) -> String? {
     if providers.contains("agy") {
@@ -11,11 +12,269 @@ func taskAccessIssue(providers: [String]) -> String? {
     return nil
 }
 
-func taskAccessNotice(usesClaude: Bool) -> String {
+func taskAccessNotice(usesClaude: Bool, limited: Bool = false) -> String {
     let trust = usesClaude
         ? "Claude Code may ask you to trust the test folder and project separately. "
         : ""
-    return providerPromptNotice + " " + trust + "Startup scripts (hooks), your Mac or your organization may also require approval."
+    let notice = limited ? limitedPromptNotice : providerPromptNotice
+    return notice + " " + trust + "Startup scripts (hooks), your Mac or your organization may also require approval."
+}
+
+struct TaskChoices: Equatable {
+    enum Start: String { case queue = "follow_queue", eligible = "when_eligible" }
+    enum Commands: String { case ordinary, covered }
+    enum Checks: String { case ask, reviewed }
+    enum Progression: String { case manual, trip = "reviewed_trip" }
+    enum Completion: String { case person = "human", local, fullAccess = "local_with_full_access" }
+
+    var start = Start.queue
+    var commands = Commands.ordinary
+    var checks = Checks.ask
+    var progression = Progression.manual
+    var completion = Completion.person
+
+    static let usual = Self()
+    static let fullWithLocalDecision = Self(start: .eligible, commands: .covered, checks: .reviewed,
+                                            progression: .trip, completion: .fullAccess)
+
+    var value: J {
+        ["start": .string(start.rawValue), "commands": .string(commands.rawValue), "checks": .string(checks.rawValue),
+         "progression": .string(progression.rawValue), "completion": .string(completion.rawValue)]
+    }
+    var needsReview: Bool { self != .usual }
+    var includesFullAccess: Bool { completion == .fullAccess }
+
+    func applicable(single: Bool) -> Self {
+        guard single else { return self }
+        if includesFullAccess { return .usual }
+        var kept = self
+        kept.progression = .manual
+        kept.completion = .person
+        return kept
+    }
+
+    func allowed(single: Bool) -> Bool {
+        applicable(single: single) == self && (!includesFullAccess || self == .fullWithLocalDecision)
+    }
+
+    func summary(single: Bool) -> String {
+        if includesFullAccess { return "Full access with a separate local decision" }
+        guard needsReview else { return "Usual prompts" }
+        var lines = [start == .eligible ? "Starts when eligible, even in Manual mode" : "Follows the project queue",
+                     commands == .covered ? "Eligible agent commands allowed" : "Agent commands use the usual prompts",
+                     checks == .reviewed ? "Reviewed checks can run" : "Checks ask first"]
+        if !single {
+            lines.append(progression == .trip ? "Continues after independent plan review" : "You approve the plan and file changes")
+            lines.append(completion == .local ? "Argus Prime can accept the result on this Mac" : "You review the result")
+        }
+        return lines.joined(separator: " · ")
+    }
+}
+
+extension TaskChoices {
+    init?(_ value: J) {
+        guard value.fields.count == 5,
+              let start = Start(rawValue: value["start"].text),
+              let commands = Commands(rawValue: value["commands"].text),
+              let checks = Checks(rawValue: value["checks"].text),
+              let progression = Progression(rawValue: value["progression"].text),
+              let completion = Completion(rawValue: value["completion"].text) else { return nil }
+        self.init(start: start, commands: commands, checks: checks, progression: progression, completion: completion)
+    }
+}
+
+private extension J {
+    var singleAgent: Bool { self["workflow"]["family"] == "single_agent" }
+    var isScopeHash: Bool { text.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }
+}
+
+extension J {
+    func defaultChoices(single: Bool) -> TaskChoices {
+        guard let choices = TaskChoices(self["settings"]["task_permissions"][single ? "single_agent" : "trip"]),
+              !choices.includesFullAccess else { return .usual }
+        return choices.applicable(single: single)
+    }
+
+    var savedChoices: TaskChoices? { TaskChoices(self["task_access"]["consent"]["choices"]) }
+
+    var limitedAccess: Bool { !self["choices"].isNull || !self["status"].isNull }
+    var accessTitle: String {
+        guard limitedAccess else { return "Full access" }
+        return TaskChoices(self["choices"])?.includesFullAccess == true ? "Full access with a separate local decision" : "Task permission"
+    }
+    var startsInManual: Bool {
+        self["state"] == "active" && (limitedAccess ? self["starts_in_manual"].flag : true)
+    }
+    var coversChecks: Bool {
+        self["state"] == "active" && (!limitedAccess || TaskChoices(self["choices"])?.checks == .reviewed)
+    }
+    var continuesTrip: Bool {
+        self["state"] == "active" && (!limitedAccess || TaskChoices(self["choices"])?.progression == .trip)
+    }
+    var waitsForStart: Bool {
+        self["state"] == "active" && TaskChoices(self["choices"])?.start == .queue && self["starts_in_manual"] == false
+    }
+    var pendingLocalDecision: Bool { self["pending_decision"]["grant_id"].present }
+    var revocableGrant: J {
+        self["state"].oneOf("active", "blocked") ? self["grant_id"] : self["pending_decision"]["grant_id"]
+    }
+
+    var serviceAcceptanceDate: Date? {
+        let attempt = self["active_attempt"], status = self["task_access"]["status"]
+        guard has("id", "project_id"), self["lifecycle"] == "done", attempt["status"] == "done",
+              attempt["id"].present, attempt["human_acceptance_at"].isNull,
+              self["workflow"].isNull || self["workflow"]["family"] == "trip",
+              workspaceCurrent, self["workspace_mode"] == "isolated_worktree",
+              status["state"] == "accepted_locally" else { return nil }
+        return status["decided_at"].timestampDate
+    }
+
+    var acceptedByService: Bool { serviceAcceptanceDate != nil }
+
+    var accessStatus: String? {
+        let status = self["status"]
+        let reason = status["message"].present ? " " + status["message"].text : ""
+        switch status["state"].text {
+        case "waiting": return waitsForStart ? "Authorized. Waiting for the queue or your Start." : "Authorized. Waiting to start."
+        case "active": return "Argus Prime is using this permission for the current work."
+        case "advancing": return "Argus Prime is moving this task to its next reviewed step."
+        case "paused": return "This task is paused. Its permission is still in place."
+        case "blocked": return "This permission needs your attention." + reason
+        case "deciding": return "Argus Prime is checking the result for local acceptance."
+        case "accepted_locally": return "Argus Prime accepted this result on this Mac. It wasn’t published or merged."
+        case "declined": return "Argus Prime declined local acceptance." + reason + " Review the result yourself."
+        case "withdrawn": return "This permission was withdrawn. The usual prompts apply."
+        case "expired": return "This permission ended. The usual prompts apply."
+        default: return nil
+        }
+    }
+
+    func reviewedConsent(for choices: TaskChoices) -> J? {
+        let consent = self["task_access"]["consent"], place = consent["workspace"], terms = consent["terms"]
+        guard consent["state"] == "available", TaskChoices(consent["choices"]) == choices,
+              choices.needsReview, choices.allowed(single: singleAgent), self["workspace_mode"] == "isolated_worktree",
+              consent["scope_hash"].isScopeHash, consent["task_version"] == self["version"],
+              place["folder"].text.hasPrefix("/"), place.has("starting_branch", "starting_commit", "task_branch"),
+              case .array(let agents) = consent["agents"], agents.count == (singleAgent ? 1 : RunRole.tripOrder.count),
+              agents.allSatisfy({ $0.has("provider", "model") }),
+              case .array(let checks) = consent["checks"],
+              checks.allSatisfy({ $0.has("id", "label", "command", "folder") && $0["timeout_seconds"].number != nil }),
+              checks.isEmpty || terms["check_risk"].present,
+              terms.has("start", "commands", "checks", "completion", "credits", "duration"),
+              singleAgent || terms["progression"].present,
+              terms["full_access"].present == choices.includesFullAccess,
+              case .array(let limits) = terms["limits"], case .array(let stops) = terms["stops"],
+              !limits.isEmpty, !stops.isEmpty, (limits + stops).allSatisfy(\.present),
+              terms["next_decision"]["owner"].oneOf("person", "service"), terms["next_decision"]["decision"].present
+        else { return nil }
+        return consent
+    }
+
+    func matchesConsent(_ command: J) -> Bool {
+        guard let choices = TaskChoices(command["choices"]), let consent = reviewedConsent(for: choices) else { return false }
+        return command["task_id"] == self["id"] && command["expected_version"] == consent["task_version"] &&
+            command["scope_hash"] == consent["scope_hash"] &&
+            command["starting_commit"] == consent["workspace"]["starting_commit"]
+    }
+
+    func consentDetail(_ consent: J) -> String {
+        let place = consent["workspace"], terms = consent["terms"]
+        let checks = consent["checks"].items.map(\.reviewedCheck)
+        let owner = terms["next_decision"]["owner"] == "service" ? "Argus Prime" : "You"
+        var lines = [self["title"].text, terms["full_access"].text]
+        lines.append("Separate workspace · " + place["folder"].text)
+        lines.append("Starting branch · " + place["starting_branch"].text)
+        lines.append("Starting commit · " + place["starting_commit"].text)
+        lines.append("Task branch · " + place["task_branch"].text)
+        lines.append(consent["agents"].items.map(\.reviewedAgent).joined(separator: "\n"))
+        lines.append("Start\n" + terms["start"].text)
+        lines.append("Agent commands\n" + terms["commands"].text)
+        lines.append("Checks\n" + terms["checks"].text)
+        if checks.isEmpty { lines.append("No project checks selected.") }
+        else { lines += [terms["check_risk"].text] + checks }
+        if !singleAgent { lines.append("TRIP steps\n" + terms["progression"].text) }
+        lines.append("Result\n" + terms["completion"].text)
+        lines.append("Next decision · " + owner + "\n" + terms["next_decision"]["decision"].reviewedDecision)
+        lines += [terms["credits"].text, terms["duration"].text]
+        lines.append("Limits\n" + terms["limits"].bullets)
+        lines.append("What stops this work\n" + terms["stops"].bullets)
+        lines += [self["description"].text, J.array(additionalTaskCriteria).bullets]
+        return lines.filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+}
+
+private extension J {
+    var bullets: String { items.map { "• " + $0.text }.joined(separator: "\n") }
+
+    var reviewedAgent: String {
+        let role = self["role"].present ? self["role"].text.roleTitle : "Agent"
+        let parts = [role, WorkspaceTicket.providerName(self["provider"].text), self["model"].text, self["effort"].text]
+        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    var reviewedCheck: String {
+        var lines = [self["label"].text, self["command"].text]
+        if self["executable"].present { lines.append("Program · " + self["executable"].text) }
+        let arguments = self["arguments"].items
+        if !arguments.isEmpty { lines.append("Arguments\n" + J.array(arguments).bullets) }
+        if self["shell_command"].present { lines.append("Shell command · " + self["shell_command"].text) }
+        lines.append("Folder · " + self["folder"].text)
+        lines.append("Time limit · \(self["timeout_seconds"].number ?? 0) seconds")
+        return lines.joined(separator: "\n")
+    }
+
+    var reviewedDecision: String {
+        switch text {
+        case "approve_plan": return "Approve the plan"
+        case "accept_locally": return "Accept the result on this Mac when every requirement passes"
+        case "review_result": return "Review the result"
+        default: return desktopWords(text)
+        }
+    }
+}
+
+struct TaskPermissionPicker: View {
+    @Environment(\.studio) private var studio
+    @Binding var choices: TaskChoices
+    let single: Bool
+    var allowsFullAccess = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: studio.rowGap) {
+            if !choices.includesFullAccess {
+                Picker("When to start", selection: $choices.start) {
+                    Text("Follow the project queue").tag(TaskChoices.Start.queue)
+                    Text("When eligible, even in Manual mode").tag(TaskChoices.Start.eligible)
+                }
+                Toggle("Allow eligible agent commands in the separate workspace", isOn: Binding(
+                    get: { choices.commands == .covered }, set: { choices.commands = $0 ? .covered : .ordinary }))
+                Toggle("Run the reviewed project checks without asking again", isOn: Binding(
+                    get: { choices.checks == .reviewed }, set: { choices.checks = $0 ? .reviewed : .ask }))
+                if !single {
+                    Toggle("Continue after an independent review approves the plan", isOn: Binding(
+                        get: { choices.progression == .trip }, set: { choices.progression = $0 ? .trip : .manual }))
+                    Picker("Who accepts the result", selection: $choices.completion) {
+                        Text("You review the result").tag(TaskChoices.Completion.person)
+                        Text("Argus Prime, when every requirement passes").tag(TaskChoices.Completion.local)
+                    }
+                }
+            }
+            if !single && allowsFullAccess {
+                Toggle("Full access with a separate local decision", isOn: Binding(
+                    get: { choices.includesFullAccess }, set: { choices = $0 ? .fullWithLocalDecision : .usual }))
+                if choices.includesFullAccess {
+                    Text("Includes every permission above and can resume after an interruption. Argus Prime decides on the result separately.")
+                        .font(studio.secondary).foregroundColor(studio.muted)
+                }
+            }
+            if single {
+                Text("You review every Single agent result.").font(studio.secondary).foregroundColor(studio.muted)
+            } else if choices.completion != .person {
+                Text("Local acceptance stays on this task’s branch. Pushing and merging are separate decisions.")
+                    .font(studio.secondary).foregroundColor(studio.muted)
+            }
+        }.fixedSize(horizontal: false, vertical: true)
+    }
 }
 
 struct PreparationScope {
@@ -31,6 +290,8 @@ struct PreparationScope {
     var checks: [String]? = nil
     var guides: [String]? = nil
     var fullAccess = false
+    var choices: TaskChoices? = nil
+    var needsGrant: Bool { fullAccess || choices != nil }
     var grants: [String: PreparationGrant] = [:]
     var runtimeBatch: RuntimeCheckBatch?
     var projectSetup = false
@@ -38,7 +299,8 @@ struct PreparationScope {
     var replacement: ReplacementCheck?
     var execution: J { state["workflow_execution"].items.first { $0["project_id"].text == project.id } ?? .null }
     var usesClaude: Bool { writer.map { $0.provider == "claude" } ?? roles.values.contains { $0.provider == "claude" } }
-    var checkNotice: String { fullAccess ? "\n\n" + taskAccessNotice(usesClaude: usesClaude) : "" }
+    var accessNotice: String { taskAccessNotice(usesClaude: usesClaude, limited: choices != nil) }
+    var checkNotice: String { needsGrant ? "\n\n" + accessNotice : "" }
 
     func teamSetups(matching id: J) -> [J] {
         state["trip_setups"].items.filter {
@@ -202,6 +464,35 @@ extension PreparationScope {
         return .send(PreparationCommand("queue", "Authorizing this task", command, grant: grant))
     }
 
+    var saveChoicesStep: PreparationStep? {
+        guard let choices, task.savedChoices != choices else { return nil }
+        return .send(PreparationCommand("choices", "Saving task permissions",
+                                        task.taskCommand("set_task_access_choices", ["choices": choices.value])))
+    }
+
+    func choicesStep(_ choices: TaskChoices) -> PreparationStep {
+        if let issue = task.savedRunIssue(in: state, project: project) { return .blocked(issue) }
+        guard let consent = task.reviewedConsent(for: choices) else {
+            let reason = task["task_access"]["consent"]["reason"]
+            return .blocked((reason.present ? reason.text : "Couldn’t verify these permissions.") +
+                " The task stays in Drafts. Choose Queue task for the usual prompts.")
+        }
+        let queue = TicketQueueState(task: task, project: project, decisions: state["decisions"].items)
+        guard queue.canQueue else { return .blocked(queue.progress.message) }
+        let details = [task.consentDetail(consent), task.taskConcurrency,
+                       state.workspacePlan(for: task).workspaceRunSummary, writer == nil ? tripReviewTerms : "", accessNotice]
+        let grant = PreparationGrant("task-permissions", "Authorize and queue",
+            details.filter { !$0.isEmpty }.joined(separator: "\n\n"),
+            presentation: PreparationPresentation(heading: choices.includesFullAccess
+                ? "Allow Full access with a separate local decision?" : "Allow these permissions for this task?",
+                button: "Authorize and queue"))
+        let command = task.taskCommand("authorize_task_access_choices", [
+            "scope_hash": consent["scope_hash"], "starting_commit": consent["workspace"]["starting_commit"],
+            "choices": choices.value
+        ])
+        return .send(PreparationCommand("queue", "Authorizing this task", command, grant: grant))
+    }
+
     var queueStep: PreparationStep {
         if let issue = task.savedRunIssue(in: state, project: project) { return .blocked(issue) }
         let queue = TicketQueueState(task: task, project: project, decisions: state["decisions"].items)
@@ -245,6 +536,8 @@ final class TaskPreparation: ObservableObject {
     private let profileID: String
     let main: Bool
     let fullAccess: Bool
+    let choices: TaskChoices?
+    var needsGrant: Bool { fullAccess || choices != nil }
     private var version: J
     private var replies: [String: J] = [:]
     private var grants: [String: PreparationGrant] = [:]
@@ -349,7 +642,7 @@ final class TaskPreparation: ObservableObject {
         PreparationScope(state: state, project: state.row("projects", projectID),
                          task: projectSetup ? .null : state.row("tasks", taskID), roles: roles, writer: writer,
                          configurationID: configurationID, profileID: profileID, main: main, replies: replies,
-                         checks: checks, guides: guides, fullAccess: fullAccess, grants: grants, runtimeBatch: runtimeBatch,
+                         checks: checks, guides: guides, fullAccess: fullAccess, choices: choices, grants: grants, runtimeBatch: runtimeBatch,
                          projectSetup: projectSetup, paidTests: paidTests, replacement: replacement)
     }
     @Published private(set) var needsReview = false
@@ -434,7 +727,7 @@ final class TaskPreparation: ObservableObject {
     }
 
     init(identity: DesktopIdentity, project: J, task: J,
-         writer: TicketRole?, configuration: String, profile: String, main: Bool, fullAccess: Bool = false,
+         writer: TicketRole?, configuration: String, profile: String, main: Bool, fullAccess: Bool = false, choices: TaskChoices? = nil,
          setupRoles: [String: TicketRole]? = nil, paidTests: Bool = false, replacement: ReplacementCheck? = nil,
          workspacePlan: J = .null) {
         self.identity = identity
@@ -451,6 +744,7 @@ final class TaskPreparation: ObservableObject {
         self.profileID = profile
         self.main = main
         self.fullAccess = fullAccess
+        self.choices = choices
         self.roles = setupRoles ?? (writer == nil ? PreparationScope.team(task, in: project) : [:])
         self.title = setupRoles != nil ? "Project setup · " + project["display_name"].text :
             task["title"].text
@@ -478,7 +772,7 @@ final class TaskPreparation: ObservableObject {
               TicketFolderReview.binding(project, model.identity) == folder else { return false }
         if projectSetup {
             if let reviewBinding, reviewBinding != scope(in: model.state).reviewBinding { return false }
-            return taskID.isEmpty && !main && !fullAccess
+            return taskID.isEmpty && !main && !needsGrant
         }
         let task = model.state.row("tasks", taskID)
         guard !taskID.isEmpty, task.id == taskID, task["project_id"].text == projectID, !task["archived"].flag,
@@ -486,7 +780,7 @@ final class TaskPreparation: ObservableObject {
             return false
         }
         if let replacement {
-            return !fullAccess && writer == nil && task["version"] == version &&
+            return !needsGrant && writer == nil && task["version"] == version &&
                 replacement.matches(task, state: model.state) &&
                 roles["implementer"] == TicketRole(task.setting("implementer")["config"])
         }
@@ -597,8 +891,17 @@ final class TaskPreparation: ObservableObject {
             return !projectSetup && fullAccess && step.id == "queue" &&
                 step.grant?.key == "task-access" && grants["task-access"] == nil &&
                 command["task_id"].text == taskID && command["expected_version"] == version && command["scope_hash"].present
+        case "set_task_access_choices":
+            return !projectSetup && !fullAccess && !main && step.id == "choices" && step.grant == nil && choices != nil &&
+                command["task_id"].text == taskID && command["expected_version"] == version &&
+                TaskChoices(command["choices"]) == choices
+        case "authorize_task_access_choices":
+            return !projectSetup && !fullAccess && !main && step.id == "queue" && choices?.needsReview == true &&
+                step.grant?.key == "task-permissions" && grants["task-permissions"] == nil &&
+                command["task_id"].text == taskID && command["expected_version"] == version &&
+                command.has("scope_hash", "starting_commit") && TaskChoices(command["choices"]) == choices
         case "activate_task_profile", "make_ready":
-            if command["kind"] == "make_ready" && (fullAccess || command.fields["checkout_authorization"] != nil) { return false }
+            if command["kind"] == "make_ready" && (needsGrant || command.fields["checkout_authorization"] != nil) { return false }
             return !projectSetup && step.grant != nil && command["task_id"].text == taskID && command["expected_version"] == version
         case "control":
             return writer != nil && step.grant != nil && command["action"].oneOf("run_next", "continue") &&
@@ -621,7 +924,7 @@ final class TaskPreparation: ObservableObject {
         }
         if let batch = step.runtimeBatch { runtimeBatch = batch }
         replies[step.id] = response
-        if step.body["kind"] == "activate_task_profile" || step.id == "queue" {
+        if step.body["kind"] == "activate_task_profile" || step.id == "queue" || step.id == "choices" {
             guard let old = version.number, let new = response["result"]["version"].number,
                   old < Int64.max, new == old + 1 else {
                 block("The task changed during preparation. Review its settings.")
@@ -656,7 +959,7 @@ final class TaskPreparation: ObservableObject {
     // start was acknowledged. WriterTest revalidates the admission, profile,
     // task and attempt against the replacement snapshot before any next step.
     private var acknowledgedWriterTest: Bool {
-        guard projectSetup, paidTests, singleAgent, !main, !fullAccess,
+        guard projectSetup, paidTests, singleAgent, !main, !needsGrant,
               let prepared = (replies["writer-refresh"] ?? replies["writer-prepare"])?["result"],
               let queued = replies["writer-test"]?["result"], queued["state"] == "probe_queued",
               prepared["entity_id"].present, queued["entity_id"] == prepared["entity_id"],
@@ -810,7 +1113,7 @@ final class TaskPreparation: ObservableObject {
         guard profiles.count == RunRole.tripOrder.count else { throw DesktopError.stale }
         let local = try await RuntimeInspection.inspect(profiles, model: model)
         for (role, profile) in zip(RunRole.tripOrder, profiles) {
-            if let issue = local.issue(profile, role: role, fullAccess: fullAccess) {
+            if let issue = local.issue(profile, role: role, fullAccess: needsGrant) {
                 return role.roleTitle + " · " + issue
             }
         }
@@ -826,21 +1129,29 @@ final class TaskPreparation: ObservableObject {
         if !projectSetup, let issue = scope.state.workspaceRunIssue(for: scope.task) {
             return .blocked(issue)
         }
-        if fullAccess {
+        if needsGrant {
             let providers = writer.map { [$0.provider] } ?? roles.values.map(\.provider)
             if let issue = taskAccessIssue(providers: providers) { return .blocked(issue) }
             let access = scope.task["task_access"]
             guard access["state"].oneOf("available", "needs_preparation") else {
-                let reason = access["reason"].present ? access["reason"].text : "Full access isn’t available."
+                let reason = access["reason"].present ? access["reason"].text : "Task permissions aren’t available."
                 return .blocked(reason + " Choose Queue task for the usual prompts.")
             }
+        }
+        if let step = scope.saveChoicesStep {
+            guard replies["choices"] == nil else { return .blocked("Review the saved task permissions before continuing.") }
+            return step
+        }
+        let consent = scope.task["task_access"]["consent"]
+        if choices != nil, consent["state"] == "unavailable" {
+            return .blocked(consent["reason"].text + " Choose Queue task for the usual prompts.")
         }
         let firstInspection = !reviewedFolder
         if writer == nil {
             guard roles.count == RunRole.tripOrder.count, roles.values.allSatisfy(\.complete) else {
                 return .blocked("Choose a complete TRIP team in Project setup.")
             }
-            if fullAccess && firstInspection, let issue = try await teamAccessIssue(model) { return .blocked(issue) }
+            if needsGrant && firstInspection, let issue = try await teamAccessIssue(model) { return .blocked(issue) }
         }
         if firstInspection {
             let isolated = !projectSetup
@@ -879,8 +1190,9 @@ final class TaskPreparation: ObservableObject {
                 return .ready
             }
             // Recheck after paid setup if this took more than one turn.
-            if fullAccess && !firstInspection, let issue = try await teamAccessIssue(model) { return .blocked(issue) }
+            if needsGrant && !firstInspection, let issue = try await teamAccessIssue(model) { return .blocked(issue) }
         }
+        if let choices { return scope.choicesStep(choices) }
         return fullAccess ? scope.taskAccessStep : scope.queueStep
     }
 }
@@ -921,14 +1233,15 @@ extension DesktopModel {
         preparation?.advance(self)
     }
 
-    func prepareCreatedTask(_ result: J, selection: J, startingBranch: J?, fullAccess: Bool) {
+    func prepareCreatedTask(_ result: J, selection: J, startingBranch: J?, fullAccess: Bool,
+                            choices: TaskChoices? = nil, savesOnly: Bool = false) {
         if let identity, result["entity_id"].present {
-            preparingCreation = (identity, projectID, result["entity_id"].text, result["version"], selection, startingBranch, fullAccess)
+            preparingCreation = (identity, projectID, result["entity_id"].text, result["version"], selection, startingBranch, fullAccess, choices, savesOnly)
         }
     }
 
     func beginCreatedPreparationIfNeeded() {
-        guard let (origin, project, id, version, selection, branch, fullAccess) = preparingCreation else { return }
+        guard let (origin, project, id, version, selection, branch, fullAccess, choices, savesOnly) = preparingCreation else { return }
         preparingCreation = nil
         guard identity == origin, projectID == project, taskID == id, task["lifecycle"] == "backlog" else { return }
         let workflow = task["workflow"]
@@ -941,10 +1254,14 @@ extension DesktopModel {
             showError("The saved workspace or workflow differs from your choice. Review the task before queueing it.")
             return
         }
-        beginTaskPreparation(fullAccess: fullAccess)
+        if savesOnly, let choices {
+            saveTaskChoices(choices)
+        } else {
+            beginTaskPreparation(fullAccess: fullAccess, choices: choices)
+        }
     }
 
-    func beginTaskPreparation(fullAccess: Bool = false) {
+    func beginTaskPreparation(fullAccess: Bool = false, choices: TaskChoices? = nil) {
         guard canStartPreparation, let identity, page == .inbox || page == .tickets,
               !taskID.isEmpty, task.id == taskID, task["project_id"].text == projectID,
               task["lifecycle"] == "backlog", task["active_attempt"].isNull, !task["archived"].flag,
@@ -956,10 +1273,17 @@ extension DesktopModel {
             showError(issue)
             return
         }
-        startSavedPreparation(identity: identity, fullAccess: fullAccess)
+        if let choices {
+            guard !fullAccess, choices.needsReview, choices.allowed(single: task.singleAgent),
+                  task["workspace_mode"] == "isolated_worktree" else {
+                showError("Review this task’s permission choices before continuing.")
+                return
+            }
+        }
+        startSavedPreparation(identity: identity, fullAccess: fullAccess, choices: choices)
     }
 
-    private func startSavedPreparation(identity: DesktopIdentity, fullAccess: Bool) {
+    private func startSavedPreparation(identity: DesktopIdentity, fullAccess: Bool, choices: TaskChoices? = nil) {
         let selection = task["workflow"]
         let configuration = selection["execution_config_revision_id"].text
         let profile = selection["profile_revision_id"].text
@@ -979,7 +1303,7 @@ extension DesktopModel {
         }
         preparation = TaskPreparation(identity: identity, project: project, task: task, writer: writer,
                                       configuration: configuration, profile: profile,
-                                      main: false, fullAccess: fullAccess,
+                                      main: false, fullAccess: fullAccess, choices: choices,
                                       workspacePlan: state.workspacePlan(for: task))
         preparation?.advance(self)
     }

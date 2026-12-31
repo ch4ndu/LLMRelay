@@ -48,11 +48,13 @@ pairing: |
 reads:
   Page: "{features:[Feature], projects:[Project], total:int, needsCount:int, offset:int, tasks:[Task], queueViewVersion?:1, scopedTotal?:int}"
   Project: "{project:Id, title:string, setup?:checking|mac}"
-  Task: "{project:Id, task:Id, title:string, phase:string, updatedAt:ms, attempt?:Id, progress?:string, wait?:Wait, slots:int, group?:Group, priority?:signed64, owner?:Owner, next?:Next, reviewReason?:ReviewReason, changeAt?:ms, change?:string}"
+  Task: "{project:Id, task:Id, title:string, phase:string, updatedAt:ms, attempt?:Id, progress?:string, wait?:Wait, slots:int, group?:Group, priority?:signed64, owner?:Owner, next?:Next, reviewReason?:ReviewReason, access?:Access, accessReason?:AccessReason, changeAt?:ms, change?:string}"
   Group: "RUNNING | NEEDS | WAITING | DONE"
   Owner: "USER | MAC | MANAGER | AGENT | NONE | UNKNOWN"
   Next: "REVIEW_PERMISSION | CHECK_QUESTION | REPLY | WATCH | REVIEW_PLAN | REVIEW_RESULT | REVIEW_AGAIN | OPEN_MAC | WAIT | COMPLETE | UNKNOWN"
   ReviewReason: "REVIEWER_EXITED | DELIVERY_FAILED"
+  Access: "WAITING | ACTIVE | ADVANCING | PAUSED | BLOCKED | DECIDING | ACCEPTED_LOCALLY | DECLINED | WITHDRAWN | EXPIRED | UNKNOWN"
+  AccessReason: "WITHDRAWN | PERMISSION | CHANGED | REVIEW | CHECKS | HOLD | UNCONFIRMED"
   signed64: "integer from -9223372036854775808 through 9223372036854775807"
   Wait: "QUESTION | PERMISSION | WATCH | BLOCKED | UNKNOWN"
   Detail: "{summary:Task, team:[Member], watchRequired?:boolean, recoveryRequired?:boolean, manager?:Recipient, question?:Id, questionText?:string, guidance:[Message], permissions:[Permission]}"
@@ -80,6 +82,19 @@ reads:
     a wait. reviewReason is optional on NEEDS and names a verified review
     replacement on the Mac, including alongside another wait. next grants
     no authority. Check current Detail targets before offering an action.
+    access is the read-only status of a permission reviewed on the Mac for
+    the current task and attempt. Absence means older or no such permission,
+    or a person's acceptance. It never offers, implies or edits a permission.
+    Treat unknown names as UNKNOWN. accessReason accompanies only BLOCKED and DECLINED,
+    and an unknown name means UNCONFIRMED. group, wait, owner and next remain
+    the only current wait and next step, whatever access says.
+    ADVANCING means the Mac is about to record a plan step the permission
+    covers. DECIDING means it is checking a saved result for local acceptance.
+    Either task is WAITING with owner MAC and next WAIT, unless another wait
+    applies. Held or unconfirmed evidence returns to a person.
+    ACCEPTED_LOCALLY is the Mac's own decision. Never present it as
+    a person's acceptance or as merged or published. DECLINED leaves the
+    result to a person under REVIEW_RESULT.
     watchRequired is true for a current Mac Watch wait, even when a permission
     has precedence. Absence means false. It identifies no session or command.
     recoveryRequired is true for a current Mac recovery hold, including when

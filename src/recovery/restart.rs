@@ -270,11 +270,14 @@ pub(super) fn load_restart_session_facts(
             use crate::workflow::task_access::restart_allowed_in;
             // A task grant replaces only the project queue check. Revocation
             // requires a new, explicit request even for a previously queued batch.
-            if let Some(allowed) = restart_allowed_in(connection, &facts.attempt_id, true)? {
+            if let Some(allowed) = restart_allowed_in(connection, bundles, &facts.attempt_id, true)?
+            {
                 facts.queue_open = true;
                 if !allowed {
                     facts.task_access_hold = Some(
-                        if restart_allowed_in(connection, &facts.attempt_id, false)? == Some(true) {
+                        if restart_allowed_in(connection, bundles, &facts.attempt_id, false)?
+                            == Some(true)
+                        {
                             RestartGate::ExplicitResumeRequired
                         } else {
                             RestartGate::TaskAccessChanged

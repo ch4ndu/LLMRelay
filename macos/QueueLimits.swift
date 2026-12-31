@@ -113,7 +113,7 @@ struct QueueLimitEditor: View {
                                 Stepper("Failures in a row · \(draft.failures)", value: $draft.failures, in: 1...20)
                                 DesktopHelp("Consecutive failures", "Each automatic task counts once when an agent, workspace or check fails, or the task needs recovery. Reaching review without a failure breaks the streak. Review the failures before resetting the counts or raising the limit.")
                             }
-                            Text("Either limit pauses new automatic work, including agent tests and tasks with Full access. You can still start tasks individually.")
+                            Text("Either limit pauses new automatic work, including agent tests and tasks authorized to start automatically. You can still start tasks individually.")
                                 .foregroundColor(studio.muted)
                         }
                         Divider()

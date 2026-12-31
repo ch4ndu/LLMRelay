@@ -113,8 +113,10 @@ fn scope(db: &Connection, task: &str, affected: &[EndDependent]) -> Result<Strin
     if crate::workspace::cleanup::replacement_protected(db, task)? {
         bail!("Review the linked replacement before ending this task.");
     }
+    let acceptance = super::task_access::accepted_result(db)?.identity;
     let binding: String = db.prepare_cached(
-        "SELECT json_array(t.id,t.version,t.lifecycle,t.archived_at,t.project_id,t.title,t.description,
+        &format!(
+            "SELECT json_array(t.id,t.version,t.lifecycle,t.archived_at,t.project_id,t.title,t.description,
             t.acceptance_criteria_json,t.role_overrides_json,p.repository_identity,p.repository_path,
             p.base_revision,s.workspace_mode,s.selection_hash,s.selection_revision,e.end_id,e.choice,
             (SELECT start_id FROM task_start_requests WHERE task_id=t.id),
@@ -127,7 +129,7 @@ fn scope(db: &Connection, task: &str, affected: &[EndDependent]) -> Result<Strin
                 LEFT JOIN sessions s ON s.role_generation_id=g.id WHERE a.task_id=t.id),
             (SELECT id FROM task_access_grants WHERE task_id=t.id AND state IN ('queued','active')),
             (SELECT json_group_array(json_array(a.id,a.parent_attempt_id,a.base_revision,a.candidate_hash,
-                a.accepted_snapshot_id,a.human_acceptance_at,w.id,w.repository_identity,w.path,w.base_revision)
+                a.accepted_snapshot_id,{acceptance},w.id,w.repository_identity,w.path,w.base_revision)
                 ORDER BY a.created_at,a.rowid) FROM attempts a LEFT JOIN workspaces w ON w.attempt_id=a.id
                 WHERE a.task_id=t.id),
             (SELECT json_group_array(json_array(r.id,q.role,q.attempt_id,q.fixture_project_id,q.workspace_path)
@@ -137,7 +139,8 @@ fn scope(db: &Connection, task: &str, affected: &[EndDependent]) -> Result<Strin
                 FROM task_dependencies WHERE task_id=t.id))
          FROM tasks t JOIN projects p ON p.id=t.project_id
          LEFT JOIN task_workflow_selections s ON s.task_id=t.id
-         LEFT JOIN task_ends e ON e.task_id=t.id WHERE t.id=?1")?.query_row([task], |r| r.get(0))?;
+         LEFT JOIN task_ends e ON e.task_id=t.id WHERE t.id=?1"
+        ))?.query_row([task], |r| r.get(0))?;
     json_hash(&(binding, affected))
 }
 
@@ -154,16 +157,18 @@ fn resume_conflicts(db: &Connection, task: &str, fenced: bool) -> Result<Vec<Res
 }
 
 pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
+    let accepted = super::task_access::accepted_result(db)?.accepted;
     let original = super::uses_original_folder(db, task)?;
     let mut record = db.prepare_cached(
-        "WITH RECURSIVE accepted_branch AS (
+        &format!(
+            "WITH RECURSIVE accepted_branch AS (
             SELECT o.task_id FROM task_branch_owners o JOIN claims c ON c.attempt_id=o.attempt_id
             JOIN attempts a ON a.id=o.attempt_id AND a.task_id=o.task_id AND a.status='done'
             JOIN snapshots s ON s.id=a.accepted_snapshot_id AND s.attempt_id=a.id AND s.complete=1
             JOIN sealed_local_candidates r ON r.attempt_id=a.id AND r.candidate_hash=s.manifest_hash
             WHERE o.task_id=?1 AND o.state='owned' AND c.task_id=o.task_id AND c.state='running'
               AND s.workspace_id=o.workspace_id AND s.candidate_head=o.head AND s.manifest_hash=a.candidate_hash
-              AND a.human_acceptance_at IS NOT NULL),
+              AND {accepted}),
          -- Request changes can carry the parent's review snapshot into the child.
          review_lineage(attempt_id,source_id,successor) AS (
             SELECT a.id,NULL,NULL FROM attempts a JOIN tasks t ON t.id=a.task_id
@@ -213,7 +218,7 @@ pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
                  THEN 'Use Project setup to manage this check.'
                  WHEN (t.lifecycle='done' OR EXISTS(SELECT 1 FROM workflow_result_bindings b JOIN attempts a
                     ON a.id=b.attempt_id WHERE a.task_id=t.id AND b.state='accepted')
-                    OR EXISTS(SELECT 1 FROM attempts a WHERE a.task_id=t.id AND a.human_acceptance_at IS NOT NULL)
+                    OR EXISTS(SELECT 1 FROM attempts a WHERE a.task_id=t.id AND {accepted})
                     OR EXISTS(SELECT 1 FROM attempts a WHERE a.task_id=t.id AND a.accepted_snapshot_id IS NOT NULL
                       AND NOT EXISTS(SELECT 1 FROM reviewed r WHERE r.snapshot=a.accepted_snapshot_id
                         AND (r.id=a.id OR (r.successor=a.id AND a.phase!='awaiting_human_review')))))
@@ -241,7 +246,8 @@ pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
                            ELSE 'Finish database recovery before ending tasks.' END END,
             EXISTS(SELECT 1 FROM accepted_branch)
          FROM tasks t JOIN projects p ON p.id=t.project_id LEFT JOIN task_ends e ON e.task_id=t.id
-         WHERE t.id=?1")?.query_row([task], |r| {
+         WHERE t.id=?1"
+        ))?.query_row([task], |r| {
             let stored = r.get::<_,Option<String>>(1)?;
             let unavailable = r.get::<_,Option<String>>(8)?;
             let phase = match stored.as_deref() {
@@ -1496,15 +1502,18 @@ fn finish(tx: &Transaction<'_>, review: &TaskEndDto, now: &str) -> Result<Option
     } else {
         None
     };
+    let accepted = super::task_access::accepted_result(tx)?.accepted;
     tx.execute(
-        "UPDATE task_ends SET phase='ended',reason=CASE
+        &format!(
+            "UPDATE task_ends SET phase='ended',reason=CASE
             WHEN choice='start_over' AND ?2 IS NULL
             THEN 'Ended. Start over could not copy the original folder task. Create a new draft with a separate workspace.'
             WHEN EXISTS(
-            SELECT 1 FROM attempts WHERE task_id=?1 AND human_acceptance_at IS NOT NULL)
+            SELECT 1 FROM attempts a WHERE a.task_id=?1 AND {accepted})
             THEN 'Ended. The accepted local result and task branch were kept.'
             ELSE 'Ended without accepting a result. Any workspace was kept.' END,
-        draft_id=?2,updated_at=?3 WHERE task_id=?1",
+        draft_id=?2,updated_at=?3 WHERE task_id=?1"
+        ),
         params![task, draft, now],
     )?;
     tx.execute(

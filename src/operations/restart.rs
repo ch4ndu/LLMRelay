@@ -117,8 +117,12 @@ impl Application {
                     continue;
                 }
                 // A batch selected before revocation is not fresh consent to resume.
-                if crate::workflow::task_access::restart_allowed_in(&connection, &attempt, true)?
-                    == Some(false)
+                if crate::workflow::task_access::restart_allowed_in(
+                    &connection,
+                    &self.store.compatibility_bundles,
+                    &attempt,
+                    true,
+                )? == Some(false)
                 {
                     continue;
                 }

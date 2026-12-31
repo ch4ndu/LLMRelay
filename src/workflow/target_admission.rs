@@ -1,9 +1,11 @@
 use super::{progression, start};
 use crate::delivery::target::gate::{self, Step};
 use crate::domain::{HumanCommand, KnowledgePreparationAction};
+use crate::provider_compatibility::BundleSet;
 use crate::store::{json_hash, Store};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
@@ -16,6 +18,7 @@ pub(crate) const PUBLICATION_CHANGED: &str =
 pub(crate) struct Proof {
     attempt: String,
     boundary: Boundary,
+    bundles: Arc<BundleSet>,
     permit: Option<gate::Permit>,
 }
 
@@ -29,6 +32,7 @@ impl Proof {
         Ok(Self {
             attempt: attempt.into(),
             boundary: Boundary::Work(step),
+            bundles: Arc::clone(&store.compatibility_bundles),
             permit: gate::prepare(store, attempt, step)?,
         })
     }
@@ -43,7 +47,9 @@ impl Proof {
             permit.recheck(db, attempt, step).context(gate::Held)
         } else {
             ensure!(
-                gate::pin(db, attempt).context(gate::Held)?.is_none(),
+                gate::pin(db, &self.bundles, attempt)
+                    .context(gate::Held)?
+                    .is_none(),
                 gate::Held
             );
             current(db, attempt)
@@ -541,6 +547,7 @@ pub(super) fn human(store: &Store, command: &HumanCommand) -> Result<Option<Proo
                 return Ok(Some(Proof {
                     attempt,
                     boundary: Boundary::Materialization(pin),
+                    bundles: Arc::clone(&store.compatibility_bundles),
                     permit: None,
                 }));
             }

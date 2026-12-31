@@ -1357,13 +1357,33 @@ pub(crate) fn execute_authorized(
     app: &crate::operations::Application,
     attempt: &str,
     command: &HumanCommand,
+    authority: &task_access::PlanAuthority,
 ) -> Result<OperationResult> {
     app.store.require_execution_unheld("task access")?;
     let target = target_admission::Proof::read(&app.store, attempt, TargetStep::InitialWork)?;
     let mut connection = app.store.admission_connection()?;
     let read = connection.transaction()?;
-    let grant = task_access::grant_id_in(&read, attempt)?
-        .context("Task access changed. Refresh the task.")?;
+    let (plan, step) = match command {
+        HumanCommand::ApprovePlan { plan_hash, .. } => (plan_hash, task_access::PlanStep::Approval),
+        HumanCommand::Trip {
+            action: crate::domain::TripHumanAction::AuthorizeImplementation { plan_hash, .. },
+            ..
+        } => (plan_hash, task_access::PlanStep::Implementation),
+        _ => bail!("This decision needs separate approval."),
+    };
+    ensure!(
+        task_access::PlanAuthority::select(
+            &read,
+            &app.store.compatibility_bundles,
+            attempt,
+            plan,
+            step,
+        )?
+        .as_ref()
+            == Some(authority),
+        "Task access changed. Refresh the task."
+    );
+    authority.inspect(app)?;
     let inspected = crate::workspace::admission::Inspected::read(&read, attempt)?;
     crate::trip::require_attempt_ready_state(&read, attempt, None)?;
     crate::trip::verify_policy_files(&read, attempt)?;
@@ -1401,7 +1421,10 @@ pub(crate) fn execute_authorized(
     };
     read.commit()?;
     let tx = inspected.write(&mut connection)?;
-    task_access::recheck_grant_in(&tx, attempt, &grant)?;
+    ensure!(
+        authority.current(&tx, &app.store.compatibility_bundles, attempt, plan, step)?,
+        "Task access changed. Refresh the task."
+    );
     crate::trip::require_attempt_ready_state(&tx, attempt, None)?;
     target.recheck(&tx, attempt, TargetStep::InitialWork)?;
     let op = command.operation_id();
@@ -1449,10 +1472,12 @@ pub(crate) fn execute_authorized(
         }
         _ => bail!("This decision needs separate approval."),
     };
+    let mut detail = serde_json::json!({"grant_id":authority.grant(),"attempt_id":attempt,
+        "decision":command,"state":result.state});
+    authority.record(&mut detail);
     tx.execute("INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,new_version,detail_json,created_at)
         VALUES(?1,?2,'service','task_access.decision','task',?3,?4,?5,?6)",
-        params![uuid::Uuid::new_v4().to_string(),op,result.entity_id,result.version,
-            serde_json::json!({"grant_id":grant,"attempt_id":attempt,"decision":command,"state":result.state}).to_string(),now])?;
+        params![uuid::Uuid::new_v4().to_string(),op,result.entity_id,result.version,detail.to_string(),now])?;
     tx.commit()?;
     Ok(result)
 }
@@ -1612,6 +1637,7 @@ fn human_admission(command: &HumanCommand) -> bool {
             | HumanCommand::StartTask { .. }
             | HumanCommand::MakeReady { .. }
             | HumanCommand::AuthorizeTaskAccess { .. }
+            | HumanCommand::AuthorizeTaskAccessChoices { .. }
             | HumanCommand::CreateTask { .. }
             | HumanCommand::RecordIntegration { .. }
             | HumanCommand::Progression { .. }
@@ -1877,7 +1903,11 @@ fn execute_human_once(
     let inherited = if let HumanCommand::ReplaceReviewer { attempt_id, .. } = command {
         crate::delivery::round::live(store, attempt_id)?;
         let reader = store.admission_connection()?;
-        Some(gate::inherited::Inspection::read(&reader, attempt_id)?)
+        Some(gate::inherited::Inspection::read(
+            &reader,
+            &store.compatibility_bundles,
+            attempt_id,
+        )?)
     } else {
         None
     };
@@ -2077,7 +2107,11 @@ fn execute_human_once(
             paused_attempt = paused_continue_attempt(&admission_db, command)?;
             if let Some(attempt) = paused_attempt.as_deref() {
                 let read = admission_db.transaction()?;
-                let access = task_access::InspectedGrant::read(&read, attempt, false)?;
+                let access = task_access::InspectedGrant::read(
+                    &read,
+                    &store.compatibility_bundles,
+                    attempt,
+                )?;
                 read.rollback()?;
                 paused_grant = Some((attempt, access));
             } else if let HumanCommand::RequestPlanChanges {
@@ -2536,6 +2570,7 @@ fn execute_human_once(
             )?;
             project_setup::pin_default_trip(&transaction, &id, &now)?;
             crate::workspace::branch::bind(&transaction, &id, starting_branch.as_deref(), choice)?;
+            task_access::copy_defaults(&transaction, project_id, &id)?;
             if *ready {
                 project_setup::require_trip_choice(&transaction, project_id, &id)?;
             }
@@ -2771,6 +2806,29 @@ fn execute_human_once(
                 "draft_deleted",
             )
         }
+        HumanCommand::SetTaskAccessChoices {
+            task_id,
+            expected_version,
+            choices,
+            ..
+        } => {
+            require_task_state(&transaction, task_id, *expected_version, &["backlog"])?;
+            require_task_editable(&transaction, task_id, *expected_version)?;
+            task_access::save_choices(&transaction, task_id, *choices)?;
+            bump_task(&transaction, task_id, *expected_version, &now)?;
+            crate::knowledge::advance_task_knowledge_version_in(
+                &transaction,
+                task_id,
+                *expected_version,
+            )?;
+            result(
+                operation_id,
+                "task",
+                task_id.clone(),
+                Some(expected_version + 1),
+                "task_access_choices_saved",
+            )
+        }
         HumanCommand::RevokeTaskAccess {
             task_id,
             expected_version,
@@ -2903,8 +2961,18 @@ fn execute_human_once(
             task_id,
             expected_version,
             ..
+        }
+        | HumanCommand::AuthorizeTaskAccessChoices {
+            task_id,
+            expected_version,
+            ..
         } => {
             let starting = matches!(command, HumanCommand::StartTask { .. });
+            let authorizing = matches!(
+                command,
+                HumanCommand::AuthorizeTaskAccess { .. }
+                    | HumanCommand::AuthorizeTaskAccessChoices { .. }
+            );
             let allowed: &[&str] = if starting {
                 &["backlog", "ready"]
             } else {
@@ -2927,7 +2995,7 @@ fn execute_human_once(
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             if starting {
-                start::require_available(&transaction, task_id)?;
+                start::require_available(&transaction, &store.compatibility_bundles, task_id)?;
             }
             if !unarchived {
                 bail!("archived drafts must be restored before Queue task")
@@ -2969,7 +3037,7 @@ fn execute_human_once(
                 project_setup::require_trip_choice(&transaction, &project_id, task_id)?;
                 let runtime =
                     runtime.context("Ready admission requires the service capability runtime")?;
-                if matches!(command, HumanCommand::AuthorizeTaskAccess { .. }) {
+                if authorizing {
                     crate::trip::require_unattended_profiles(&transaction, task_id, runtime)?;
                 } else {
                     crate::trip::require_task_profiles_activated(&transaction, task_id, runtime)?;
@@ -2983,8 +3051,20 @@ fn execute_human_once(
             } else {
                 crate::workspace::reservation::prepare_queue(&transaction, task_id)?
             };
-            let access = if starting || matches!(command, HumanCommand::AuthorizeTaskAccess { .. })
+            if let (
+                Some(queue),
+                HumanCommand::AuthorizeTaskAccessChoices {
+                    starting_commit, ..
+                },
+            ) = (&queue, command)
             {
+                // The scope hash keeps a saved workspace's original commit when its branch advances.
+                anyhow::ensure!(
+                    queue.base == *starting_commit,
+                    "The starting branch moved. Review the task permissions again."
+                );
+            }
+            let access = if starting || authorizing {
                 Some(task_access::Scope::reviewed(
                     &transaction,
                     task_id,
@@ -3015,7 +3095,7 @@ fn execute_human_once(
                 )?;
             }
             let branch = queue
-                .map(|q| q.persist(&transaction, task_id))
+                .map(|q| q.persist(&transaction, &store.compatibility_bundles, task_id))
                 .transpose()?;
             let changed = transaction.execute(
                 "UPDATE tasks SET lifecycle='ready',ready_at=CASE WHEN lifecycle='ready' THEN ready_at ELSE ?1 END,
@@ -3042,6 +3122,7 @@ fn execute_human_once(
             if starting {
                 start::record(
                     &transaction,
+                    &store.compatibility_bundles,
                     access.context("Review the task before starting.")?,
                     task_id,
                     expected_version + 1,
@@ -3062,6 +3143,27 @@ fn execute_human_once(
                     &now,
                 )?;
                 ready.detail = serde_json::json!({"task_access":true,"grant_id":operation_id,"scope_hash":scope_hash});
+            } else if let HumanCommand::AuthorizeTaskAccessChoices {
+                scope_hash,
+                choices,
+                ..
+            } = command
+            {
+                task_access::Consent {
+                    operation: operation_id,
+                    request_hash: &request_hash,
+                    task: task_id,
+                    ready_version: expected_version + 1,
+                    scope_hash,
+                    choices: *choices,
+                }
+                .issue(
+                    &transaction,
+                    store,
+                    &access.context("Review task permissions again.")?,
+                    &now,
+                )?;
+                ready.detail = serde_json::json!({"task_access":true,"grant_id":operation_id,"scope_hash":scope_hash,"choices":choices});
             }
             ready
         }
@@ -3158,9 +3260,27 @@ fn execute_human_once(
             {
                 bail!("role_report_reminders must be a boolean")
             }
-            let changed=transaction.execute("UPDATE projects SET settings_json=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4",params![settings.to_string(),now,project_id,expected_version])?;
+            let (settings, access_defaults) = task_access::split_settings(settings);
+            let saved: Option<String> = transaction
+                .query_row(
+                    "SELECT settings_json FROM projects WHERE id=?1",
+                    [project_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            // Workspace reviews hash this text, so equal settings keep their saved form.
+            let settings_json = saved
+                .filter(|raw| {
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .is_ok_and(|current| current == settings)
+                })
+                .unwrap_or_else(|| settings.to_string());
+            let changed=transaction.execute("UPDATE projects SET settings_json=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4",params![settings_json,now,project_id,expected_version])?;
             if changed != 1 {
                 bail!("project version is stale")
+            }
+            if let Some(defaults) = access_defaults {
+                task_access::save_defaults(&transaction, project_id, defaults)?;
             }
             result(
                 operation_id,
@@ -3641,17 +3761,25 @@ fn execute_human_once(
                     &attempt,
                     action,
                 )?;
-                let pause_allowed = || -> Result<bool> {
-                    let Some((expected, access)) = &paused_grant else {
-                        return task_pause_control_allowed(&transaction, &attempt, action);
+                let pause_allowed =
+                    || -> Result<bool> {
+                        let Some((expected, access)) = &paused_grant else {
+                            return task_pause_control_allowed(
+                                &transaction,
+                                &store.compatibility_bundles,
+                                &attempt,
+                                action,
+                            );
+                        };
+                        ensure!(
+                            *expected == attempt
+                                && task_pause_control_matches(&transaction, &attempt, action)?,
+                            "The paused task changed. Refresh the task."
+                        );
+                        Ok(access
+                            .manual_restart_allowed(&transaction, &store.compatibility_bundles)?
+                            == Some(true))
                     };
-                    ensure!(
-                        *expected == attempt
-                            && task_pause_control_matches(&transaction, &attempt, action)?,
-                        "The paused task changed. Refresh the task."
-                    );
-                    Ok(access.manual_restart_allowed(&transaction)? == Some(true))
-                };
                 if action == "retry" && probe_refused(&transaction, &attempt)? {
                     bail!("{PROBE_CHANGED}")
                 }
@@ -5782,7 +5910,8 @@ fn execute_human_once(
         VALUES(?1,?5,?6,?2,?3,?4)", params![operation_id, request_hash, serde_json::to_string(&result)?, now, actor, kind])?;
     if let HumanCommand::StartTask { task_id, .. }
     | HumanCommand::MakeReady { task_id, .. }
-    | HumanCommand::AuthorizeTaskAccess { task_id, .. } = command
+    | HumanCommand::AuthorizeTaskAccess { task_id, .. }
+    | HumanCommand::AuthorizeTaskAccessChoices { task_id, .. } = command
     {
         start::require_retained_source(&transaction, task_id)?;
     }
@@ -6539,7 +6668,9 @@ fn desktop_task_progress<'a>(
     (waiting, next)
 }
 
-pub(crate) fn desktop_workspace(
+/// The integration contract compares real TRIP prompts across state, desktop and notifications.
+#[doc(hidden)]
+pub fn desktop_workspace(
     store: &Store,
     instance_key: &str,
     incarnation: &str,
@@ -7143,6 +7274,10 @@ fn project_state(
         let rows = statement
             .query_map([], |row| {
                 let id = row.get::<_, String>(0)?;
+                let mut settings: serde_json::Value = parse(row.get(7)?);
+                if let Some(defaults) = task_access::project_defaults(&connection, &id)? {
+                    settings[task_access::DEFAULTS_SETTING] = parse(defaults);
+                }
                 Ok(ProjectDto {
                     run_controls: crate::scheduler::run_controls::load(&connection, &id)?,
                     id,
@@ -7152,7 +7287,7 @@ fn project_state(
                     base_revision: row.get(4)?,
                     queue_paused: row.get(5)?,
                     version: row.get(6)?,
-                    settings: parse(row.get(7)?),
+                    settings,
                     trip: {
                         let mut trip = parse(row.get(8)?);
                         trip["setup_storage"] = "application".into();
@@ -7414,7 +7549,7 @@ fn project_state(
         "reason": crate::providers::codex::IMPLEMENTER_NATIVE_POLICY_REASON,
     })];
     let (mut trip_setups, trip_explorer, trip_lanes, trip_checks, trip_task_verification) =
-        crate::trip::projected_rows(&connection, current, poll)?;
+        crate::trip::projected_rows(&connection, &store.compatibility_bundles, current, poll)?;
     // Historical probes retain their immutable capability IDs in History.
     // Only bring their proof bodies into a poll if still referenced.
     let proof = if current {
@@ -8291,6 +8426,35 @@ fn project_state(
          WHERE session_id IN (SELECT value FROM json_each(?1))",
         &session_ids,
     )?;
+    let coordinator_deferral = crate::coordinator::open_tick_deferral(&connection)?;
+    let mut service_prompts = HashSet::new();
+    if !restore_hold_active {
+        let mut by_task = HashMap::new();
+        for decision in &mut decisions {
+            if let Some(task) = &decision.subject.task_id {
+                by_task
+                    .entry(task.clone())
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(decision));
+            }
+        }
+        for task in &tasks {
+            if retired_workspaces.contains(&task.id) {
+                continue;
+            }
+            if let Some(Some(decision)) = by_task.remove(&task.id) {
+                if let Some(prompt) = project_review_step(
+                    &connection,
+                    store,
+                    task,
+                    decision,
+                    coordinator_deferral.as_ref(),
+                )? {
+                    service_prompts.insert(prompt);
+                }
+            }
+        }
+    }
     let mut continuation_actions = continuation_actions(
         &projects,
         &tasks,
@@ -8499,14 +8663,15 @@ fn project_state(
         trip_setups: &trip_setups,
         decisions: &decisions,
         continuation_actions: &continuation_actions,
-        coordinator_deferral: crate::coordinator::open_tick_deferral(&connection)?,
+        coordinator_deferral,
         observations: &observations,
         codex_capacity: &codex_capacity,
     };
-    let attention = match &permission_selection {
+    let mut attention = match &permission_selection {
         Some(selection) => sources.items_with_permissions(Some(selection)),
         None => sources.items(),
     };
+    attention.retain(|item| !service_prompts.contains(&item.id));
     let task_actions = crate::domain::task_actions(&attention);
     for task in &mut tasks {
         task.progress = task_progress(
@@ -13484,8 +13649,14 @@ fn task_attention_title(attention: &str) -> String {
 
 /// Plain explanation for a decision whose blocker carries no message.
 fn plain_decision_reason(reason_code: &str) -> String {
-    plain_scheduler_reason(reason_code)
-        .unwrap_or_else(|| plain_words(reason_code.rsplit('.').next().unwrap_or(reason_code)))
+    match reason_code {
+        "workflow.task_plan_approval" => "AgentPane is approving the reviewed plan.".into(),
+        "workflow.task_implementation_authorization" => {
+            "AgentPane is authorizing file changes for the approved plan.".into()
+        }
+        _ => plain_scheduler_reason(reason_code)
+            .unwrap_or_else(|| plain_words(reason_code.rsplit('.').next().unwrap_or(reason_code))),
+    }
 }
 
 /// Plain explanations for scheduler admission holds, used when the hold
@@ -13661,6 +13832,119 @@ fn current_task_phase(task: &TaskDto) -> Option<&str> {
         return None;
     }
     json_text(task.active_attempt.as_ref()?, "phase")
+}
+
+const LOCAL_REVIEW: &str = "workflow.local_acceptance_pending";
+
+/// Project the wait before deriving progress and attention from the same decision.
+fn project_review_step(
+    connection: &Connection,
+    store: &Store,
+    task: &TaskDto,
+    decision: &mut DecisionExplanation,
+    deferral: Option<&crate::coordinator::TickDeferral>,
+) -> Result<Option<String>> {
+    use task_access::{State, Status};
+
+    let Some(active) = task.active_attempt.as_ref() else {
+        return Ok(None);
+    };
+    let (Some(attempt), Some(phase)) = (json_text(active, "id"), current_task_phase(task)) else {
+        return Ok(None);
+    };
+    let deferred = deferral.is_some_and(|deferral| {
+        deferral
+            .attempt_id
+            .as_deref()
+            .is_none_or(|deferred| deferred == attempt)
+    });
+    let revision = &decision.observed_revision;
+    if deferred
+        || decision.subject.project_id.as_deref() != Some(task.project_id.as_str())
+        || decision.subject.attempt_id.as_deref() != Some(attempt)
+        || revision.task_version != Some(task.version)
+        || revision.attempt_phase.as_deref() != Some(phase)
+        || task.permission_waiting
+    {
+        return Ok(None);
+    }
+    let prompt = || format!("attempt:{attempt}:{phase}");
+    match (phase, decision.reason_code.as_str()) {
+        ("awaiting_plan_approval", "workflow.task_plan_approval")
+        | ("awaiting_implementation_authorization", "workflow.task_implementation_authorization")
+            if decision.disposition == DecisionDisposition::Ready =>
+        {
+            let advancing = if task.task_access.is_null() {
+                Status::saved(connection, store, &task.id)?
+                    .is_some_and(|status| status.state == State::Advancing)
+            } else {
+                task.task_access["status"]["state"] == serde_json::json!(State::Advancing)
+            };
+            return Ok(advancing.then(prompt));
+        }
+        ("awaiting_human_review", "workflow.task_access_stale") if task.attention == "none" => {}
+        ("awaiting_human_review", "workflow.task_attention_required")
+            if task.attention == "needs_human_review" => {}
+        _ => return Ok(None),
+    }
+    let Some(blocker) = &decision.primary_blocker else {
+        return Ok(None);
+    };
+    if revision.candidate_hash.as_deref() != json_text(active, "candidate_hash")
+        || revision.selected_checks_revision != active["selected_checks_revision"].as_i64()
+        || blocker.code != decision.reason_code
+        || (blocker.message.is_some() && decision.reason_code != "workflow.task_access_stale")
+        || blocker.evidence.get("hold_reason").is_some()
+        || decision.prerequisites.iter().any(|item| {
+            item != blocker
+                && item.code != "workflow.remaining_phase_prerequisites"
+                && item.state != DecisionEvidenceState::Satisfied
+        })
+        || decision.disposition != DecisionDisposition::Held
+        || decision.next_action.is_some()
+        || task.lifecycle != "awaiting_review"
+    {
+        return Ok(None);
+    }
+    let Some(status) = Status::review(connection, store, task, attempt)? else {
+        return Ok(None);
+    };
+    let (code, owner, message) = match status.state {
+        State::Deciding => (
+            LOCAL_REVIEW,
+            DecisionOwner::Service,
+            "AgentPane is checking whether it can accept this result locally.".to_owned(),
+        ),
+        State::Expired | State::Declined | State::Withdrawn => (
+            "workflow.awaiting_human_review",
+            DecisionOwner::Human,
+            status.reason.map_or_else(
+                || "Review the result, then accept it or request rework.".to_owned(),
+                |reason| reason.to_string(),
+            ),
+        ),
+        _ => return Ok(None),
+    };
+    let review = DecisionPrerequisite {
+        code: code.into(),
+        state: DecisionEvidenceState::Pending,
+        owner,
+        evidence: serde_json::json!({"candidate_hash":revision.candidate_hash}),
+        message: Some(message),
+    };
+    for item in &mut decision.prerequisites {
+        if item == blocker {
+            *item = review.clone();
+        } else if item.evidence["short_circuit"] == decision.reason_code {
+            item.evidence["short_circuit"] = serde_json::json!(code);
+        }
+    }
+    decision.primary_blocker = Some(review);
+    decision.ownership.owner = owner;
+    decision.reason_code = code.into();
+    decision.disposition = DecisionDisposition::Waiting;
+    decision.control_policy.disabled_reason_code = Some(code.into());
+    Ok((owner == DecisionOwner::Service).then(prompt))
 }
 
 fn native_turn_failure_explanation(kind: &str) -> (&'static str, &'static str) {
@@ -16505,7 +16789,9 @@ pub(crate) fn single_agent_resume_target_for_verification(
     }
     match mode {
         Some(SingleAgentResumeMode::Automatic) => {
-            if task_access::restart_allowed_in(connection, attempt_id, true)? == Some(false) {
+            if task_access::restart_allowed_in(connection, bundles, attempt_id, true)?
+                == Some(false)
+            {
                 return refuse("Task access ended or changed. Review the task before resuming.");
             }
             if status != "running" || attention != "none" || !desired_running {
@@ -16520,7 +16806,7 @@ pub(crate) fn single_agent_resume_target_for_verification(
             }
         }
         Some(SingleAgentResumeMode::Explicit) => {
-            let access = task_access::restart_allowed_in(connection, attempt_id, false)?;
+            let access = task_access::restart_allowed_in(connection, bundles, attempt_id, false)?;
             if access == Some(false) {
                 return refuse("Task access changed. Revoke access and review this task first.");
             }
@@ -17653,11 +17939,11 @@ pub(crate) fn task_workflow_projection(
                     SingleAgentStage::NeedsAction,
                     "Changes are paused. Choose Continue to prepare the repair.".into(),
                 ),
-                ("held", "agent_execution", _) if task_access::restart_allowed_in(connection, &attempt_id, false)?.is_some() => (
+                ("held", "agent_execution", _) if task_access::restart_allowed_in(connection, bundles, &attempt_id, false)?.is_some() => (
                     SingleAgentStage::NeedsAction,
                     "The agent is paused. Open Decisions for resume options.".into(),
                 ),
-                ("held", "result_submitted" | "awaiting_checks", _) if task_pause_control_allowed(connection, &attempt_id, "continue")? => (
+                ("held", "result_submitted" | "awaiting_checks", _) if task_pause_control_allowed(connection, bundles, &attempt_id, "continue")? => (
                     SingleAgentStage::NeedsAction,
                     "Work is paused. Choose Continue in Decisions to finish checking the result.".into(),
                 ),
@@ -17692,7 +17978,9 @@ pub(crate) fn task_workflow_projection(
             };
             let mut available_actions = Vec::new();
             let checks = match result.as_ref() {
-                Some((dto, _)) => single_agent_check_projection(connection, &attempt_id, dto)?,
+                Some((dto, _)) => {
+                    single_agent_check_projection(connection, bundles, &attempt_id, dto)?
+                }
                 None => Vec::new(),
             };
             let (guidance_changes, guidance_change_hash) = match result
@@ -17734,7 +18022,7 @@ pub(crate) fn task_workflow_projection(
                 }
                 None => None,
             };
-            if ordinary_control_policy(connection, task_id, Some(&attempt_id))?
+            if ordinary_control_policy(connection, bundles, task_id, Some(&attempt_id))?
                 .iter()
                 .any(|control| control == "cancel")
             {
@@ -17933,6 +18221,7 @@ pub(crate) fn current_single_agent_hold(
 
 fn single_agent_check_projection(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt_id: &str,
     result: &crate::domain::SingleAgentResultDto,
 ) -> Result<Vec<crate::domain::SingleAgentCheckDto>> {
@@ -17965,7 +18254,7 @@ fn single_agent_check_projection(
             continue;
         };
         let authorization = match crate::checks::single_agent_check_authorization(
-            connection, attempt_id, &check_id, &identity,
+            connection, bundles, attempt_id, &check_id, &identity,
         )? {
             SingleAgentCheckAuthorization::Authorized(_)
             | SingleAgentCheckAuthorization::TaskAccess(_) => "authorized",
@@ -19408,6 +19697,7 @@ fn execute_workflow_once(
             ..
         } => authorize_single_agent_check(
             &transaction,
+            &store.compatibility_bundles,
             SingleAgentCheckDecision {
                 operation_id,
                 task_id,

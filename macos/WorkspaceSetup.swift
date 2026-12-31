@@ -444,7 +444,7 @@ private let workspaceEffects = """
 Each task agent, parallel implementer and the optional setup script can read private setup files you select, including secrets. \
 Argus Prime excludes these copies from results, comparisons, exports and memory. Your approval also covers private copies for checks and local review commits.
 
-Saving replaces the previous choices. It does not copy files, run the script, start work, grant Full access or allow edits in the original folder.
+Saving replaces the previous choices. It does not copy files, run the script, start work, authorize task permissions or allow edits in the original folder.
 """
 
 private let scriptEffects = """
@@ -707,10 +707,10 @@ final class WorkspaceSetupDraft: ObservableObject {
                      "Needed · " + spaceLabel(preview["required_bytes"]), "Available · " + spaceLabel(preview["free_bytes"])]
         if !plan["branch"].sameBranch(preview["branch"]) {
             if plan["branch"].present { lines.append("Previous starting branch · " + plan["branch"].text) }
-            lines.append("Review guidance and scripts from this commit. Saving withdraws earlier Start and Full access approval. No checkout change or push.")
+            lines.append("Review guidance and scripts from this commit. Saving withdraws earlier Start and task permission approval. No checkout change or push.")
         }
         if task["lifecycle"] == "ready" {
-            lines.append("Saving returns this task to Drafts and withdraws any pending Start. Review Full access again before you queue or start this task.")
+            lines.append("Saving returns this task to Drafts and withdraws any pending Start. Review task permissions again before you queue or start this task.")
         }
         lines += preview["changes"].items.map { "Changed · " + $0.text }
         lines += removals
@@ -760,7 +760,7 @@ struct WorkspacePlanSummary: View {
                     if plan["needs_review"].flag {
                         Label("Review changes before starting", systemImage: "exclamationmark.triangle")
                             .foregroundColor(studio.colors.warning)
-                        Text("Check the branch, setup and local commit requirements. Review Full access separately.")
+                        Text("Check the branch, setup and local commit requirements. Review task permissions separately.")
                     }
                     if let reason = plan.workspaceReason { Text(verbatim: reason).textSelection(.enabled) }
                     Text(verbatim: plan.workspaceSummary).font(.callout).textSelection(.enabled)
@@ -846,7 +846,7 @@ struct WorkspaceSetupEditor: View {
                 Group {
                     StartingBranchPicker(model: model, project: draft.project, choices: $draft.branches, name: $draft.startingBranch)
                         .onChange(of: draft.branches.refresh) { _ in draft.invalidatePreview() }
-                    Text("Preview even if you skip copies to check local commit hooks, identity and signing. Saving replaces the previous choices and withdraws prior Start and Full access approval.")
+                    Text("Preview even if you skip copies to check local commit hooks, identity and signing. Saving replaces the previous choices and withdraws prior Start and task permission approval.")
                     inputs
                     Text("Unfinished edits").font(.headline).accessibilityAddTraits(.isHeader)
                     Text("Preview setup to review changes against the selected commit. Staged uses the index. Working file uses the full current version. Select one version per path. Everything else stays out.")

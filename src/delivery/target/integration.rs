@@ -88,7 +88,8 @@ pub(super) fn remote(
         "Select the GitHub repository in Project settings."
     );
     app.store.require_execution_unheld("publication")?;
-    let local = evidence::observe(db, &app.paths, ready, None)?;
+    let bundles = &app.store.compatibility_bundles;
+    let local = evidence::observe(db, bundles, &app.paths, ready, None)?;
     let mut source = ready.source.clone();
     source.task_version = point.source.task_version;
     ensure!(
@@ -113,7 +114,7 @@ pub(super) fn remote(
     ensure!(
         current.settings == registration.settings
             && current.config_hash == registration.config_hash
-            && evidence::observe(db, &app.paths, ready, None)? == local
+            && evidence::observe(db, bundles, &app.paths, ready, None)? == local
             && live(),
         REFRESH
     );
@@ -336,17 +337,20 @@ pub(in crate::delivery) fn recorded(db: &Connection, scope: &Scope) -> Result<Op
     if !super::installed(db)? {
         return Ok(None);
     }
+    let accepted = crate::workflow::task_access::accepted_result(db)?.accepted;
     let record_id: Option<String> = db
         .query_row(
-            "SELECT r.operation_id FROM target_operations r JOIN tasks t ON t.id=r.task_id
+            &format!(
+                "SELECT r.operation_id FROM target_operations r JOIN tasks t ON t.id=r.task_id
          JOIN attempts a ON a.id=r.attempt_id AND a.task_id=t.id
          JOIN claims c ON c.attempt_id=a.id AND c.task_id=t.id AND c.state='complete'
          WHERE r.task_id=?1 AND r.attempt_id=?2 AND t.project_id=?3 AND t.version=?4
            AND r.action='record_integration' AND r.state='applied' AND r.task_version<=t.version
-           AND t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+           AND t.lifecycle='done' AND a.status='done' AND {accepted}
            AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
            AND NOT EXISTS(SELECT 1 FROM pending_publications WHERE task_id=t.id)
-         ORDER BY r.sequence DESC LIMIT 1",
+         ORDER BY r.sequence DESC LIMIT 1"
+            ),
             params![
                 scope.task_id,
                 scope.attempt_id,
@@ -559,7 +563,13 @@ pub(super) fn inspect(
         ensure!(app.dispatch_enabled() && !app.is_draining(), STOPPED);
         app.store.require_execution_unheld("publication")?;
         round::live(&app.store, &ready.source.attempt_id)?;
-        let current = evidence::observe(db, &app.paths, ready, None)?;
+        let current = evidence::observe(
+            db,
+            &app.store.compatibility_bundles,
+            &app.paths,
+            ready,
+            None,
+        )?;
         let tx = db.unchecked_transaction()?;
         checkpoint::revalidate(&tx, ready, command, point)?;
         tx.commit()?;

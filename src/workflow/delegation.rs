@@ -35,7 +35,7 @@ pub(crate) fn can_request_start(
         return Ok(false);
     }
     let ready = || -> Result<bool> {
-        super::start::require_available(db, task)?;
+        super::start::require_available(db, bundles, task)?;
         super::validate_ready_scope(db, task)?;
         if super::task_family(db, task)? == crate::domain::WorkflowFamily::SingleAgent {
             let (queued, version): (bool, i64) = db.query_row(

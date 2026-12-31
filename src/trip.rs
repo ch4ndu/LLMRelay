@@ -8252,6 +8252,60 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+fn withdrawn_check_guidance(
+    db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    attempt_id: &str,
+) -> Result<&'static str> {
+    let task: String = db.query_row(
+        "SELECT task_id FROM attempts WHERE id=?1",
+        [attempt_id],
+        |row| row.get(0),
+    )?;
+    let controls = crate::workflow::ordinary_control_policy(db, bundles, &task, Some(attempt_id))?;
+    let offers = |kind: &str| controls.iter().any(|control| control == kind);
+    // Retry resumes a withdrawn task only from a check's own wait.
+    let check_waiting = crate::coordinator::current_attention_hold(db, attempt_id, "needs_input")?
+        .is_some_and(|hold| hold.reason.starts_with("check_"));
+    Ok(if offers("retry") && check_waiting {
+        "Task permission was withdrawn. Choose Retry, then allow this exact check once."
+    } else {
+        match (offers("continue"), offers("run_next")) {
+            (true, true) => {
+                "Task permission was withdrawn. Choose Continue or Run one step, then allow this exact check once."
+            }
+            (true, false) => {
+                "Task permission was withdrawn. Choose Continue, then allow this exact check once."
+            }
+            (false, true) => {
+                "Task permission was withdrawn. Choose Run one step, then allow this exact check once."
+            }
+            (false, false) => {
+                "Task permission was withdrawn. Review the task before running this check."
+            }
+        }
+    })
+}
+
+fn require_approval_after_withdrawal(
+    db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    attempt_id: &str,
+    lifetime: &str,
+) -> Result<()> {
+    use crate::workflow::task_access;
+    if !task_access::withdrawn(db, attempt_id)? {
+        return Ok(());
+    }
+    if lifetime == "family" {
+        bail!("Task permission was withdrawn. Allow this exact check instead.")
+    }
+    if !task_access::continued_after_withdrawal(db, attempt_id)? {
+        bail!(withdrawn_check_guidance(db, bundles, attempt_id)?)
+    }
+    Ok(())
+}
+
 fn authorize_check(
     store: &Store,
     receipt: &CommandReceipt<'_>,
@@ -8281,7 +8335,14 @@ fn authorize_check(
         if let Some(reason) = crate::workflow::attempt_checkout_problem(&connection, attempt_id)? {
             bail!("{reason}")
         }
+        require_approval_after_withdrawal(
+            &connection,
+            &store.compatibility_bundles,
+            attempt_id,
+            lifetime,
+        )?;
     }
+    let withdrawal = crate::workflow::task_access::withdrawal_binding(&connection, attempt_id)?;
     let workspace_binding = attempt_workspace_binding(&connection, attempt_id)?;
     let (kind, executable, arguments, shell, cwd, candidate): (String,Option<String>,Option<String>,Option<String>,String,String) = connection.query_row(
         "SELECT c.command_kind,c.executable,c.arguments_json,c.shell_command,c.cwd,a.candidate_hash FROM trip_verification_checks c
@@ -8357,6 +8418,10 @@ fn authorize_check(
         if let Some(reason) = crate::workflow::attempt_checkout_problem(&tx, attempt_id)? {
             bail!("{reason}")
         }
+        if crate::workflow::task_access::withdrawal_binding(&tx, attempt_id)? != withdrawal {
+            bail!("Task permission changed during authorization")
+        }
+        require_approval_after_withdrawal(&tx, &store.compatibility_bundles, attempt_id, lifetime)?;
         target_admission::current(&tx, attempt_id)?;
     }
     inspection.verify()?;
@@ -13159,8 +13224,9 @@ fn meaningful_conformance_value(value: &serde_json::Value) -> bool {
     }
 }
 
+// Callers already holding a Store lock must use projected_rows; this would deadlock.
 pub fn state_rows(
-    connection: &Connection,
+    owner: &Store,
 ) -> Result<(
     Vec<serde_json::Value>,
     Vec<serde_json::Value>,
@@ -13168,11 +13234,13 @@ pub fn state_rows(
     Vec<serde_json::Value>,
     Vec<serde_json::Value>,
 )> {
-    projected_rows(connection, false, false)
+    let connection = owner.lock()?;
+    projected_rows(&connection, &owner.compatibility_bundles, false, false)
 }
 
 pub(crate) fn projected_rows(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     current: bool,
     poll: bool,
 ) -> Result<(
@@ -13187,7 +13255,7 @@ pub(crate) fn projected_rows(
         json_query(connection,"SELECT json_object('id',d.id,'attempt_id',d.attempt_id,'stage',d.stage,'trigger',d.trigger,'activated',json(CASE d.activated WHEN 1 THEN 'true' ELSE 'false' END),'census',json(d.census_json),'limits',json(d.limits_json),'candidate_hash',d.candidate_hash,'role_generation_id',d.role_generation_id,'outcome',json(d.outcome_json),'additional_authorization',(SELECT json_object('id',e.id,'stage',e.stage,'justification',e.justification,'authorized_at',e.authorized_at,'consumed_at',e.consumed_at) FROM trip_explorer_extensions e WHERE e.attempt_id=d.attempt_id),'created_at',d.created_at) FROM trip_explorer_decisions d ORDER BY d.created_at DESC")?,
         json_query(connection,"SELECT json_object('id',l.id,'attempt_id',l.attempt_id,'lane_key',l.lane_key,'owned_paths',json(l.owned_paths_json),'shared_paths',json(l.shared_paths_json),'protected_paths',json(l.protected_paths_json),'dependencies',json(l.dependencies_json),'source_hashes',json(l.source_hashes_json),'frozen_seams_hash',l.frozen_seams_hash,'required',l.required,'state',l.state,'effective_generation_id',g.effective_generation_id,'pending_settings_revision',g.pending_settings_revision,'yielded_at',l.yielded_at,'receipt',json(l.receipt_json),'integration_request',(SELECT json_object('id',r.id,'state',r.state,'capsule',json(r.capsule_json),'requested_by_generation_id',r.requested_by_generation_id,'created_at',r.created_at,'dispatched_at',r.dispatched_at) FROM trip_integration_requests r WHERE r.attempt_id=l.attempt_id)) FROM implementation_lanes l LEFT JOIN lane_generations g ON g.lane_id=l.id ORDER BY l.attempt_id,l.lane_key")?,
         if poll { Vec::new() } else { verification_check_rows(connection, current)? },
-        if poll { Vec::new() } else { task_verification_rows(connection)? },
+        if poll { Vec::new() } else { task_verification_rows(connection, bundles)? },
     ))
 }
 
@@ -14223,7 +14291,13 @@ fn setup_agents_file_preview(root: &Path) -> serde_json::Value {
     }
 }
 
-fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
+fn task_verification_rows(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<Vec<serde_json::Value>> {
+    use crate::workflow::task_access::{
+        exact_decision_current, selected_check_coverage, withdrawn, CheckCoverage,
+    };
     let selections = {
         let mut statement=connection.prepare(
             "SELECT s.attempt_id,s.revision,s.check_id,s.required,a.candidate_hash,
@@ -14293,10 +14367,11 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
             "action_state":"inactive","inactive_reason":null
         });
         let mut waiting_for_files = false;
+        let mut coverage = CheckCoverage::Ordinary;
         if let Some(scope_hash) = scope_hash.as_deref() {
-            let latest: Option<(String, String, Option<String>)> = connection
+            let latest: Option<(String, String, Option<String>, String)> = connection
                 .query_row(
-                    "SELECT decision,lifetime,consumed_at FROM trip_check_authorizations
+                    "SELECT decision,lifetime,consumed_at,id FROM trip_check_authorizations
                  WHERE attempt_id=?1 AND check_id=?2 AND selected_revision=?3
                    AND exact_command_hash=?4 AND scope_hash=?5
                  ORDER BY rowid DESC LIMIT 1",
@@ -14307,16 +14382,25 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
                         exact_command_hash,
                         scope_hash
                     ],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
             let denied = latest.as_ref().is_some_and(|value| value.0 == "denied");
-            let once = latest.as_ref().is_some_and(|value| {
-                value.0 == "approved" && value.1 == "once" && value.2.is_none()
-            });
-            let reusable = latest
-                .as_ref()
-                .is_some_and(|value| value.0 == "approved" && value.1 == "reusable");
+            let exact_only = phase == "checks" && withdrawn(connection, &attempt_id)?;
+            let current = match &latest {
+                Some(value) if exact_only => {
+                    exact_decision_current(connection, &attempt_id, &value.3)?
+                }
+                _ => true,
+            };
+            let once = current
+                && latest.as_ref().is_some_and(|value| {
+                    value.0 == "approved" && value.1 == "once" && value.2.is_none()
+                });
+            let reusable = current
+                && latest
+                    .as_ref()
+                    .is_some_and(|value| value.0 == "approved" && value.1 == "reusable");
             let family = crate::permissions::service_check_family(
                 connection,
                 &attempt_id,
@@ -14330,7 +14414,13 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
                         .as_deref()
                         .and_then(|value| serde_json::from_str(value).ok())
                         .unwrap_or_else(|| serde_json::json!([]));
-                    authorization["family_preview"] = family.preview.clone();
+                    if exact_only {
+                        authorization["family_unavailable_reason"] = serde_json::json!(
+                            "Task permission was withdrawn. Allow this exact check instead."
+                        );
+                    } else {
+                        authorization["family_preview"] = family.preview.clone();
+                    }
                     let compatible_rule = crate::permissions::matching_service_check_rule(
                         connection,
                         &attempt_id,
@@ -14338,7 +14428,7 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
                     )?;
                     authorization["family_compatible"] =
                         serde_json::json!(compatible_rule.is_some());
-                    if !denied {
+                    if !denied && !exact_only {
                         if let Some((rule_id, rule_revision)) = compatible_rule {
                             let display:String=connection.query_row(
                                 "SELECT display_family FROM trip_check_permission_rules WHERE id=?1",
@@ -14356,12 +14446,6 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
                         serde_json::json!(format!("{error:#}"))
                 }
             }
-            let family_authorized = authorization["family"] == true;
-            let task_authorized = latest.is_none()
-                && required
-                && enabled
-                && phase == "checks"
-                && crate::workflow::task_access::authorized_in(connection, &attempt_id)?;
             // A file wait suspends launch authority. Keep the saved task
             // grant out of the permission queue until release revalidates it.
             if latest.is_none() && attempt_status == "needs_input" && phase == "checks" {
@@ -14378,6 +14462,23 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
                     params![attempt_id, check_id], |r| r.get(0),
                 )?;
             }
+            if (latest.is_none() || exact_only) && required && enabled && phase == "checks" {
+                coverage = selected_check_coverage(
+                    connection,
+                    bundles,
+                    &attempt_id,
+                    &check_id,
+                    waiting_for_files,
+                )?;
+            }
+            let covered = matches!(coverage, CheckCoverage::Full | CheckCoverage::Limited);
+            waiting_for_files &= matches!(
+                coverage,
+                CheckCoverage::FullFileWait | CheckCoverage::Limited
+            );
+            let task_authorized = covered && !waiting_for_files;
+            let family_authorized =
+                authorization["family"] == true && coverage != CheckCoverage::Stale;
             authorization["once_available"] = serde_json::json!(once);
             authorization["reusable"] = serde_json::json!(reusable);
             authorization["authorized"] = serde_json::json!(
@@ -14442,20 +14543,24 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
                         && (attempt_status == "needs_input"
                             || (run["exit_code"] == 0 && run["inputs_hash"].is_null())))
             });
-        authorization["action_state"] =
-            serde_json::json!(if !active || held_failure || waiting_for_files {
-                "inactive"
-            } else if current_success {
-                "current_receipt"
-            } else {
-                "actionable"
-            });
+        authorization["action_state"] = serde_json::json!(if !active
+            || held_failure
+            || waiting_for_files
+            || coverage == CheckCoverage::Stale
+        {
+            "inactive"
+        } else if current_success {
+            "current_receipt"
+        } else {
+            "actionable"
+        });
         if active && current_success {
             let window = match rerun_windows.get(&attempt_id) {
                 Some(window) => *window,
                 None => {
                     let window = crate::checks::rerun_window(
                         connection,
+                        bundles,
                         &attempt_id,
                         candidate.as_deref().unwrap_or_default(),
                         &check_id,
@@ -14470,10 +14575,22 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
         }
         authorization["coverage_explanation"] = serde_json::json!(if !active {
             "This selection is inactive or its candidate is unavailable. Family compatibility grants no authorization."
+        } else if coverage == CheckCoverage::Stale {
+            if withdrawn(connection, &attempt_id)? {
+                withdrawn_check_guidance(connection, bundles, &attempt_id)?
+            } else {
+                "Task permissions changed. Review the task before running this check."
+            }
+        } else if waiting_for_files && coverage == CheckCoverage::Limited {
+            "Restore the reviewed files. AgentPane will recheck this task's permission before starting."
         } else if waiting_for_files {
             "Restore the reviewed files. AgentPane will recheck Full access before starting."
         } else if authorization["state"] == "denied" {
             "The exact denial takes precedence over any compatible executable-family rule."
+        } else if authorization["state"] == "approved_for_task"
+            && coverage == CheckCoverage::Limited
+        {
+            "Task permissions cover this check. AgentPane checks the saved result and permission again before starting."
         } else if authorization["state"] == "approved_for_task" {
             "Full access covers this check for this task. AgentPane checks the saved result and permission again before starting."
         } else if authorization["authorized"] == true {

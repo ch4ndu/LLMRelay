@@ -275,6 +275,147 @@ fn queue_ranks_only_eligible_changes_before_filtering_and_paging() -> Result<()>
 }
 
 #[test]
+fn ready_task_names_the_person_only_when_its_start_needs_one() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    app.store.lock()?.execute_batch(
+        "INSERT INTO tasks(id,project_id,title,lifecycle,priority,created_at,updated_at)
+           VALUES('next','project','Next','ready',5,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+         INSERT INTO project_run_controls(project_id,started_at,paused,start_limit,failure_limit,
+           concurrency_limit,hold_checks) VALUES('project','2026-01-01T00:00:00Z',0,10,3,1,0);
+         INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+           SELECT 'busy','task','attempt','server-boundary-project','running','2026-01-01T00:00:00Z',
+             '2026-01-01T00:00:00Z' WHERE NOT EXISTS(SELECT 1 FROM occupied_claims);",
+    )?;
+    let mut phone = scope();
+    phone.config.features = vec![Feature::Monitor];
+    let mut needs_count = None;
+    let step = "run_next_requested";
+    let delivery = |repository: &str| {
+        format!(
+            "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
+             VALUES('publication','published','pull_request_v5','hash',json_object('state','interrupted',
+               'sequence',1,'repository_identity','{repository}'),'2026-01-01T00:00:00Z');"
+        )
+    };
+    let released = "DELETE FROM operation_receipts WHERE operation_id='publication';";
+    let restore = "INSERT INTO recovery_records(id,state,detail_json,created_at,updated_at)
+        VALUES('database-restore-hold','attention_required',
+          '{\"operation_id\":\"00000000-0000-4000-8000-000000000001\"}',
+          '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');";
+    // Each change stays in place for the rows after it.
+    for (change, manual, stopped, attention, group, owner, next) in [
+        ("", true, false, "none", "WAITING", "USER", "OPEN_MAC"),
+        ("", true, false, step, "WAITING", "MAC", "WAIT"),
+        ("", false, false, "none", "WAITING", "MAC", "WAIT"),
+        (
+            "",
+            false,
+            false,
+            "queued_capacity",
+            "WAITING",
+            "MAC",
+            "WAIT",
+        ),
+        ("", false, true, "none", "WAITING", "USER", "OPEN_MAC"),
+        ("", false, false, "paused", "NEEDS", "USER", "OPEN_MAC"),
+        (
+            delivery("other").as_str(),
+            true,
+            false,
+            step,
+            "WAITING",
+            "MAC",
+            "WAIT",
+        ),
+        (released, true, false, step, "WAITING", "MAC", "WAIT"),
+        (
+            delivery("server-boundary-project").as_str(),
+            true,
+            false,
+            step,
+            "WAITING",
+            "USER",
+            "OPEN_MAC",
+        ),
+        (
+            "UPDATE task_capacity SET global_limit=1;",
+            true,
+            false,
+            step,
+            "WAITING",
+            "MAC",
+            "WAIT",
+        ),
+        (restore, true, false, step, "WAITING", "USER", "OPEN_MAC"),
+        (
+            "UPDATE recovery_records SET state='resolved_quiescent',resolved_at='2026-01-01T00:00:00Z'
+             WHERE id='database-restore-hold' AND state='attention_required';",
+            true,
+            false,
+            step,
+            "WAITING",
+            "MAC",
+            "WAIT",
+        ),
+        (
+            "INSERT INTO task_workflow_selections(task_id,family,selection_revision,selection_hash,
+               admission_state,workspace_mode,created_at,updated_at)
+             VALUES('next','trip',1,'selection','draft','main_checkout','2026-01-01T00:00:00Z',
+               '2026-01-01T00:00:00Z');",
+            true,
+            false,
+            step,
+            "WAITING",
+            "USER",
+            "OPEN_MAC",
+        ),
+    ] {
+        let case = format!("{manual} {stopped} {attention} {change}");
+        {
+            let db = app.store.lock()?;
+            db.execute_batch(change)?;
+            db.execute("UPDATE projects SET queue_paused=?1", [manual])?;
+            db.execute("UPDATE project_run_controls SET paused=?1", [stopped])?;
+            db.execute("UPDATE tasks SET attention=?1 WHERE id='next'", [attention])?;
+        }
+        let page = queue(
+            &app,
+            &phone,
+            Queue {
+                limit: 1,
+                queue_view_version: Some(1),
+                priority: Some(5),
+                ..Default::default()
+            },
+        )?;
+        let task = &page["tasks"][0];
+        assert_eq!(task["task"], "next", "{case}");
+        assert_eq!(task["group"], group, "{case}");
+        assert_eq!(task["owner"], owner, "{case}");
+        assert_eq!(task["next"], next, "{case}");
+        let needs = page["needsCount"].as_u64().context("missing count")?;
+        if group == "WAITING" {
+            assert!(task["wait"].is_null(), "{case}");
+            assert_eq!(*needs_count.get_or_insert(needs), needs, "{case}");
+        } else {
+            assert_eq!(Some(needs), needs_count.map(|count| count + 1), "{case}");
+        }
+        let detail = detail_with_snapshot(
+            &app,
+            &phone,
+            Detail {
+                project: "project".into(),
+                task: "next".into(),
+            },
+            || Ok(ProcessSnapshot::Unavailable),
+        )?;
+        assert_eq!(&detail["summary"], task, "{case}");
+    }
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn exited_review_is_only_a_candidate_until_the_host_offers_replacement() -> Result<()> {
     let (root, app, ..) = server_test_application();
     let reviewer = seed_binding(&app, "code_reviewer", 3, "reviewer");
@@ -325,7 +466,47 @@ fn exited_review_is_only_a_candidate_until_the_host_offers_replacement() -> Resu
             assert!(current.review_reason().is_none());
         }
         db.execute("UPDATE review_requests SET verdict='approved'", [])?;
-        assert!(!candidate(Instant::now())?.0);
+        let (possible, mut current) = candidate(Instant::now())?;
+        assert!(!possible);
+        current.lifecycle = "awaiting_review".into();
+        current.attention = "needs_human_review".into();
+        current.attempt.status = Some("running".into());
+        current.attempt.phase = Some("awaiting_human_review".into());
+        assert!(current.hold(&db)?.0 == Reason::Review);
+        let status = |state| {
+            Some(task_access::Status {
+                state,
+                reason: None,
+                decided_at: None,
+            })
+        };
+        let service_waits = |current: &Current| -> Result<()> {
+            let reason = current.hold(&db)?.0;
+            assert!(reason == Reason::Clear);
+            assert!(matches!(
+                current.decision(reason, false, Owner::Unknown, &scope(), "project"),
+                (Group::Waiting, None, Owner::Mac, Next::Wait)
+            ));
+            Ok(())
+        };
+        current.access = status(task_access::State::Deciding);
+        service_waits(&current)?;
+        current.lifecycle = "in_progress".into();
+        current.attention = "none".into();
+        for (phase, reason) in [
+            ("awaiting_plan_approval", Reason::Plan),
+            ("awaiting_implementation_authorization", Reason::Changes),
+        ] {
+            current.attempt.phase = Some(phase.into());
+            for state in [task_access::State::Active, task_access::State::Blocked] {
+                current.access = status(state);
+                assert!(current.hold(&db)?.0 == reason);
+            }
+            current.access = status(task_access::State::Advancing);
+            service_waits(&current)?;
+        }
+        current.attention = "paused".into();
+        assert!(current.hold(&db)?.0 == Reason::Paused);
     }
     std::fs::remove_dir_all(root)?;
     Ok(())

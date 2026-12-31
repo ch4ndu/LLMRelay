@@ -20,6 +20,7 @@ use std::collections::HashSet;
 mod continuation;
 mod failure_containment;
 mod final_review;
+mod local_acceptance;
 mod phase;
 mod review_progression;
 mod stale_access;
@@ -156,6 +157,9 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
     if let Some(value) =
         reconcile_superseded_role_hold_excluding(&app.store, &control_waits.deferred_attempts)?
     {
+        return Ok(value);
+    }
+    if let Some(value) = local_acceptance::decide_one(app)? {
         return Ok(value);
     }
     let mut visible_wait: Option<(serde_json::Value, DecisionExplanation)> = None;
@@ -746,8 +750,8 @@ enum AttemptAdvance {
 }
 
 enum TaskApproval {
-    Plan(String),
-    Implementation(String),
+    Plan(String, task_access::PlanAuthority),
+    Implementation(String, task_access::PlanAuthority),
 }
 
 impl AttemptAdvance {
@@ -759,8 +763,8 @@ impl AttemptAdvance {
             Self::QuiesceExplorer { .. } => "quiesce_explorer",
             Self::ConsumeBlockedResult => "consume_blocked_result",
             Self::SupersedeUnapprovedPlan { .. } => "supersede_unapproved_plan",
-            Self::TaskApproval(TaskApproval::Plan(_)) => "task_plan_approval",
-            Self::TaskApproval(TaskApproval::Implementation(_)) => {
+            Self::TaskApproval(TaskApproval::Plan(..)) => "task_plan_approval",
+            Self::TaskApproval(TaskApproval::Implementation(..)) => {
                 "task_implementation_authorization"
             }
             Self::Planning(_) => "planning",
@@ -931,6 +935,7 @@ struct AttemptDecision {
 /// presupposes a live manager session. Every other selection is excluded.
 pub(crate) fn attempts_waiting_on_manager_turn(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<std::collections::HashSet<String>> {
     let mut statement = connection.prepare(
         "SELECT a.id FROM attempts a JOIN tasks t ON t.id=a.task_id
@@ -947,7 +952,7 @@ pub(crate) fn attempts_waiting_on_manager_turn(
             continue;
         }
         if matches!(
-            evaluate_attempt(connection, &attempt)?.advance,
+            evaluate_attempt(connection, bundles, &attempt)?.advance,
             AttemptAdvance::Planning(
                 PlanningSelection::WaitForManagerPlan | PlanningSelection::WaitForManagerProposal
             ) | AttemptAdvance::Implementation(ImplementationSelection::WaitForManagerTransition)
@@ -966,10 +971,15 @@ pub(crate) enum DecisionRead {
 }
 
 impl DecisionRead {
-    fn access_blocked(self, db: &Connection, attempt: &str) -> Result<bool> {
+    fn access_blocked(
+        self,
+        db: &Connection,
+        bundles: &crate::provider_compatibility::BundleSet,
+        attempt: &str,
+    ) -> Result<bool> {
         match self {
-            Self::Full => Ok(!task_access::can_advance_in(db, attempt)?),
-            Self::DesktopPoll => task_access::poll_blocked_in(db, attempt),
+            Self::Full => Ok(!task_access::can_advance_in(db, bundles, attempt)?),
+            Self::DesktopPoll => task_access::poll_blocked_in(db, bundles, attempt),
         }
     }
 
@@ -993,7 +1003,7 @@ pub(crate) fn read_only_decisions(
     let mut decisions = attempts_from_connection(connection, true)?
         .into_iter()
         .map(|attempt| {
-            let decision = evaluate_attempt_for(connection, &attempt, read)?;
+            let decision = evaluate_attempt_for(connection, bundles, &attempt, read)?;
             explain_rework_wait(&mut rework, &attempt, decision)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1094,6 +1104,7 @@ fn single_agent_decisions(
     for attempt in attempts {
         let controls = crate::workflow::ordinary_control_policy(
             connection,
+            bundles,
             &attempt.task_id,
             Some(&attempt.id),
         )?;
@@ -1347,19 +1358,28 @@ fn retired_workspace_decision(
     )
 }
 
-fn evaluate_attempt(connection: &Connection, attempt: &Attempt) -> Result<AttemptDecision> {
-    evaluate_attempt_for(connection, attempt, DecisionRead::Full)
+fn evaluate_attempt(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    attempt: &Attempt,
+) -> Result<AttemptDecision> {
+    evaluate_attempt_for(connection, bundles, attempt, DecisionRead::Full)
 }
 
 fn evaluate_attempt_for(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt: &Attempt,
     read: DecisionRead,
 ) -> Result<AttemptDecision> {
-    let mut decision = evaluate_attempt_owner(connection, attempt, read)?;
-    target_admission::observe(connection, attempt, &mut decision)?;
-    let controls =
-        crate::workflow::ordinary_control_policy(connection, &attempt.task_id, Some(&attempt.id))?;
+    let mut decision = evaluate_attempt_owner(connection, bundles, attempt, read)?;
+    target_admission::observe(connection, bundles, attempt, &mut decision)?;
+    let controls = crate::workflow::ordinary_control_policy(
+        connection,
+        bundles,
+        &attempt.task_id,
+        Some(&attempt.id),
+    )?;
     for control in controls {
         if !decision
             .explanation
@@ -1379,6 +1399,7 @@ fn evaluate_attempt_for(
 
 fn evaluate_attempt_owner(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt: &Attempt,
     read: DecisionRead,
 ) -> Result<AttemptDecision> {
@@ -1676,18 +1697,29 @@ fn evaluate_attempt_owner(
     } else {
         read
     };
-    if read.access_blocked(connection, &attempt.id)? {
+    if read.access_blocked(connection, bundles, &attempt.id)? {
         if crate::workflow::checkout_authorization_problem(connection, &attempt.task_id)?.is_some()
         {
             return Ok(retired_workspace_decision(attempt, prerequisites));
         }
+        let message = if task_access::LimitedAccess::linked(connection, &attempt.id)? {
+            "Task permissions changed. Review the task and revoke access before continuing with prompts."
+        } else {
+            "Full access changed. Review the task and revoke access before continuing with prompts."
+        };
         return Ok(blocked_attempt_decision(
-            attempt, "workflow.task_access_stale", DecisionDisposition::Held,
-            DecisionEvidenceState::Stale, DecisionOwner::Human, serde_json::json!({}),
-            Some("Full access changed. Review the task and revoke access before continuing with prompts.".into()),
+            attempt,
+            "workflow.task_access_stale",
+            DecisionDisposition::Held,
+            DecisionEvidenceState::Stale,
+            DecisionOwner::Human,
+            serde_json::json!({}),
+            Some(message.into()),
             prerequisites,
             serde_json::json!({"action":"held","for":"task_access","attempt_id":attempt.id}),
-            AttemptDecisionFlow::Skip, None, Vec::new(),
+            AttemptDecisionFlow::Skip,
+            None,
+            Vec::new(),
         ));
     }
     if let Err(error) = crate::trip::require_project_ready(connection, &attempt.project_id) {
@@ -1806,10 +1838,17 @@ fn evaluate_attempt_owner(
                     Vec::new(),
                 ));
             };
-            if task_access::authorized_in(connection, &attempt.id)? {
+            if let Some(authority) = task_access::PlanAuthority::select(
+                connection,
+                bundles,
+                &attempt.id,
+                &plan_hash,
+                task_access::PlanStep::Approval,
+            )? {
                 let mut decision =
                     ready_attempt_decision(attempt, prerequisites, "workflow.task_plan_approval");
-                decision.advance = AttemptAdvance::TaskApproval(TaskApproval::Plan(plan_hash));
+                decision.advance =
+                    AttemptAdvance::TaskApproval(TaskApproval::Plan(plan_hash, authority));
                 return Ok(decision);
             }
             let mut controls = vec!["approve_plan".into()];
@@ -1854,22 +1893,29 @@ fn evaluate_attempt_owner(
         }
         "awaiting_implementation_authorization" => {
             if let Some(hash) = &attempt.plan_hash {
-                if task_access::authorized_in(connection, &attempt.id)?
-                    && !crate::workflow::progression::waived(
+                if let Some(authority) = task_access::PlanAuthority::select(
+                    connection,
+                    bundles,
+                    &attempt.id,
+                    hash,
+                    task_access::PlanStep::Implementation,
+                )? {
+                    if !crate::workflow::progression::waived(
                         connection,
                         &attempt.id,
                         "plan_review",
                         hash,
-                    )?
-                {
-                    let mut decision = ready_attempt_decision(
-                        attempt,
-                        prerequisites,
-                        "workflow.task_implementation_authorization",
-                    );
-                    decision.advance =
-                        AttemptAdvance::TaskApproval(TaskApproval::Implementation(hash.clone()));
-                    return Ok(decision);
+                    )? {
+                        let mut decision = ready_attempt_decision(
+                            attempt,
+                            prerequisites,
+                            "workflow.task_implementation_authorization",
+                        );
+                        decision.advance = AttemptAdvance::TaskApproval(
+                            TaskApproval::Implementation(hash.clone(), authority),
+                        );
+                        return Ok(decision);
+                    }
                 }
             }
             Ok(blocked_attempt_decision(
@@ -1912,7 +1958,7 @@ fn evaluate_attempt_owner(
         }
         "planning" => evaluate_planning(connection, attempt, prerequisites),
         "implementation" => evaluate_implementation(connection, attempt, prerequisites),
-        "checks" => evaluate_checks(connection, attempt, prerequisites),
+        "checks" => evaluate_checks(connection, bundles, attempt, prerequisites),
         "manager_handoff" => evaluate_handoff(connection, attempt, prerequisites),
         other => Ok(blocked_attempt_decision(
             attempt,
@@ -2682,28 +2728,36 @@ fn evaluate_implementation(
 }
 
 #[cfg(test)]
-pub(crate) fn selected_check_tick(db: &Connection, id: &str) -> Result<String> {
+pub(crate) fn selected_check_tick(
+    db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    id: &str,
+) -> Result<String> {
     let Some(attempt) = attempts_from_connection(db, true)?
         .into_iter()
         .find(|a| a.id == id)
     else {
         return Ok("inactive".into());
     };
-    Ok(match classify_checks(db, &attempt)? {
+    Ok(match classify_checks(db, bundles, &attempt)? {
         ChecksSelection::CheckFailed { status, .. } => status,
         ChecksSelection::RunCheck { check_id, .. } => format!("run {check_id}"),
         _ => "waiting".into(),
     })
 }
 
-fn classify_checks(connection: &Connection, attempt: &Attempt) -> Result<ChecksSelection> {
+fn classify_checks(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    attempt: &Attempt,
+) -> Result<ChecksSelection> {
     let Some(candidate) = attempt.candidate_hash.as_deref() else {
         return Ok(ChecksSelection::MissingCandidate);
     };
     crate::delivery::round::require(connection, &attempt.id)?;
     let waived =
         crate::workflow::progression::waived(connection, &attempt.id, "checks", candidate)?;
-    let observe = || CheckObservation::read(connection, &attempt.id, true);
+    let observe = || CheckObservation::read(connection, bundles, &attempt.id, true);
     if let Some((check_id, status, run)) = blocked_check_on(connection, attempt, candidate)? {
         if status == "active" {
             let name = check_name_on(connection, &check_id)?;
@@ -2784,7 +2838,7 @@ fn classify_checks(connection: &Connection, attempt: &Attempt) -> Result<ChecksS
     }
     Ok(ChecksSelection::Complete(
         manager_completion_boundary(connection, attempt)?,
-        CheckObservation::read(connection, &attempt.id, true)?,
+        CheckObservation::read(connection, bundles, &attempt.id, true)?,
     ))
 }
 
@@ -2810,10 +2864,11 @@ fn held_check_decision(
 
 fn evaluate_checks(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt: &Attempt,
     prerequisites: Vec<DecisionPrerequisite>,
 ) -> Result<AttemptDecision> {
-    let selection = classify_checks(connection, attempt)?;
+    let selection = classify_checks(connection, bundles, attempt)?;
     if matches!(selection, ChecksSelection::RunCheck { .. })
         && checks_held(connection, &attempt.id)?
     {
@@ -3614,7 +3669,8 @@ fn classify_attempt_for_tick(
             transaction.commit()?;
             return Ok(None);
         };
-        let mut decision = evaluate_attempt(&transaction, &attempt)?;
+        let mut decision =
+            evaluate_attempt(&transaction, &app.store.compatibility_bundles, &attempt)?;
         if let AttemptAdvance::Checks(ChecksSelection::RunCheck { check_id, observed }) =
             &mut decision.advance
         {
@@ -4157,27 +4213,29 @@ fn publish_check_hold(
     run: Option<&str>,
     hold: AttentionHold<'_>,
 ) -> Result<bool> {
+    let bundles = &app.store.compatibility_bundles;
     let candidate = attempt
         .candidate_hash
         .as_deref()
         .context("Missing check candidate")?;
     let mut reader = app.store.admission_connection()?;
     let read = reader.transaction()?;
-    let observed = CheckObservation::read(&read, &attempt.id, true)?;
+    let observed = CheckObservation::read(&read, bundles, &attempt.id, true)?;
     if !observed.same_obligation(expected)
-        || (run.is_none() && !expected.current(&read, &attempt.id)?)
-        || !observed.current(&read, &attempt.id)?
+        || (run.is_none() && !expected.current(&read, bundles, &attempt.id)?)
+        || !observed.current(&read, bundles, &attempt.id)?
     {
         return Ok(false);
     }
     let inspection = if hold.code == "check_files_unavailable" {
         None
     } else {
-        Some(observed.inspect(&read, &attempt.id)?)
+        Some(observed.inspect(&read, bundles, &attempt.id)?)
     };
     if hold.code == "check_needs_approval"
         && crate::checks::selected_authorized_on(
             &read,
+            bundles,
             &attempt.id,
             check.context("Missing check selection")?,
         )?
@@ -4200,7 +4258,7 @@ fn publish_check_hold(
     }
     let mut connection = app.store.lock()?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !observed.current(&tx, &attempt.id)?
+    if !observed.current(&tx, bundles, &attempt.id)?
         || inspection.is_some_and(|files| files.verify().is_err())
     {
         return Ok(false);
@@ -4249,7 +4307,7 @@ fn publish_check_safety_hold(
         .context("Missing check candidate")?;
     let mut connection = app.store.lock()?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !observed.current_for_progress(&tx, &attempt.id)?
+    if !observed.current_for_progress(&tx, &app.store.compatibility_bundles, &attempt.id)?
         || !crate::workflow::progression::waived(&tx, &attempt.id, "checks", candidate)?
         || !blocked_check_on(&tx, attempt, candidate)?
             .is_some_and(|(id, state, actual)| id == check && state == "uncertain" && actual == run)
@@ -4481,6 +4539,7 @@ fn file_wait_message(observed: &CheckObservation, error: &anyhow::Error) -> Stri
 fn release_one_check_obligation_hold(
     store: &crate::store::Store,
 ) -> Result<Option<serde_json::Value>> {
+    let bundles = &store.compatibility_bundles;
     if crate::database::hold_active(store)? {
         return Ok(None);
     }
@@ -4529,7 +4588,7 @@ fn release_one_check_obligation_hold(
                 {
                     continue;
                 }
-                let observed = CheckObservation::read(&read, &attempt.id, true)?;
+                let observed = CheckObservation::read(&read, bundles, &attempt.id, true)?;
                 if observed.waived && status != "uncertain" {
                     continue;
                 }
@@ -4538,7 +4597,7 @@ fn release_one_check_obligation_hold(
                 let mut connection = store.lock()?;
                 let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 if last_hold(&tx)?.as_ref() != Some(&event)
-                    || !observed.current_for_progress(&tx, &attempt.id)?
+                    || !observed.current_for_progress(&tx, bundles, &attempt.id)?
                     || blocked_check_on(&tx, &attempt, candidate)?.as_ref() != Some(&blocker)
                     || !crate::checks::rerun_for_approval(&tx, &attempt.id, &event.0, run)?
                 {
@@ -4615,10 +4674,10 @@ fn release_one_check_obligation_hold(
             }
             _ => continue,
         };
-        let observed = CheckObservation::read(&read, &attempt.id, true)?;
+        let observed = CheckObservation::read(&read, bundles, &attempt.id, true)?;
         let safety = release_reason == "check_settled";
         if (!safety && observed.waived)
-            || !observed.current_for_progress(&read, &attempt.id)?
+            || !observed.current_for_progress(&read, bundles, &attempt.id)?
             || !crate::workflow::unsettled_effects(&read, &attempt.id)?.is_empty()
         {
             continue;
@@ -4628,7 +4687,7 @@ fn release_one_check_obligation_hold(
             let file_wait = detail["reason"] == "check_files_unavailable";
             if (file_wait && checks_held(&read, &attempt.id)?)
                 || (!file_wait
-                    && !crate::checks::selected_authorized_on(&read, &attempt.id, check)?)
+                    && !crate::checks::selected_authorized_on(&read, bundles, &attempt.id, check)?)
             {
                 continue;
             }
@@ -4640,9 +4699,14 @@ fn release_one_check_obligation_hold(
                         && detail["candidate"] == candidate
                         && detail["revision"] == attempt.selected_checks_revision
                         && detail["check_run_id"].is_null()
-                        && observed.file_wait_covered(&read, &attempt.id, check)?;
+                        && observed.file_wait_covered(&read, bundles, &attempt.id, check)?;
                     if covered_file_wait
-                        || crate::checks::selected_authorized_on(&read, &attempt.id, check)?
+                        || crate::checks::selected_authorized_on(
+                            &read,
+                            bundles,
+                            &attempt.id,
+                            check,
+                        )?
                     {
                         None
                     } else {
@@ -4667,7 +4731,7 @@ fn release_one_check_obligation_hold(
                 let mut connection = store.lock()?;
                 let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 if last_hold(&tx)?.as_ref() != Some(&event)
-                    || !observed.current(&tx, &attempt.id)?
+                    || !observed.current(&tx, bundles, &attempt.id)?
                     || !crate::workflow::unsettled_effects(&tx, &attempt.id)?.is_empty()
                     || blocked_check_on(&tx, &attempt, candidate)?.is_some()
                     || next_required_check_on(&tx, &attempt, candidate)? != check_id
@@ -4702,6 +4766,7 @@ fn release_one_check_obligation_hold(
         }
         let inspection = match observed.inspect_decision(
             &read,
+            bundles,
             &attempt.id,
             check_id.as_deref(),
             covered_file_wait,
@@ -4721,11 +4786,11 @@ fn release_one_check_obligation_hold(
             continue;
         }
         if release_reason == "check_inputs_restored" {
-            if !observed.current(&tx, &attempt.id)? || !restored_pass(&tx)? {
+            if !observed.current(&tx, bundles, &attempt.id)? || !restored_pass(&tx)? {
                 continue;
             }
         } else if safety {
-            if !observed.current_for_progress(&tx, &attempt.id)?
+            if !observed.current_for_progress(&tx, bundles, &attempt.id)?
                 || !crate::checks::settled_check(
                     &tx,
                     &attempt.id,
@@ -4735,7 +4800,7 @@ fn release_one_check_obligation_hold(
             {
                 continue;
             }
-        } else if !observed.current(&tx, &attempt.id)?
+        } else if !observed.current(&tx, bundles, &attempt.id)?
             || blocked_check_on(&tx, &attempt, candidate)?.is_some()
             || next_required_check_on(&tx, &attempt, candidate)? != check_id
             || (check_id.is_none() && !manager_conformance_ready_on(&tx, &attempt)?)
@@ -4771,6 +4836,7 @@ fn release_restored_single_check(
     store: &crate::store::Store,
     reader: &mut Connection,
 ) -> Result<Option<serde_json::Value>> {
+    let bundles = &store.compatibility_bundles;
     let waits = {
         let mut statement = reader.prepare(
             "SELECT a.id,e.id,json_extract(e.detail_json,'$.check_id'),json_extract(e.detail_json,'$.input_binding')
@@ -4796,8 +4862,8 @@ fn release_restored_single_check(
     for (attempt, event, check, binding) in waits {
         let read = reader.transaction()?;
         let prepare = || -> Result<_> {
-            let observed = CheckObservation::read(&read, &attempt, false)?;
-            if !observed.current(&read, &attempt)?
+            let observed = CheckObservation::read(&read, bundles, &attempt, false)?;
+            if !observed.current(&read, bundles, &attempt)?
                 || checks_held(&read, &attempt)?
                 || !crate::checks::single_agent_check_clear(&read, &attempt, None)?
                 || observed.single_input_binding(&read, &attempt, &check)? != binding
@@ -4815,7 +4881,7 @@ fn release_restored_single_check(
         read.commit()?;
         let mut db = store.lock()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !observed.current(&tx, &attempt)?
+        if !observed.current(&tx, bundles, &attempt)?
             || files.verify().is_err()
             || !crate::checks::single_agent_check_clear(&tx, &attempt, None)?
         {
@@ -5284,7 +5350,7 @@ fn single_agent_step_for(
     if crate::delivery::round::unfinished(connection, attempt_id)? {
         return Ok(SingleAgentStep::Wait);
     }
-    if read.access_blocked(connection, attempt_id)? {
+    if read.access_blocked(connection, bundles, attempt_id)? {
         if crate::workflow::attempt_checkout_problem(connection, attempt_id)?.is_some() {
             return Ok(SingleAgentStep::WorkspaceRetired);
         }
@@ -5333,7 +5399,7 @@ fn single_agent_step_for(
                 },
             })
         }
-        "awaiting_checks" => match selected_checks_step(connection, attempt_id)? {
+        "awaiting_checks" => match selected_checks_step(connection, bundles, attempt_id)? {
             SingleAgentStep::RunCheck { .. } if checks_held(connection, attempt_id)? => {
                 Ok(SingleAgentStep::ChecksHeld)
             }
@@ -5403,7 +5469,8 @@ fn agent_execution_step(
         }
         Some(report) if stopped => SingleAgentStep::ReportedHold(report),
         None if stopped
-            && task_access::restart_allowed_in(connection, attempt_id, true)? != Some(false)
+            && task_access::restart_allowed_in(connection, bundles, attempt_id, true)?
+                != Some(false)
             && crate::workflow::single_agent_resume_target(
                 connection,
                 bundles,
@@ -5424,7 +5491,11 @@ fn agent_execution_step(
 /// The next selected check to run, or why the run needs a person. Checks run
 /// one at a time in key order; a running or unresolved check waits for its
 /// own owner.
-fn selected_checks_step(connection: &Connection, attempt_id: &str) -> Result<SingleAgentStep> {
+fn selected_checks_step(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    attempt_id: &str,
+) -> Result<SingleAgentStep> {
     use crate::checks::SingleAgentCheckAuthorization;
     let selected = {
         let mut statement = connection.prepare(
@@ -5450,7 +5521,7 @@ fn selected_checks_step(connection: &Connection, attempt_id: &str) -> Result<Sin
             crate::checks::single_agent_check_identity(connection, attempt_id, &check_id)?
         else {
             return Ok(SingleAgentStep::CheckWait(CheckWait {
-                observed: CheckObservation::read(connection, attempt_id, false)?,
+                observed: CheckObservation::read(connection, bundles, attempt_id, false)?,
                 result_id,
                 snapshot_id,
                 check_id,
@@ -5482,9 +5553,9 @@ fn selected_checks_step(connection: &Connection, attempt_id: &str) -> Result<Sin
             return Ok(SingleAgentStep::Wait);
         }
         let authorization = crate::checks::single_agent_check_authorization(
-            connection, attempt_id, &check_id, &identity,
+            connection, bundles, attempt_id, &check_id, &identity,
         )?;
-        let observed = CheckObservation::read(connection, attempt_id, false)?;
+        let observed = CheckObservation::read(connection, bundles, attempt_id, false)?;
         let cause = match authorization {
             SingleAgentCheckAuthorization::Authorized(_) => {
                 return Ok(SingleAgentStep::RunCheck { check_id, observed });
@@ -5841,7 +5912,10 @@ fn hold_single_agent_attempt(
         if current.cause == CheckWaitCause::Refused {
             detail["check_run_id"] = current.run_id.into();
         }
-        let inspection = current.observed.inspect(&db, attempt_id)?;
+        let inspection =
+            current
+                .observed
+                .inspect(&db, &app.store.compatibility_bundles, attempt_id)?;
         Some((current.observed, inspection))
     } else {
         None
@@ -5862,7 +5936,7 @@ fn hold_single_agent_attempt(
     let mut connection = app.store.lock()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some((observed, inspection)) = prepared {
-        if !observed.current(&transaction, attempt_id)?
+        if !observed.current(&transaction, &app.store.compatibility_bundles, attempt_id)?
             || !crate::checks::single_agent_check_clear(&transaction, attempt_id, None)?
             || inspection.verify().is_err()
         {
@@ -5870,7 +5944,7 @@ fn hold_single_agent_attempt(
         }
     }
     if let SingleAgentHold::CheckFiles(observed, check) = source {
-        if !observed.current(&transaction, attempt_id)?
+        if !observed.current(&transaction, &app.store.compatibility_bundles, attempt_id)?
             || !crate::checks::single_agent_check_clear(&transaction, attempt_id, None)?
         {
             return Ok(None);
@@ -7651,8 +7725,11 @@ fn consume_completed_checks(
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let waived =
         crate::workflow::progression::waived(&transaction, &attempt.id, "checks", candidate)?;
-    if !observed.current_for_progress(&transaction, &attempt.id)?
-        || !manager_conformance_ready_on(&transaction, attempt)?
+    if !observed.current_for_progress(
+        &transaction,
+        &app.store.compatibility_bundles,
+        &attempt.id,
+    )? || !manager_conformance_ready_on(&transaction, attempt)?
         || final_explorer_ready_on(&transaction, attempt, candidate)? != Some(true)
         || !matches!(
             manager_completion_boundary(&transaction, attempt)?,
@@ -7813,17 +7890,25 @@ fn consume_completed_handoff(
         return Ok(false);
     }
     if transaction.execute(
-        "UPDATE tasks SET lifecycle='awaiting_review',attention='needs_human_review',
-           version=version+1,updated_at=?1
-         WHERE id=?2 AND attention='none' AND archived_at IS NULL",
-        params![now, attempt.task_id],
+        "UPDATE role_results SET consumed_at=?1 WHERE id=?2 AND consumed_at IS NULL",
+        params![now, result_id],
     )? != 1
     {
         return Ok(false);
     }
+    // Moving the task to review ends its execution grant.
+    crate::workflow::task_access::LocalResult::bind(
+        &transaction,
+        &app.store,
+        &attempt.id,
+        &result_id,
+        &now,
+    )?;
     if transaction.execute(
-        "UPDATE role_results SET consumed_at=?1 WHERE id=?2 AND consumed_at IS NULL",
-        params![now, result_id],
+        "UPDATE tasks SET lifecycle='awaiting_review',attention='needs_human_review',
+           version=version+1,updated_at=?1
+         WHERE id=?2 AND attention='none' AND archived_at IS NULL",
+        params![now, attempt.task_id],
     )? != 1
     {
         return Ok(false);
@@ -8046,6 +8131,7 @@ fn current_plan_revision_notice(
 // obligation when the idle bridge claims it, even after a retained resume.
 pub(crate) fn current_manager_notice(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt_id: &str,
 ) -> Result<Option<String>> {
     let Some(attempt) = active_attempts_from_connection(connection)?
@@ -8054,7 +8140,9 @@ pub(crate) fn current_manager_notice(
     else {
         return Ok(None);
     };
-    let body = match evaluate_attempt_owner(connection, &attempt, DecisionRead::Full)?.advance {
+    let body = match evaluate_attempt_owner(connection, bundles, &attempt, DecisionRead::Full)?
+        .advance
+    {
         AttemptAdvance::Planning(PlanningSelection::WaitForManagerPlan) => {
             if let Some(revision) = current_plan_revision_notice(connection, &attempt)? {
                 let pending: bool = connection.query_row(
@@ -9035,7 +9123,7 @@ fn single_agent_check_wait_rechecks_the_decision_before_publication() -> Result<
     stale(&denied)?;
     stale(&reselected)?;
     assert!(matches!(
-        selected_checks_step(&*store.lock()?, "a")?,
+        selected_checks_step(&*store.lock()?, &store.compatibility_bundles, "a")?,
         SingleAgentStep::RunCheck { .. }
     ));
 
@@ -9087,7 +9175,7 @@ fn single_agent_check_wait_rechecks_the_decision_before_publication() -> Result<
         true
     );
     assert!(matches!(
-        selected_checks_step(&*store.lock()?, "a")?,
+        selected_checks_step(&*store.lock()?, &store.compatibility_bundles, "a")?,
         SingleAgentStep::RunCheck { .. }
     ));
     drop(app);
@@ -9164,7 +9252,7 @@ fn desktop_poll_keeps_stale_bindings_without_live_git_inspection() -> Result<()>
     DURING_BRANCH.set(Some(Box::new(|| {})));
     let db = store.lock()?;
     let attempt = active_attempts_from_connection(&db)?.remove(0);
-    assert!(evaluate_attempt(&db, &attempt).is_err());
+    assert!(evaluate_attempt(&db, &store.compatibility_bundles, &attempt).is_err());
     assert!(DURING_BRANCH.take().is_none());
     drop(db);
     drop(store);
@@ -9389,7 +9477,8 @@ fn planning_explorer_notice_revalidates_selected_obligation_before_enqueue() {
             let attempt = active_attempts_from_connection(&connection)
                 .unwrap()
                 .remove(0);
-            let decision = evaluate_attempt(&connection, &attempt).unwrap();
+            let decision =
+                evaluate_attempt(&connection, &store.compatibility_bundles, &attempt).unwrap();
             let AttemptAdvance::Planning(selection) = decision.advance else {
                 panic!("expected an eligible planning obligation")
             };
@@ -9480,13 +9569,17 @@ fn planning_explorer_notice_revalidates_selected_obligation_before_enqueue() {
             assert_eq!(generation, "manager");
             assert!(body.contains("report decision for attempt a (candidate none)"));
             assert_eq!(
-                current_manager_notice(&connection, "a").unwrap(),
+                current_manager_notice(&connection, &app.store.compatibility_bundles, "a").unwrap(),
                 Some(body)
             );
             connection
                 .execute("UPDATE tasks SET attention='paused' WHERE id='t'", [])
                 .unwrap();
-            assert!(current_manager_notice(&connection, "a").unwrap().is_none());
+            assert!(
+                current_manager_notice(&connection, &app.store.compatibility_bundles, "a")
+                    .unwrap()
+                    .is_none()
+            );
         } else {
             assert_eq!(outcome["action"], "waiting", "{invalidation}: {outcome}");
             assert_eq!(notice_count, 0, "{invalidation}");

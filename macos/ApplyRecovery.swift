@@ -33,7 +33,7 @@ extension J {
     var acceptedDeliveryTarget: J {
         let attempt = self["active_attempt"]
         guard isolatedTask, self["lifecycle"] == "done", attempt["status"] == "done",
-              attempt["human_acceptance_at"].present, attempt["accepted_snapshot_id"].present else { return .null }
+              attempt["human_acceptance_at"].present || acceptedByService, attempt["accepted_snapshot_id"].present else { return .null }
         return ["project_id": self["project_id"], "task_id": self["id"], "attempt_id": attempt["id"],
                 "snapshot_id": attempt["accepted_snapshot_id"], "candidate_hash": attempt["candidate_hash"]]
     }

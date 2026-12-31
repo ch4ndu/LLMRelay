@@ -748,7 +748,11 @@ exit 1
     }
     if selected {
         let original_index = fs::read(&index)?;
-        reservation::materialize_input(&*store.independent_reader()?.lock()?, "attempt")?;
+        reservation::materialize_input(
+            &*store.independent_reader()?.lock()?,
+            &store.compatibility_bundles,
+            "attempt",
+        )?;
         assert_eq!(fs::read(&index)?, original_index);
         assert_eq!(
             git(&source, &["log", "-1", "--format=%B", &task_base])?,

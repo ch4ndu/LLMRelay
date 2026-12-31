@@ -160,8 +160,8 @@ func desktopWords(_ code: String) -> String {
     case "scheduler.start_limit": return "automatic start limit reached"
     case "scheduler.failure_limit": return "consecutive failure limit reached"
     case "scheduler.project_capacity_full": return "waiting for a free task slot in this project"
-    case "workflow.task_access_stale", "scheduler.task_access_stale": return "full access changed. Revoke access and review the task."
-    case "task_access_pause_requested": return "pausing after full access changed"
+    case "workflow.task_access_stale", "scheduler.task_access_stale": return "the task permission changed. Revoke it and review the task."
+    case "task_access_pause_requested": return "pausing after the task permission changed"
     case "workflow.awaiting_human_implementation_authorization": return "awaiting permission to change files"
     case "restart.awaiting_human_authority", "restart.human_hold": return "restart requires your approval"
     case "restart.human_and_queue_holds": return "restart approval and queue status"
@@ -621,6 +621,16 @@ struct DesktopRequest: Codable, Equatable {
         case "/api/chat/command":
             guard body.validChatCommand else { throw DesktopError.invalid }
         case "/api/command":
+            if authorizesTaskAccess {
+                guard body["task_id"].boundedIdentifier, body["operation_id"].boundedIdentifier,
+                      body["expected_version"].nonnegative, body["scope_hash"].isDigest else { throw DesktopError.invalid }
+                if kind == "authorize_task_access_choices" {
+                    guard body.fields.count == 7, body["starting_commit"].present,
+                          let choices = TaskChoices(body["choices"]), choices.needsReview, choices.allowed(single: false)
+                    else { throw DesktopError.invalid }
+                } else if body.fields.count != 5 { throw DesktopError.invalid }
+                return
+            }
             if isPermissionDecision {
                 let rule = body["decision"] == "always_approve"
                 guard body.fields.count == (rule ? 7 : 6), body["operation_id"].boundedIdentifier,
@@ -2157,8 +2167,25 @@ private extension DesktopRequest {
         case "authorize_task_access":
             return task && advanced && state == "ready" && detail["task_access"] == true &&
                 detail["scope_hash"] == command["scope_hash"] && detail["grant_id"] == command["operation_id"]
-        case "revoke_task_access":
-            return task && advanced && state == "task_access_revoked" && detail["grant_id"] == command["grant_id"]
+        case "set_task_access_choices", "authorize_task_access_choices", "revoke_task_access":
+            guard path == "/api/command", command == body, task, command["expected_version"].nonnegative,
+                  entity.matchesIdentifier(command["task_id"]),
+                  result["operation_id"].matchesIdentifier(command["operation_id"]) else { return false }
+            if savesTaskChoices {
+                return advanced && state == "task_access_choices_saved" && detail == .object([:])
+            }
+            if authorizesTaskAccess {
+                return advanced && state == "ready" && command["starting_commit"].present &&
+                    command["scope_hash"].isDigest && TaskChoices(command["choices"])?.needsReview == true &&
+                    detail == ["task_access": true, "scope_hash": command["scope_hash"],
+                               "grant_id": command["operation_id"], "choices": command["choices"]]
+            }
+            guard detail["grant_id"].matchesIdentifier(command["grant_id"]) else { return false }
+            if state == "local_acceptance_withdrawn" {
+                return version == command["expected_version"] && detail.fields.count == 1
+            }
+            return advanced && state == "task_access_revoked" && detail.fields.count == 2 &&
+                detail["knowledge_preview_required"].isBool
         case "control":
             guard task, advanced else { return false }
             switch command["action"].text {
@@ -3000,6 +3027,12 @@ extension J {
 }
 
 extension DesktopRequest {
+    var authorizesTaskAccess: Bool {
+        path == "/api/command" && ["authorize_task_access", "authorize_task_access_choices"].contains(kind)
+    }
+
+    var savesTaskChoices: Bool { path == "/api/command" && kind == "set_task_access_choices" }
+
     private var workspaceCommand: J? {
         guard let body, path == "/api/command" || path == "/api/operation",
               !body["kind"].oneOf("history_pane_open", "provider_validation_start", "provider_validation_cancel",
@@ -3876,7 +3909,8 @@ struct SavedMutation: Codable, Equatable {
                 self.detail = detail
             }
         }
-        let retainRequest = request.recovery != .inspect || request.isRestartResume || request.setsRepository ||
+        let retainRequest = request.recovery != .inspect || request.authorizesTaskAccess ||
+            request.isRestartResume || request.setsRepository ||
             request.setsStartingBranch || request.resumesReviewCommit || request.cleansWorkspace || request.setsCapacity || request.isTargetReview
         self.request = retainRequest || request.closesChat ? request : nil
         requestHash = self.request == nil ? nil : Data(SHA256.hash(data: payload))
@@ -4963,7 +4997,7 @@ struct DesktopConfirmation: Identifiable {
 
     var authorizesTaskAccess: Bool {
         guard case .send(let request, _, _, _, _) = action else { return false }
-        return request.kind == "authorize_task_access"
+        return request.authorizesTaskAccess
     }
 
     var endsTask: Bool {
@@ -5125,7 +5159,7 @@ final class DesktopModel: ObservableObject {
     let awayHistory = AwayHistory()
     @Published var preparation: TaskPreparation?
     var preparingCreation: (origin: DesktopIdentity, project: String, task: String, version: J,
-                            selection: J, startingBranch: J?, fullAccess: Bool)?
+                            selection: J, startingBranch: J?, fullAccess: Bool, choices: TaskChoices?, savesOnly: Bool)?
     @Published var folderReview: TicketFolderReview?
     @Published private(set) var workspaceSetup: WorkspaceSetupDraft?
     @Published var pendingTeamRole: (project: String, role: String, configuration: J)?
@@ -5848,6 +5882,19 @@ final class DesktopModel: ObservableObject {
         try journal.flushForm(form, previous: originals[form.id], writing: writing[form.id], discard: true)
         finishWrite(form.id, saved: nil)
         localForms.removeAll { $0.id == form.id }
+    }
+
+    func closeUnchangedTaskForm(_ form: DesktopForm) -> Bool {
+        guard page == .tickets, form.id == editingTicketID, form.scope.kind == .ticket, form.scope.taskID == taskID,
+              form.fields.matchesUnchangedTaskFields(task), pending == nil, queueFocus == nil, terminalOwner.isEmpty,
+              preparingCreation == nil, resumeForm(form) != nil,
+              !forms(.ticket).contains(where: {
+                  $0.id != form.id && $0.hasTaskEdits(project: projectID, task: taskID, version: task["version"].number)
+              }) else { return false }
+        do {
+            try removeDraft(form)
+            return true
+        } catch { return false }
     }
 
     func discardForm(_ form: DesktopForm) -> Bool {
@@ -7792,6 +7839,19 @@ final class DesktopModel: ObservableObject {
         return taskQueueEditIssue
     }
 
+    func saveTaskChoices(_ choices: TaskChoices) {
+        let single = task["workflow"]["family"] == "single_agent"
+        guard !busy, confirmation == nil, pending == nil, queueFocus == nil, page == .inbox || page == .tickets,
+              !taskID.isEmpty, task.id == taskID, task["project_id"] == project["id"], choices.allowed(single: single),
+              preparation == nil, preparingCreation == nil, terminalOwner.isEmpty
+        else { showError(DesktopError.stale.localizedDescription); return }
+        if let issue = taskQueueEditIssue { showError(issue); return }
+        let body = task.taskCommand("set_task_access_choices", ["operation_id": .string(UUID().uuidString), "choices": choices.value])
+        stage("/api/command", body: body, confirm: "Save task permissions",
+              detail: task["title"].text + "\n" + choices.summary(single: single) + "\nSaving authorizes nothing and starts no work.",
+              approvedStep: true, onSuccess: nil)
+    }
+
     func submitTaskStart(_ action: TaskStartAction, detail: String) {
         guard !busy, confirmation == nil, queueFocus == nil, page == .inbox || page == .tickets,
               !taskID.isEmpty, task.id == taskID, task["project_id"] == project["id"],
@@ -8065,7 +8125,7 @@ final class DesktopModel: ObservableObject {
             review.targetOffer = targetOffer
             preparationRun?.requestID = review.id
             if approvedStep && (form != nil || request.startAction != nil || request.ideaCommand != nil || request.planCommand != nil ||
-                                (preparationRun != nil && preparationRun === preparation)) {
+                                request.savesTaskChoices || (preparationRun != nil && preparationRun === preparation)) {
                 performReview(review)
             } else {
                 confirmation = review
@@ -8171,7 +8231,7 @@ final class DesktopModel: ObservableObject {
         }
         guard review.binding == binding, case .send(let request, let saved, nil, _, _) = review.action,
               request.path == "/api/command", let body = request.body,
-              body["kind"].oneOf("authorize_task_access", "revoke_task_access", "control"),
+              request.authorizesTaskAccess || body["kind"].oneOf("revoke_task_access", "control"),
               saved.identity == identity, snapshot["incarnation"].text == saved.identity.incarnation,
               let previous = Int64(binding.revision), let latest = Int64(snapshot["revision"].text), latest >= previous,
               saved.projectID == projectID, saved.taskID == taskID, !taskID.isEmpty,
@@ -8191,8 +8251,14 @@ final class DesktopModel: ObservableObject {
                 body["scope_hash"] == access["scope_hash"] &&
                 TicketQueueState(task: current, project: owner, decisions: snapshot["decisions"].items).canQueue
         }
-        guard access["state"].oneOf("active", "blocked"), access["grant_id"].present else { return false }
-        if request.kind == "revoke_task_access" { return body["grant_id"] == access["grant_id"] }
+        if request.kind == "authorize_task_access_choices" {
+            return preparation?.requestID == review.id && current == task && owner == project &&
+                snapshot.workspacePlan(for: current) == state.workspacePlan(for: task) &&
+                current.matchesConsent(body) && body["choices"] == preparation?.choices?.value &&
+                TicketQueueState(task: current, project: owner, decisions: snapshot["decisions"].items).canQueue
+        }
+        guard access.revocableGrant.present else { return false }
+        if request.kind == "revoke_task_access" { return body["grant_id"] == access.revocableGrant }
         let context = DecisionContext(self, page: page)
         return body["action"] == "pause_now" && body["payload"] == .object([:]) && context.live &&
             context.allows("pause_now") && snapshot["decisions"].items.contains(context.decision)
@@ -8205,23 +8271,35 @@ final class DesktopModel: ObservableObject {
             guard !selected.isNull, snapshot.startRequest(for: selected.id).isNull, snapshot.workspaceRunIssue(for: selected) == nil,
                   snapshot.workspacePlan(for: selected) == state.workspacePlan(for: selected) else { throw DesktopError.stale }
         }
-        guard body["kind"].oneOf("authorize_task_access", "revoke_task_access") else { return }
+        guard request.authorizesTaskAccess || request.savesTaskChoices || request.kind == "revoke_task_access" else { return }
         let current = snapshot.row("tasks", taskID)
         let access = current["task_access"]
         guard request.path == "/api/command", body["task_id"].text == taskID,
               current["project_id"].text == projectID, current["version"] == body["expected_version"],
               access == task["task_access"], !current["archived"].flag else { throw DesktopError.stale }
-        if request.kind == "authorize_task_access" {
+        if request.savesTaskChoices {
+            guard let choices = TaskChoices(body["choices"]), taskQueueEditIssue == nil,
+                  formsAvailable, !WorkspaceIndex(snapshot).restoreHeld, current == task,
+                  snapshot.row("projects", projectID) == project, !project["archived"].flag,
+                  choices.allowed(single: current["workflow"]["family"] == "single_agent"),
+                  current["lifecycle"] == "backlog", current["active_attempt"].isNull,
+                  current["workspace_mode"] == "isolated_worktree", current.workspaceCurrent,
+                  !access["state"].oneOf("active", "blocked"), !access.revocableGrant.present,
+                  snapshot.startRequest(for: taskID).isNull else { throw DesktopError.stale }
+        } else if request.authorizesTaskAccess {
             let owner = snapshot.row("projects", projectID)
             guard taskQueueEditIssue == nil, current["lifecycle"] == "backlog", current["active_attempt"].isNull,
                   snapshot.workspacePlan(for: current) == state.workspacePlan(for: task),
-                  current["workspace_mode"] == "isolated_worktree", access["state"] == "available",
+                  current["workspace_mode"] == "isolated_worktree",
                   current.savedRunIssue(in: snapshot, project: owner) == nil,
                   TicketQueueState(task: current, project: owner, decisions: snapshot["decisions"].items).canQueue,
-                  body["scope_hash"].isDigest, body["scope_hash"] == access["scope_hash"] else { throw DesktopError.stale }
+                  body["scope_hash"].isDigest,
+                  request.kind == "authorize_task_access"
+                    ? access["state"] == "available" && body["scope_hash"] == access["scope_hash"]
+                    : current == task && owner == project && current.matchesConsent(body)
+            else { throw DesktopError.stale }
         } else {
-            guard access["state"].oneOf("active", "blocked"), body["grant_id"].present,
-                  body["grant_id"] == access["grant_id"] else { throw DesktopError.stale }
+            guard body["grant_id"].present, body["grant_id"] == access.revocableGrant else { throw DesktopError.stale }
         }
     }
 
@@ -8628,6 +8706,21 @@ final class DesktopModel: ObservableObject {
                 let owner = snapshot.row("tasks", saved.taskID)
                 let decisions = owner["active_attempt"]["progression"]["decisions"].items
                 let active = snapshot.startRequest(for: saved.taskID)
+                // The host names a grant after the operation that issued it.
+                if saved.identity == client.identity, self.client?.identity == client.identity,
+                   snapshot["incarnation"].text == saved.identity.incarnation,
+                   let request = saved.request, request.authorizesTaskAccess, let command = request.body,
+                   command["operation_id"].matchesIdentifier(.string(saved.operationID)),
+                   command["task_id"].matchesIdentifier(.string(saved.taskID)),
+                   owner["id"].matchesIdentifier(command["task_id"]), owner["project_id"].matchesIdentifier(.string(saved.projectID)),
+                   owner["task_access"].revocableGrant.matchesIdentifier(.string(saved.operationID)) {
+                    let refreshed = binding
+                    try await release(saved, resolution: .confirmed)
+                    if binding == refreshed, identity == saved.identity {
+                        receipt("The saved authorization was recorded. Check the task for its current permission. Nothing was resent.")
+                    }
+                    return
+                }
                 if checkingClose {
                     message = "Close is still unconfirmed. Refresh and review the original chat before deciding. Nothing was resent."
                 } else if let inspectionStatus {
@@ -8855,10 +8948,11 @@ final class DesktopModel: ObservableObject {
                     let current: J
                     do {
                         if let control = review.writerControl {
-                            guard self.matchesWriter(review, in: self.state), let run = self.preparation else {
+                            guard self.matchesWriter(review, in: self.state), let run = self.preparation,
+                                  run.scope(in: self.state).supportsWorkspace else {
                                 throw DesktopError.stale
                             }
-                            let local = try await inspectWriterProbe(control.writer, model: self, fullAccess: run.fullAccess, main: run.main)
+                            let local = try await inspectWriterProbe(control.writer, model: self, fullAccess: run.needsGrant)
                             guard local.issue == nil, local.installationKey == control.inspection.installationKey,
                                   local.version == control.inspection.version else {
                                 guard self.matchesWriter(review, in: self.state) else { throw DesktopError.stale }
@@ -9061,7 +9155,7 @@ final class DesktopModel: ObservableObject {
                     }
                     try Task.checkCancellation()
                     do {
-                        let checkEdits = request.kind == "authorize_task_access" || request.endsTask ||
+                        let checkEdits = request.authorizesTaskAccess || request.savesTaskChoices || request.endsTask ||
                             request.redirectsDependency || request.approvesWorkspace || request.resumesReviewCommit || request.cleansWorkspace
                         let version = request.isDelivery || request.isTargetReview
                             ? self.task["version"].number : (checkEdits ? request.body?["expected_version"].number : nil)
@@ -9779,9 +9873,15 @@ final class DesktopModel: ObservableObject {
             } else if request.kind == "trip" && result["state"] == "aborted" {
                 receipt("Preparation cancelled. Your project folder was kept.")
             } else if request.kind == "revoke_task_access" {
-                receipt(task["lifecycle"] == "ready"
-                    ? "Full access revoked. This task is back in Drafts."
-                    : "Full access revoked. Check the task’s status before continuing.")
+                if result["state"] == "local_acceptance_withdrawn" {
+                    receipt("Local acceptance withdrawn. Review the result yourself.")
+                } else {
+                    receipt(task["lifecycle"] == "ready"
+                        ? "Task permission revoked. This task is back in Drafts."
+                        : "Task permission revoked. Check the task’s status before continuing.")
+                }
+            } else if request.savesTaskChoices && preparation == nil {
+                receipt("Task permissions saved. Nothing was authorized or started.")
             } else if request.startAction == .start {
                 receipt("Start requested for this task only. Check the task for its current status.")
             } else if request.startAction == .withdraw {

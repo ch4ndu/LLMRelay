@@ -533,7 +533,8 @@ pub(crate) fn request(app: &Application, path: &str, body: Value) -> Result<Valu
 }
 
 pub(crate) fn summaries(db: &Connection) -> Result<Vec<Value>> {
-    let mut stmt=db.prepare("SELECT p.id,t.id,a.id,s.id,s.manifest_hash,o.head,
+    let accepted = crate::workflow::task_access::accepted_result(db)?.accepted;
+    let mut stmt=db.prepare(&format!("SELECT p.id,t.id,a.id,s.id,s.manifest_hash,o.head,
         (SELECT result_json FROM operation_receipts WHERE actor_key=t.id AND operation_kind='pull_request_v5'
           AND json_extract(result_json,'$.target.attempt_id')=a.id ORDER BY json_extract(result_json,'$.sequence') DESC LIMIT 1)
         FROM tasks t JOIN projects p ON p.id=t.project_id JOIN attempts a ON a.task_id=t.id
@@ -541,8 +542,8 @@ pub(crate) fn summaries(db: &Connection) -> Result<Vec<Value>> {
         LEFT JOIN task_branch_owners o ON o.attempt_id=a.id AND o.state='owned' AND o.head=s.candidate_head
         WHERE ((t.lifecycle='done' AND a.status='done') OR EXISTS(SELECT 1 FROM operation_receipts
           WHERE actor_key=t.id AND operation_kind='pull_request_v5' AND json_extract(result_json,'$.target.attempt_id')=a.id
-          AND json_extract(result_json,'$.state') IN ('merged','rework'))) AND a.human_acceptance_at IS NOT NULL
-        AND t.archived_at IS NULL AND p.internal_purpose IS NULL ORDER BY a.rowid DESC")?;
+          AND json_extract(result_json,'$.state') IN ('merged','rework'))) AND {accepted}
+        AND t.archived_at IS NULL AND p.internal_purpose IS NULL ORDER BY a.rowid DESC"))?;
     let mut rows = stmt.query([])?;
     let mut result = Vec::new();
     while let Some(r) = rows.next()? {

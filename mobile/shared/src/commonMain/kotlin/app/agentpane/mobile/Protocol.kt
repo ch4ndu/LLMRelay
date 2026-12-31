@@ -205,6 +205,10 @@ internal data class QueueInput(
     REVIEW_PERMISSION, CHECK_QUESTION, REPLY, WATCH, REVIEW_PLAN, REVIEW_RESULT, REVIEW_AGAIN, OPEN_MAC, WAIT, COMPLETE, UNKNOWN
 }
 @Serializable internal enum class ReviewReason { REVIEWER_EXITED, DELIVERY_FAILED }
+internal enum class TaskAccess {
+    WAITING, ACTIVE, ADVANCING, PAUSED, BLOCKED, DECIDING, ACCEPTED_LOCALLY, DECLINED, WITHDRAWN, EXPIRED, UNKNOWN
+}
+internal enum class AccessReason { WITHDRAWN, PERMISSION, CHANGED, REVIEW, CHECKS, HOLD, UNCONFIRMED }
 
 @Serializable
 internal data class Task(
@@ -222,10 +226,17 @@ internal data class Task(
     val owner: TaskOwner? = null,
     val next: TaskNext? = null,
     val reviewReason: ReviewReason? = null,
+    @SerialName("access") private val accessName: String? = null,
+    @SerialName("accessReason") private val accessReasonName: String? = null,
     val changeAt: Long? = null,
     val change: String? = null,
 ) {
     val wait: Wait? get() = waitName?.let { name -> Wait.entries.find { it.name == name } ?: Wait.UNKNOWN }
+    val access: TaskAccess?
+        get() = accessName?.let { name -> TaskAccess.entries.find { it.name == name } ?: TaskAccess.UNKNOWN }
+    val accessReason: AccessReason?
+        get() = accessReasonName?.let { name -> AccessReason.entries.find { it.name == name } ?: AccessReason.UNCONFIRMED }
+
     init {
         require(slots >= 0 && updatedAt >= 0)
         if (group == null) {

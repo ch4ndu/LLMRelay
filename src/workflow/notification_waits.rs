@@ -520,7 +520,9 @@ fn decision(
         return Ok(None);
     }
     if matches!(attention, "none" | "needs_human_review")
-        && !decision.is_some_and(|d| d.disposition == DecisionDisposition::Ready)
+        && !decision.is_some_and(|d| {
+            d.disposition == DecisionDisposition::Ready || d.reason_code == LOCAL_REVIEW
+        })
     {
         let subject = match phase {
             "awaiting_plan_approval" | "awaiting_implementation_authorization" => {
@@ -822,12 +824,13 @@ fn delivery(
     let Some(active) = &task.active_attempt else {
         return Ok(());
     };
-    if active["status"] != "done" || !active["human_acceptance_at"].is_string() {
+    if active["status"] != "done" {
         return Ok(());
     }
     let Some(attempt) = active_attempt_id(task) else {
         return Ok(());
     };
+    // Only an accepted result has a delivery summary.
     let Some(summary) = state.deliveries.iter().find(|d| {
         let target = &d["target"];
         target["task_id"] == task.id

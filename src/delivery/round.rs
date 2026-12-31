@@ -377,7 +377,11 @@ impl Record {
                 || !matches!(self.phase, Phase::Promoting | Phase::Promoted)
             {
                 ensure!(
-                    crate::workflow::task_access::can_advance_in(&db, &self.attempt)?,
+                    crate::workflow::task_access::can_advance_in(
+                        &db,
+                        &store.compatibility_bundles,
+                        &self.attempt
+                    )?,
                     "Check task access before continuing."
                 );
             }
@@ -768,7 +772,11 @@ impl Record {
                     params![self.commit,self.attempt,self.parent,self.freeze,self.binding])?==1,HOLD);
                 drop(db);
                 ensure!(
-                    crate::workflow::task_access::can_advance_in(&*reader.lock()?, &self.attempt)?,
+                    crate::workflow::task_access::can_advance_in(
+                        &*reader.lock()?,
+                        &store.compatibility_bundles,
+                        &self.attempt
+                    )?,
                     HOLD
                 );
             }
@@ -778,6 +786,7 @@ impl Record {
                     current.head == self.commit
                         && crate::workflow::task_access::can_advance_in(
                             &*reader.lock()?,
+                            &store.compatibility_bundles,
                             &self.attempt
                         )?,
                     HOLD

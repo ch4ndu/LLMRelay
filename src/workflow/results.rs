@@ -542,11 +542,49 @@ pub(super) fn accept_single_agent_result(
     Ok(())
 }
 
+// After limited permission is withdrawn, an approval that cannot release the
+// current wait would only replace a valid one.
+fn require_wait_after_withdrawal(
+    db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    decision: &SingleAgentCheckDecision<'_>,
+    identity: &crate::checks::SingleAgentCheckIdentity,
+    answers_hold: bool,
+) -> Result<()> {
+    use super::task_access;
+    if !task_access::withdrawn(db, decision.attempt_id)? {
+        return Ok(());
+    }
+    let once = matches!(
+        decision.lifetime,
+        crate::domain::CheckAuthorizationLifetime::Once
+    );
+    let allowed = matches!(
+        crate::checks::single_agent_check_authorization(
+            db,
+            bundles,
+            decision.attempt_id,
+            decision.check_id,
+            identity,
+        )?,
+        crate::checks::SingleAgentCheckAuthorization::Authorized(_)
+    );
+    if !once
+        || allowed
+        || !answers_hold
+        || !task_access::withdrawn_wait_current(db, decision.attempt_id, decision.check_id)?
+    {
+        bail!("Task permission was withdrawn. Allow each check once, only while it waits for you.")
+    }
+    Ok(())
+}
+
 /// Records a person's decision on one selected check of the task's current
 /// Single agent result. An authorization also releases the check hold it
 /// answers, so the coordinator runs the check on its next pass.
 pub(super) fn authorize_single_agent_check(
     transaction: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     decision: SingleAgentCheckDecision<'_>,
     now: &str,
 ) -> Result<OperationResult> {
@@ -615,6 +653,7 @@ pub(super) fn authorize_single_agent_check(
                 && matches!(
                     crate::checks::single_agent_check_authorization(
                         transaction,
+                        bundles,
                         decision.attempt_id,
                         decision.check_id,
                         &identity,
@@ -624,6 +663,22 @@ pub(super) fn authorize_single_agent_check(
         {
             bail!("Review the check that did not start and choose Allow one check again.")
         }
+    }
+    // A person may preauthorize a different selected check while this one
+    // is held. Older refusal events carried only the run ID.
+    let answers_hold =
+        current_single_agent_hold(transaction, decision.attempt_id)?.is_none_or(|hold| {
+            hold.check_id
+                .as_deref()
+                .is_none_or(|id| id == decision.check_id)
+                && hold.check_run_id.as_deref().is_none_or(|id| {
+                    latest
+                        .as_ref()
+                        .is_some_and(|run| run.status == "not_started" && run.id == id)
+                })
+        });
+    if decision.decision == CheckAuthorizationDecision::Authorized {
+        require_wait_after_withdrawal(transaction, bundles, &decision, &identity, answers_hold)?;
     }
     let id = uuid::Uuid::new_v4().to_string();
     transaction.execute(
@@ -648,19 +703,6 @@ pub(super) fn authorize_single_agent_check(
             now
         ],
     )?;
-    // A person may preauthorize a different selected check while this one
-    // is held. Older refusal events carried only the run ID.
-    let answers_hold =
-        current_single_agent_hold(transaction, decision.attempt_id)?.is_none_or(|hold| {
-            hold.check_id
-                .as_deref()
-                .is_none_or(|id| id == decision.check_id)
-                && hold.check_run_id.as_deref().is_none_or(|id| {
-                    latest
-                        .as_ref()
-                        .is_some_and(|run| run.status == "not_started" && run.id == id)
-                })
-        });
     let released = decision.decision == CheckAuthorizationDecision::Authorized
         && answers_hold
         && transaction.execute(

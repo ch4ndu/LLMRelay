@@ -7,6 +7,7 @@ use crate::{
         wire::{Decision, ReplayKind},
         OperationState,
     },
+    provider_compatibility::BundleSet,
     scheduler::run_controls,
     workspace::cleanup,
 };
@@ -440,29 +441,36 @@ pub(crate) fn inspect(db: &Connection, attempt: &str) -> Result<()> {
 pub(crate) struct Inspection(Option<String>);
 
 impl Inspection {
-    pub(crate) fn session(db: &Connection, session: &str) -> Result<Self> {
+    pub(crate) fn session(db: &Connection, bundles: &BundleSet, session: &str) -> Result<Self> {
         let attempt: String = db.query_row(
             "SELECT g.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
              WHERE s.id=?1",
             [session],
             |r| r.get(0),
         ).optional()?.context(Held)?;
-        Self::read(db, &attempt)
+        Self::read(db, bundles, &attempt)
     }
 
-    pub(crate) fn read(db: &Connection, attempt: &str) -> Result<Self> {
+    pub(crate) fn read(db: &Connection, bundles: &BundleSet, attempt: &str) -> Result<Self> {
         if !linked(db, attempt)? {
             return Ok(Self(None));
         }
-        let pin = super::pin(db, attempt).context(Held)?.context(Held)?;
+        let pin = super::pin(db, bundles, attempt)
+            .context(Held)?
+            .context(Held)?;
         inspect(db, attempt).context(Held)?;
         Ok(Self(Some(pin)))
     }
 
-    pub(crate) fn recheck(&self, db: &Connection, attempt: &str) -> Result<()> {
+    pub(crate) fn recheck(
+        &self,
+        db: &Connection,
+        bundles: &BundleSet,
+        attempt: &str,
+    ) -> Result<()> {
         if let Some(pin) = &self.0 {
             ensure!(
-                super::pin(db, attempt).context(Held)?.as_ref() == Some(pin),
+                super::pin(db, bundles, attempt).context(Held)?.as_ref() == Some(pin),
                 Held
             );
         } else {

@@ -156,7 +156,8 @@ fn finish_continue_with_restart_hold(
     let attempt = control.attempt.as_str();
     let mut connection = app.store.admission_connection()?;
     let read = connection.transaction()?;
-    let access = task_access::InspectedGrant::read(&read, attempt, false)?;
+    let access =
+        task_access::InspectedGrant::read(&read, &app.store.compatibility_bundles, attempt)?;
     read.commit()?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = Utc::now().to_rfc3339();
@@ -297,7 +298,7 @@ fn finish_continue_with_restart_hold(
         return Ok(Some(ContinueRefusal::Ownership(disposition)));
     }
     let retired = crate::workflow::checkout_authorization_problem(&tx, task)?.is_some();
-    let restart = access.manual_restart_allowed(&tx)?;
+    let restart = access.manual_restart_allowed(&tx, &app.store.compatibility_bundles)?;
     let eligible = !retired
         && version == expected_version + 1
         && !archived

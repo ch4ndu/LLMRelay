@@ -1,3 +1,4 @@
+use super::task_access::Status;
 use crate::domain::{
     AppStateDto, DecisionEvidenceState, DecisionExplanation, TaskDto, TaskProgress,
 };
@@ -46,7 +47,7 @@ pub(crate) fn display_stamp(
     Some(format!("v1:{}", hex::encode(digest.finalize())))
 }
 
-/// The compact read omits task access and chats, so its snapshot must show that none are live.
+/// The compact read omits task access and chats, so its snapshot must show that neither has anything to draw.
 pub(crate) fn compact_stamp(
     incarnation: &str,
     snapshot: &Connection,
@@ -62,7 +63,28 @@ pub(crate) fn compact_stamp(
     if granted || crate::chat::active(snapshot).ok()? != 0 {
         return None;
     }
+    if omits_permissions(snapshot, state).ok()? {
+        return None;
+    }
     display_stamp(incarnation, state, BoardRead::Compact)
+}
+
+fn omits_permissions(snapshot: &Connection, state: &AppStateDto) -> anyhow::Result<bool> {
+    let drafts: HashSet<&str> = state
+        .tasks
+        .iter()
+        .filter(|task| task.lifecycle == "backlog" && !task.archived)
+        .map(|task| task.id.as_str())
+        .collect();
+    let mut statement = snapshot.prepare_cached("SELECT task_id FROM task_access_choices")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if drafts.contains(row.get::<_, String>(0)?.as_str()) {
+            return Ok(true);
+        }
+    }
+    let tasks = state.tasks.iter().map(|task| task.id.as_str()).collect();
+    Status::omitted(snapshot, &tasks)
 }
 
 fn stamp_is_provable(state: &AppStateDto, read: BoardRead) -> bool {
@@ -90,6 +112,10 @@ fn stamp_is_provable(state: &AppStateDto, read: BoardRead) -> bool {
                     task.task_access["state"].as_str(),
                     Some("queued" | "active" | "blocked")
                 )
+                // The compact read has no counterpart for these, so neither read may claim a match.
+                && ["status", "consent", "pending_decision"]
+                    .iter()
+                    .all(|fact| task.task_access[*fact].is_null())
         })
         && state.recovery.iter().all(|record| {
             let actionable = &record["actionable"];
@@ -644,8 +670,7 @@ mod tests {
     use anyhow::Result;
     use serde_json::json;
 
-    #[test]
-    fn board_page_and_display_stamp_follow_the_full_projection() -> Result<()> {
+    fn board_store() -> Result<Store> {
         let store = Store::open(std::path::Path::new(":memory:"))?;
         store.lock()?.execute_batch(
             "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
@@ -660,15 +685,138 @@ mod tests {
              INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
                VALUES('a','one','context','planning','base',1,'running','2026-01-01','2026-01-01');",
         )?;
-        let full = || super::super::state_with_chat(&store, Some((Ok(()), &[])));
-        let stamps = || -> Result<_> {
-            let compact =
-                super::super::stamped_desktop_attention(&store, "instance", Some("boot"))?;
-            Ok((
-                display_stamp("boot", &full()?.0, BoardRead::Complete),
-                compact.2,
-            ))
+        Ok(store)
+    }
+
+    fn board_stamps(store: &Store) -> Result<(Option<String>, Option<String>)> {
+        let full = super::super::state_with_chat(store, Some((Ok(()), &[])))?.0;
+        let compact = super::super::stamped_desktop_attention(store, "instance", Some("boot"))?;
+        Ok((display_stamp("boot", &full, BoardRead::Complete), compact.2))
+    }
+
+    #[test]
+    fn display_stamps_are_withheld_while_only_the_full_read_shows_permissions() -> Result<()> {
+        let store = board_store()?;
+        let state = super::super::state_with_chat(&store, Some((Ok(()), &[])))?.0;
+        {
+            let mut connection = store.lock()?;
+            for table in ["task_access_choices", "task_access_terms"] {
+                let change = connection.savepoint()?;
+                assert!(compact_stamp("boot", &change, &state).is_some());
+                change.execute_batch(&format!("DROP TABLE {table}"))?;
+                assert_eq!(compact_stamp("boot", &change, &state), None, "{table}");
+            }
+        }
+        let apply = |sql: &str| -> Result<_> {
+            store.lock()?.execute_batch(sql)?;
+            board_stamps(&store)
         };
+        let matching = |case: &str, sql: &str| -> Result<String> {
+            let (complete, compact) = apply(sql)?;
+            assert_eq!(complete, compact, "{case}");
+            complete.with_context(|| format!("The stamp was withheld: {case}"))
+        };
+        let withheld = |case: &str, sql: &str| -> Result<()> {
+            assert_eq!(apply(sql)?, (None, None), "{case}");
+            Ok(())
+        };
+
+        let draft = matching(
+            "draft without choices",
+            "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+             VALUES('draft','p','Draft','backlog','2026-01-01','2026-01-01')",
+        )?;
+        withheld(
+            "saved choices",
+            "INSERT INTO task_access_choices(task_id,choices_json) VALUES('draft','{}')",
+        )?;
+        withheld(
+            "unreadable choices",
+            "UPDATE task_access_choices SET choices_json='{\"unknown\":true}'",
+        )?;
+        assert_eq!(
+            matching("removed choices", "DELETE FROM task_access_choices")?,
+            draft
+        );
+        let defaults = matching(
+            "project preferences",
+            "INSERT INTO project_task_access_defaults(project_id,choices_json) VALUES('p','{}')",
+        )?;
+        assert_ne!(defaults, draft);
+
+        matching(
+            "returned draft and superseded attempt",
+            "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+               VALUES('again','p','Again','in_progress','2026-01-01','2026-01-01');
+             INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+               VALUES('first','again','context','planning','base',1,'reworked','2026-01-01','2026-01-01'),
+                     ('second','again','context','planning','base',1,'running','2026-01-02','2026-01-02');
+             INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,attempt_id,folder,scope_hash,state,created_at)
+               VALUES('returned','draft',1,'unused',NULL,'/repo','scope','expired','2026-01-01'),
+                     ('superseded','again',1,'first','first','/repo','scope','expired','2026-01-01');
+             INSERT INTO task_access_terms(grant_id,terms_version,choices_json,request_hash)
+               VALUES('returned',3,'{}',printf('%064d',0)),('superseded',3,'{}',printf('%064d',0));",
+        )?;
+        withheld(
+            "ended before starting",
+            "INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,folder,scope_hash,state,created_at)
+               VALUES('unstarted','two',1,'never','/repo','scope','expired','2026-01-01');
+             INSERT INTO task_access_terms(grant_id,terms_version,choices_json,request_hash)
+               VALUES('unstarted',3,'{}',printf('%064d',0));",
+        )?;
+
+        // Readiness evidence differs between these reads, so only availability is comparable.
+        let (complete, compact) = apply(
+            "DELETE FROM task_access_grants WHERE id='unstarted';
+             INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at)
+               VALUES('result','a','accepted','base','candidate','{}',1,'2026-01-01');
+             UPDATE attempts SET phase='awaiting_human_review',accepted_snapshot_id='result',
+               candidate_hash='candidate' WHERE id='a';
+             INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,attempt_id,folder,scope_hash,state,created_at)
+               VALUES('limited','one',1,'a','a','/repo','scope','expired','2026-01-01');
+             UPDATE tasks SET lifecycle='awaiting_review',attention='needs_human_review',version=2 WHERE id='one';",
+        )?;
+        assert!(complete.is_some() && compact.is_some());
+        withheld(
+            "decision pending after expiry",
+            "INSERT INTO task_access_terms(grant_id,terms_version,choices_json,request_hash)
+               VALUES('limited',3,'{}',printf('%064d',0));
+             INSERT INTO task_local_acceptance(grant_id,task_id,reserved_attempt,task_version,disposition)
+               VALUES('limited','one','a',1,'reserved');
+             UPDATE task_local_acceptance SET disposition='pending',task_version=2,snapshot_id='result',
+               candidate_hash='candidate',evidence_hash=printf('%064d',0);",
+        )?;
+        withheld(
+            "accepted locally",
+            "INSERT INTO task_local_acceptance_receipts
+               SELECT 'accepted',grant_id,task_id,reserved_attempt,snapshot_id,candidate_hash,evidence_hash,
+                 'service',task_version,task_version+1,'2026-01-02' FROM task_local_acceptance;
+             UPDATE task_local_acceptance SET disposition='retired';
+             UPDATE tasks SET lifecycle='done',attention='none',version=3 WHERE id='one';
+             UPDATE attempts SET status='done' WHERE id='a';
+             INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,
+                 old_version,new_version,detail_json,created_at)
+               SELECT operation_id,operation_id,'service','task_access.local_accepted','task',task_id,
+                 reviewed_version,accepted_version,json_object('grant_id',grant_id,'attempt_id',attempt_id,
+                   'snapshot_id',snapshot_id,'candidate_hash',candidate_hash,'evidence_hash',evidence_hash),'2026-01-02'
+               FROM task_local_acceptance_receipts;",
+        )?;
+        withheld(
+            "archived after local acceptance",
+            "UPDATE tasks SET archived_at='2026-01-03' WHERE id='one'",
+        )?;
+        matching(
+            "accepted by a person",
+            "UPDATE attempts SET human_acceptance_at='2026-01-04' WHERE id='a'",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn board_page_and_display_stamp_follow_the_full_projection() -> Result<()> {
+        let store = board_store()?;
+        let full = || super::super::state_with_chat(&store, Some((Ok(()), &[])));
+        let stamps = || board_stamps(&store);
         let (primed, matching) = stamps()?;
         assert!(primed.is_some());
         assert_eq!(primed, matching);

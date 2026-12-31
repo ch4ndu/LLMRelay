@@ -3840,9 +3840,12 @@ fn no_session_helper_uses_only_the_four_reviewed_manager_waits() {
         "UPDATE role_generations SET role='manager'; UPDATE role_settings SET role='manager';",
     );
     let required = || {
-        crate::coordinator::attempts_waiting_on_manager_turn(&session.store.lock().unwrap())
-            .unwrap()
-            .contains("a")
+        crate::coordinator::attempts_waiting_on_manager_turn(
+            &session.store.lock().unwrap(),
+            &session.store.compatibility_bundles,
+        )
+        .unwrap()
+        .contains("a")
     };
     for (phase, plan_hash, candidate_hash) in [
         ("planning", None, None),

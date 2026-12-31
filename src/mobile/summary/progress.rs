@@ -1,5 +1,5 @@
 use super::{check_deadline, id, millis, private, Current};
-use crate::workflow::mobile;
+use crate::workflow::{mobile, task_access};
 use anyhow::Result;
 use rusqlite::{Connection, Row};
 use std::time::Instant;
@@ -62,11 +62,16 @@ pub(super) fn read(
             let label = result.progress.as_deref().unwrap_or("Task updated");
             result.change = Some((at, label.into()));
         }
-        result.record(
-            row.get::<_, Option<String>>("human_acceptance_at")?
-                .as_deref(),
-            "Result accepted",
-        )?;
+        let accepted: Option<String> = row.get("human_acceptance_at")?;
+        result.record(accepted.as_deref(), "Result accepted")?;
+        if accepted.is_none() && current.lifecycle == "done" {
+            let at = task_access::accepted_locally_at(db, attempt)?;
+            result.record(at.as_deref(), "Accepted locally")?;
+        }
+        if let Some(access) = &current.access {
+            // Only a refusal carries a decision time while the result still waits.
+            result.record(access.decided_at.as_deref(), "Local acceptance declined")?;
+        }
     } else {
         result.record(
             row.get::<_, Option<String>>("decided_at")?.as_deref(),

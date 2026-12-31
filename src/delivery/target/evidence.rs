@@ -8,6 +8,7 @@ use crate::{
     checks::CheckSpec,
     config::InstancePaths,
     delivery::{self, git, journal, round, Scratch},
+    provider_compatibility::BundleSet,
     snapshot::comparison::{accepted_manifest, Request},
     store::json_hash,
     workflow::{progression, task_access},
@@ -153,6 +154,7 @@ fn saved_files(db: &Connection, paths: &InstancePaths, ready: &Ready, repo: &str
 // the shared store connection or the transaction that will record the effect.
 pub(super) fn observe(
     db: &Connection,
+    bundles: &BundleSet,
     paths: &InstancePaths,
     ready: &Ready,
     remote: Option<&Remote>,
@@ -176,7 +178,10 @@ pub(super) fn observe(
         crate::trip::require_attempt_ready(db, &s.attempt_id, None)?;
     }
     if ready.active_access && !ready.paused {
-        ensure!(task_access::can_advance_in(db, &s.attempt_id)?, REFRESH);
+        ensure!(
+            task_access::can_advance_in(db, bundles, &s.attempt_id)?,
+            REFRESH
+        );
     }
     setup::require_pinned_ready(db, &s.attempt_id)?;
     ensure!(
@@ -255,6 +260,7 @@ pub(super) struct Saved<'a> {
 
 pub(super) fn prepare(
     db: &Connection,
+    bundles: &BundleSet,
     paths: &InstancePaths,
     ready: &Ready,
     command: &Command,
@@ -266,7 +272,7 @@ pub(super) fn prepare(
         (Decision::Compare { .. }, _) | (_, None) => anyhow::bail!(REFRESH),
         (_, Some(old)) => ensure!(old.point.target.remote.as_ref() == remote, REFRESH),
     }
-    let mut point = observe(db, paths, ready, remote)?;
+    let mut point = observe(db, bundles, paths, ready, remote)?;
     let expected = saved.as_ref().map_or(&point, |saved| saved.point);
     let tx = db.unchecked_transaction()?;
     checkpoint::revalidate(&tx, ready, command, expected)?;
@@ -318,7 +324,7 @@ pub(super) fn prepare(
     if let Some(saved) = saved {
         prepared.require_saved(saved)?;
     }
-    recheck(db, paths, ready, &prepared, remote)?;
+    recheck(db, bundles, paths, ready, &prepared, remote)?;
     let tx = db.unchecked_transaction()?;
     checkpoint::revalidate(&tx, ready, command, &prepared.checkpoint)?;
     tx.commit()?;
@@ -327,12 +333,13 @@ pub(super) fn prepare(
 
 pub(super) fn recheck(
     db: &Connection,
+    bundles: &BundleSet,
     paths: &InstancePaths,
     ready: &Ready,
     prepared: &Prepared,
     remote: Option<&Remote>,
 ) -> Result<()> {
-    let mut current = observe(db, paths, ready, remote)?;
+    let mut current = observe(db, bundles, paths, ready, remote)?;
     let point = &prepared.checkpoint;
     current.source.task_version = point.source.task_version;
     ensure!(

@@ -1,3 +1,4 @@
+use crate::provider_compatibility::BundleSet;
 use crate::workflow::task_access::{self, PauseEvidence};
 use anyhow::Result;
 use chrono::Utc;
@@ -19,13 +20,13 @@ struct Target {
     evidence: PauseEvidence,
 }
 
-fn target(db: &Connection, attempt: &str) -> Result<Option<Target>> {
+fn target(db: &Connection, bundles: &BundleSet, attempt: &str) -> Result<Option<Target>> {
     if crate::workflow::end::blocks_attempt(db, attempt)?
         || crate::delivery::round::unfinished(db, attempt)?
     {
         return Ok(None);
     }
-    let evidence = task_access::pause_evidence(db, attempt)?;
+    let evidence = task_access::pause_evidence(db, bundles, attempt)?;
     let unbound = matches!(
         evidence,
         PauseEvidence::MissingBinding | PauseEvidence::InvalidPlan
@@ -89,15 +90,20 @@ pub(super) fn pause_one_stale_task(store: &crate::store::Store) -> Result<Option
     let active = active_grants(&read)?;
     let mut inspected = Vec::with_capacity(active.len());
     for (_, attempt) in &active {
-        let Some(candidate) = target(&read, attempt)? else {
+        let Some(candidate) = target(&read, &store.compatibility_bundles, attempt)? else {
             inspected.push(None);
             continue;
         };
         if matches!(candidate.evidence, PauseEvidence::InvalidPlan)
-            || !task_access::can_advance_in(&read, attempt)?
+            || !task_access::can_advance_in(&read, &store.compatibility_bundles, attempt)?
         {
             read.commit()?;
-            return request(&mut connection, attempt, candidate);
+            return request(
+                &mut connection,
+                &store.compatibility_bundles,
+                attempt,
+                candidate,
+            );
         }
         inspected.push(Some(candidate));
     }
@@ -110,7 +116,7 @@ pub(super) fn pause_one_stale_task(store: &crate::store::Store) -> Result<Option
             return Err(AccessChanged.into());
         }
         for ((_, attempt), observed) in active.iter().zip(inspected) {
-            if target(&current, attempt)? != observed {
+            if target(&current, &store.compatibility_bundles, attempt)? != observed {
                 return Err(AccessChanged.into());
             }
         }
@@ -118,7 +124,12 @@ pub(super) fn pause_one_stale_task(store: &crate::store::Store) -> Result<Option
     Ok(None)
 }
 
-fn request(db: &mut Connection, attempt: &str, observed: Target) -> Result<Option<Value>> {
+fn request(
+    db: &mut Connection,
+    bundles: &BundleSet,
+    attempt: &str,
+    observed: Target,
+) -> Result<Option<Value>> {
     let mode = match observed.evidence {
         PauseEvidence::MissingBinding
         | PauseEvidence::InvalidPlan
@@ -126,11 +137,11 @@ fn request(db: &mut Connection, attempt: &str, observed: Target) -> Result<Optio
         PauseEvidence::RequiresInspection { .. } => TransactionBehavior::Deferred,
     };
     let tx = db.transaction_with_behavior(mode)?;
-    if target(&tx, attempt)?.as_ref() != Some(&observed) {
+    if target(&tx, bundles, attempt)?.as_ref() != Some(&observed) {
         return Err(AccessChanged.into());
     }
     if matches!(observed.evidence, PauseEvidence::RequiresInspection { .. })
-        && task_access::can_advance_in(&tx, attempt)?
+        && task_access::can_advance_in(&tx, bundles, attempt)?
     {
         return Err(AccessChanged.into());
     }
@@ -289,11 +300,11 @@ mod tests {
         )?;
         let update = "UPDATE task_workspace_plans SET review_json=?1 WHERE task_id='t'";
         db.execute(update, ["{}"])?;
-        let damaged = target(&db, "a")?.unwrap();
+        let damaged = target(&db, &store.compatibility_bundles, "a")?.unwrap();
         assert!(matches!(damaged.evidence, PauseEvidence::InvalidPlan));
         assert!(task_access::grant_id_in(&db, "a")?.is_none());
         db.execute(update, [original])?;
-        assert!(request(&mut db, "a", damaged)
+        assert!(request(&mut db, &store.compatibility_bundles, "a", damaged)
             .unwrap_err()
             .is::<AccessChanged>());
         assert_no_request(&db)?;
@@ -306,8 +317,16 @@ mod tests {
         )?;
         assert_eq!(pause_one_stale_task(&store)?.unwrap()["attempt_id"], "a");
         assert!(pause_one_stale_task(&store)?.is_none());
-        assert!(!task_access::can_advance_in(&db, "a")?);
-        assert!(task_access::can_advance_in(&db, "other")?);
+        assert!(!task_access::can_advance_in(
+            &db,
+            &store.compatibility_bundles,
+            "a"
+        )?);
+        assert!(task_access::can_advance_in(
+            &db,
+            &store.compatibility_bundles,
+            "other"
+        )?);
         drop(db);
         drop(store);
         std::fs::remove_dir_all(root)?;
@@ -319,7 +338,11 @@ mod tests {
         let (root, store) = active_grant()?;
         let db = store.admission_connection()?;
         db.execute("UPDATE tasks SET title='Changed' WHERE id='t'", [])?;
-        assert!(!task_access::can_advance_in(&db, "a")?);
+        assert!(!task_access::can_advance_in(
+            &db,
+            &store.compatibility_bundles,
+            "a"
+        )?);
         during_grant(&store, "UPDATE tasks SET version=version+1 WHERE id='b'")?;
         let result = pause_one_stale_task(&store)?.unwrap();
         assert_eq!(result["action"], "task_access_pause_requested");
@@ -347,7 +370,11 @@ mod tests {
             [],
             |r| r.get::<_, bool>(0),
         )?);
-        assert!(!task_access::can_advance_in(&db, "a")?);
+        assert!(!task_access::can_advance_in(
+            &db,
+            &app.store.compatibility_bundles,
+            "a"
+        )?);
         assert!(pause_one_stale_task(&app.store)?.is_none());
         drop(app);
         drop(db);
@@ -374,13 +401,21 @@ mod tests {
             Some("replacement")
         );
         defer("UPDATE tasks SET title='Changed' WHERE id='t'")?;
-        assert!(!task_access::can_advance_in(&db, "a")?);
+        assert!(!task_access::can_advance_in(
+            &db,
+            &store.compatibility_bundles,
+            "a"
+        )?);
         defer(
             "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
              VALUES('cancel','a','cancel','requested',2,'{}','now','now')",
         )?;
         assert!(pause_one_stale_task(&store)?.is_none());
-        assert!(!task_access::can_advance_in(&db, "a")?);
+        assert!(!task_access::can_advance_in(
+            &db,
+            &store.compatibility_bundles,
+            "a"
+        )?);
         drop(db);
         drop(store);
         std::fs::remove_dir_all(root)?;
@@ -403,7 +438,11 @@ mod tests {
             .unwrap_err()
             .is::<AccessChanged>());
         assert_no_request(&db)?;
-        assert!(task_access::can_advance_in(&db, "a")?);
+        assert!(task_access::can_advance_in(
+            &db,
+            &store.compatibility_bundles,
+            "a"
+        )?);
 
         std::fs::write(attributes, "# changed local policy\n")?;
         let writer = store.clone();
@@ -418,7 +457,11 @@ mod tests {
             Some(rusqlite::ErrorCode::DatabaseBusy)
         );
         assert_no_request(&db)?;
-        assert!(!task_access::can_advance_in(&db, "a")?);
+        assert!(!task_access::can_advance_in(
+            &db,
+            &store.compatibility_bundles,
+            "a"
+        )?);
         during_grant(&store, "UPDATE tasks SET version=version+1 WHERE id='b'")?;
         assert_eq!(pause_one_stale_task(&store)?.unwrap()["attempt_id"], "a");
         assert_eq!(

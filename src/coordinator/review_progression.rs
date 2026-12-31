@@ -2,14 +2,14 @@ use super::{
     blocked_attempt_decision, profile_change_decision, provider_hold_decision, provider_hold_wait,
     ready_attempt_decision, record_attention_hold, role_dispatch_decision,
     running_result_session_on, unless_provider_held, Attempt, AttemptAdvance, AttemptDecision,
-    AttemptDecisionFlow, AttentionHold, ReviewAction, ReviewSelection,
+    AttemptDecisionFlow, AttentionHold, ReviewAction, ReviewSelection, TargetStep,
 };
 use crate::domain::{
     DecisionDisposition, DecisionEvidenceState, DecisionOwner, DecisionPrerequisite, RoleKind,
 };
 use crate::operations::Application;
 use crate::workflow::task_access;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
@@ -411,8 +411,41 @@ fn consume_review_result(
     let Some(observed) = eligible_review_result(&read, attempt, kind, expected_role)? else {
         return Ok(None);
     };
-    let access = if kind == "plan" && observed.2 == "needs_rework" {
-        Some(task_access::InspectedGrant::read(&read, &attempt.id, true)?)
+    let limited_revision = kind == "plan"
+        && matches!(observed.2.as_str(), "needs_rework" | "request_changes")
+        && task_access::LimitedAccess::linked(&read, &attempt.id)?;
+    let access = if kind == "plan" && (observed.2 == "needs_rework" || limited_revision) {
+        let plan = attempt
+            .plan_hash
+            .as_deref()
+            .context("Missing reviewed plan.")?;
+        if let Some(authority) = task_access::PlanAuthority::select(
+            &read,
+            &app.store.compatibility_bundles,
+            &attempt.id,
+            plan,
+            task_access::PlanStep::Revision,
+        )? {
+            let target = if limited_revision {
+                authority.inspect(app)?;
+                crate::trip::verify_policy_files(&read, &attempt.id)?;
+                Some(crate::workflow::target_admission::Proof::read(
+                    &app.store,
+                    &attempt.id,
+                    TargetStep::FreshWork,
+                )?)
+            } else {
+                None
+            };
+            Some((
+                authority,
+                plan,
+                crate::workspace::admission::Inspected::read(&read, &attempt.id)?,
+                target,
+            ))
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -453,8 +486,24 @@ fn consume_review_result(
         }
     }
     let plan_revision_grant = match access {
-        Some(grant) => grant.current(&transaction)?,
-        None => None,
+        Some((authority, plan, workspace, target))
+            if authority.matches_result(&request_id, &result_id)
+                && authority.current(
+                    &transaction,
+                    &app.store.compatibility_bundles,
+                    &attempt.id,
+                    plan,
+                    task_access::PlanStep::Revision,
+                )? =>
+        {
+            workspace.recheck(&transaction)?;
+            if let Some(target) = target {
+                target.recheck(&transaction, &attempt.id, TargetStep::FreshWork)?;
+                crate::trip::require_attempt_ready_state(&transaction, &attempt.id, None)?;
+            }
+            Some(authority)
+        }
+        _ => None,
     };
     let repair_held = crate::workflow::progression::prepare_correction(
         &transaction,
@@ -521,6 +570,8 @@ fn consume_review_result(
             params![request_id, now, attempt.id, attempt.plan_hash],
         )?;
     }
+    let needs_decision =
+        (verdict == "needs_rework" || limited_revision) && plan_revision_grant.is_none();
     transaction.execute(
         "UPDATE tasks SET version=version+1,
          attention=CASE
@@ -530,14 +581,12 @@ fn consume_review_result(
          END,
          updated_at=?2 WHERE id=?3",
         params![
-            (verdict == "needs_rework" && plan_revision_grant.is_none())
-                || repair_held
-                || (recheck && clearing),
+            needs_decision || repair_held || (recheck && clearing),
             now,
             attempt.task_id
         ],
     )?;
-    if verdict == "needs_rework" && plan_revision_grant.is_none() {
+    if needs_decision {
         let reviewer = expected_role
             .parse::<RoleKind>()
             .map_or("The reviewer", RoleKind::label);
@@ -554,8 +603,9 @@ fn consume_review_result(
     }
     let op = uuid::Uuid::new_v4().to_string();
     let mut detail = serde_json::json!({"kind":kind,"verdict":verdict,"repair_held":repair_held,"metadata":serde_json::from_str::<serde_json::Value>(&metadata)?});
-    if let Some(grant) = plan_revision_grant {
-        detail["plan_revision_grant_id"] = grant.into();
+    if let Some(authority) = plan_revision_grant {
+        detail["plan_revision_grant_id"] = authority.grant().into();
+        authority.record(&mut detail);
     }
     transaction.execute("INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at) VALUES(?1,?2,'service','review.result.applied','review_request',?3,?4,?5)",params![uuid::Uuid::new_v4().to_string(),op,request_id,detail.to_string(),now])?;
     transaction.commit()?;

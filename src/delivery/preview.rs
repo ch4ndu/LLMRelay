@@ -71,8 +71,10 @@ pub(super) fn read(app: &Application, t: &Request, prior: Option<&str>) -> Resul
         .context("Select a repository.")?
         .to_owned();
     let accepted = crate::snapshot::comparison::accepted_manifest(&db, t)?;
+    let decided = crate::workflow::task_access::accepted_result(&db)?.accepted;
     let (base, target, version, candidate_id, complete): (String, String, i64, String, bool) = db.query_row(
-        "SELECT a.base_revision,q.branch,t.version,b.snapshot_id,c.state='complete'
+        &format!(
+            "SELECT a.base_revision,q.branch,t.version,b.snapshot_id,c.state='complete'
          FROM tasks t JOIN attempts a ON a.task_id=t.id
          JOIN snapshots s ON s.id=a.accepted_snapshot_id AND s.attempt_id=a.id AND s.manifest_hash=a.candidate_hash
          JOIN task_workspace_plans q ON q.task_id=t.id AND q.reserved_base=a.base_revision
@@ -94,7 +96,7 @@ pub(super) fn read(app: &Application, t: &Request, prior: Option<&str>) -> Resul
          WHERE t.project_id=?1 AND t.id=?2 AND a.id=?3 AND s.id=?4 AND s.manifest_hash=?5
            AND s.complete=1 AND s.workspace_hash=s.manifest_hash AND s.candidate_head=o.head AND s.original_base=a.base_revision
            AND s.snapshot_base=o.head
-           AND t.lifecycle='done' AND t.archived_at IS NULL AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+           AND t.lifecycle='done' AND t.archived_at IS NULL AND a.status='done' AND {decided}
            AND (c.separate_workspace IS NULL OR c.separate_workspace=w.id)
            AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
            AND NOT EXISTS(SELECT 1 FROM chat_project_leases WHERE project_id=t.project_id)
@@ -102,7 +104,8 @@ pub(super) fn read(app: &Application, t: &Request, prior: Option<&str>) -> Resul
               AND state NOT IN ('rejected','finished','cancelled','superseded'))
            AND NOT EXISTS(SELECT 1 FROM attempts newer WHERE newer.task_id=t.id AND newer.rowid>a.rowid)
            AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=a.id AND state='attention_required')
-           AND NOT EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=a.id AND status IN ('running','launch_reserved','launch_ambiguous','recovery_required'))",
+           AND NOT EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=a.id AND status IN ('running','launch_reserved','launch_ambiguous','recovery_required'))"
+        ),
         params![project, t.task_id, t.attempt_id, t.snapshot_id, t.candidate_hash, prior],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )

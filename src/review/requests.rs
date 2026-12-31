@@ -221,7 +221,13 @@ impl ReviewService {
             )? {
                 RecheckLane::Ordinary => {}
                 RecheckLane::Dispatch(request_id, state) => {
-                    target_admission::bind_review(&transaction, attempt_id, &request_id, permit)?;
+                    target_admission::bind_review(
+                        &transaction,
+                        &self.store.compatibility_bundles,
+                        attempt_id,
+                        &request_id,
+                        permit,
+                    )?;
                     transaction.commit()?;
                     return Ok(ReviewDispatch {
                         request_id,
@@ -258,7 +264,13 @@ impl ReviewService {
             &handoff,
             &Utc::now().to_rfc3339(),
         )?;
-        target_admission::bind_review(&transaction, attempt_id, &id, permit)?;
+        target_admission::bind_review(
+            &transaction,
+            &self.store.compatibility_bundles,
+            attempt_id,
+            &id,
+            permit,
+        )?;
         transaction.commit()?;
         Ok(ReviewDispatch {
             request_id: id,
@@ -312,8 +324,9 @@ impl ReviewService {
             )
             .optional()?
             .ok_or(gate::Held)?;
-        target_admission::review(&connection, &attempt, request_id)?;
-        if gate::pin(&connection, &attempt)?.is_some() {
+        let bundles = &self.store.compatibility_bundles;
+        target_admission::review(&connection, bundles, &attempt, request_id)?;
+        if gate::pin(&connection, bundles, &attempt)?.is_some() {
             require_review_input(
                 &connection,
                 request_id,
@@ -601,7 +614,7 @@ impl RetainedReview {
         if retained_review(db, bundles, &self.request)?.as_ref() != Some(self) {
             bail!("The retained review changed during resume preparation.")
         }
-        target_admission::review(db, &self.attempt, &self.request)?;
+        target_admission::review(db, bundles, &self.attempt, &self.request)?;
         if db.execute(
             "UPDATE review_requests SET session_id=?1,role_generation_id=f.reviewer_generation_id,
                 settings_revision=f.reviewer_settings_revision,delivery_state='launching',

@@ -43,20 +43,23 @@ pub(super) fn release_local(tx: &Connection, receipt: &target::wire::Receipt) ->
         dependencies::current_owner(tx, &scope.task_id, attempt)?,
         CHECK
     );
+    let accepted = crate::workflow::task_access::accepted_result(tx)?.accepted;
     let released = tx.execute(
-        "UPDATE claims SET state='complete',updated_at=?1
+        &format!(
+            "UPDATE claims SET state='complete',updated_at=?1
          WHERE task_id=?2 AND attempt_id=?3 AND state='running' AND EXISTS(
            SELECT 1 FROM target_operations r JOIN target_evidence e ON e.operation_id=r.operation_id
            JOIN target_bound_sources b ON b.proposal_id=r.proposal_id AND b.checkpoint_hash=e.checkpoint_hash
            JOIN tasks t ON t.id=b.task_id AND t.project_id=?4 AND t.lifecycle='done'
            JOIN projects p ON p.id=t.project_id AND p.repository_identity=claims.repository_identity
-           JOIN attempts a ON a.id=b.attempt_id AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+           JOIN attempts a ON a.id=b.attempt_id AND a.status='done' AND {accepted}
            WHERE r.operation_id=?5 AND r.request_hash=?6 AND r.state='applied' AND r.action='record_integration'
              AND r.task_id=claims.task_id AND r.attempt_id=claims.attempt_id
              AND b.task_id=r.task_id AND b.attempt_id=r.attempt_id AND b.accepted_snapshot_id IS NOT NULL
              AND (claims.separate_workspace IS NULL OR claims.separate_workspace=b.workspace_id)
              AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
-             AND NOT EXISTS(SELECT 1 FROM pending_publications WHERE task_id=t.id))",
+             AND NOT EXISTS(SELECT 1 FROM pending_publications WHERE task_id=t.id))"
+        ),
         params![chrono::Utc::now().to_rfc3339(), scope.task_id, attempt,
             scope.project_id, request.operation_id, request.request_hash()?],
     )?;
@@ -122,14 +125,15 @@ pub(super) fn write(db: &Connection, r: &Record) -> Result<()> {
           AND state='attention_required' AND json_extract(detail_json,'$.kind')='database_restore_hold')",
         [], |row| row.get::<_, bool>(0),
     )? {
-        let updated=db.execute("UPDATE claims SET state='complete',updated_at=?1
+        let accepted = crate::workflow::task_access::accepted_result(db)?.accepted;
+        let updated=db.execute(&format!("UPDATE claims SET state='complete',updated_at=?1
             WHERE task_id=?2 AND attempt_id=?3 AND state='running'
             AND EXISTS(SELECT 1 FROM attempts a JOIN snapshots s ON s.id=a.accepted_snapshot_id
               JOIN task_branch_owners o ON o.attempt_id=a.id AND o.workspace_id=s.workspace_id
-              WHERE a.id=?3 AND a.task_id=?2 AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+              WHERE a.id=?3 AND a.task_id=?2 AND a.status='done' AND {accepted}
               AND s.id=?4 AND s.attempt_id=a.id AND s.complete=1 AND s.manifest_hash=?5
               AND a.candidate_hash=?5 AND s.candidate_head=?6 AND o.head=?6 AND o.state='owned' AND o.generation=?7
-              AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=?2))",
+              AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=?2))"),
             params![chrono::Utc::now().to_rfc3339(),r.target.task_id,r.target.attempt_id,r.target.snapshot_id,r.target.candidate_hash,r.head,r.generation])?;
         if updated == 1 {
             ensure!(

@@ -1,8 +1,10 @@
 use super::access::{Feature, Scope};
 use super::actions;
 use super::transport::{
-    Failure, Group, Next, Owner, Project, ReviewReason, Task, TaskStatus, Wait,
+    AccessReason, AccessState, Failure, Group, Next, Owner, Project, ReviewReason, Task,
+    TaskStatus, Wait,
 };
+use crate::workflow::task_access;
 use crate::{operations::Application, supervisor::ProcessSnapshot, workflow};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, Row};
@@ -319,6 +321,7 @@ pub(super) struct Current {
     pub permission: Option<OpenWait>,
     pub recovery: Option<OpenWait>,
     review: Option<workflow::mobile::ReviewReplacement>,
+    access: Option<task_access::Status>,
     pub updated_at: i64,
 }
 
@@ -364,8 +367,21 @@ impl Current {
                 check_deadline(start)?;
             }
         }
+        let lifecycle: String = row.get(3)?;
+        let mut access = None;
+        if lifecycle == "awaiting_review"
+            || (lifecycle == "in_progress"
+                && matches!(
+                    attempt.phase.as_deref(),
+                    Some("awaiting_plan_approval" | "awaiting_implementation_authorization")
+                ))
+        {
+            check_deadline(start)?;
+            access = task_access::Status::saved(db, &app.store, task)?;
+            check_deadline(start)?;
+        }
         Ok(Self {
-            lifecycle: row.get(3)?,
+            lifecycle,
             attention: row.get(4)?,
             ending: row.get(10)?,
             permission: row
@@ -381,8 +397,17 @@ impl Current {
                 .transpose()?,
             attempt,
             review,
+            access,
             updated_at,
         })
+    }
+
+    // The Mac takes this exact step, so nobody is being asked to review it yet.
+    fn service_decides(&self) -> bool {
+        use task_access::State;
+        self.access
+            .as_ref()
+            .is_some_and(|access| matches!(access.state, State::Advancing | State::Deciding))
     }
 
     pub(super) fn ended(&self) -> bool {
@@ -437,6 +462,11 @@ impl Current {
         let reason = match self.attempt.phase.as_deref() {
             _ if matches!(self.attention.as_str(), "paused" | "pause_requested") => Reason::Paused,
             _ if self.active() && self.attention == "needs_input" => Reason::Blocked,
+            Some(
+                "awaiting_plan_approval"
+                | "awaiting_implementation_authorization"
+                | "awaiting_human_review",
+            ) if self.service_decides() => Reason::Clear,
             Some("awaiting_plan_approval") => Reason::Plan,
             Some("awaiting_implementation_authorization") => Reason::Changes,
             Some("awaiting_human_review" | "awaiting_human") => Reason::Review,
@@ -479,6 +509,9 @@ impl Current {
             Reason::Review if self.review.is_some() => (Wait::Blocked, Next::ReviewAgain),
             Reason::Plan => (Wait::Blocked, Next::ReviewPlan),
             Reason::Review => (Wait::Blocked, Next::ReviewResult),
+            Reason::Clear if self.service_decides() => {
+                return (Group::Waiting, None, Owner::Mac, Next::Wait);
+            }
             Reason::Clear => {
                 if self.active() && !starting && self.attention == "none" {
                     return (Group::Running, None, running_owner, Next::Wait);
@@ -510,6 +543,34 @@ impl Current {
     }
 }
 
+fn access_fields(status: &task_access::Status) -> (AccessState, Option<AccessReason>) {
+    use task_access::{Refusal, State};
+    let state = match status.state {
+        State::Waiting => AccessState::Waiting,
+        State::Active => AccessState::Active,
+        State::Advancing => AccessState::Advancing,
+        State::Paused => AccessState::Paused,
+        State::Blocked => AccessState::Blocked,
+        State::Deciding => AccessState::Deciding,
+        State::AcceptedLocally => AccessState::AcceptedLocally,
+        State::Declined => AccessState::Declined,
+        State::Withdrawn => AccessState::Withdrawn,
+        State::Expired => AccessState::Expired,
+    };
+    let reason = status.reason.map(|reason| match reason {
+        Refusal::Withdrawn => AccessReason::Withdrawn,
+        Refusal::Permission | Refusal::CheckPermission => AccessReason::Permission,
+        Refusal::Task | Refusal::Workspace | Refusal::Files | Refusal::Setup | Refusal::Target => {
+            AccessReason::Changed
+        }
+        Refusal::Plan | Refusal::Review | Refusal::Manager => AccessReason::Review,
+        Refusal::Checks => AccessReason::Checks,
+        Refusal::Hold => AccessReason::Hold,
+        Refusal::Unconfirmed => AccessReason::Unconfirmed,
+    });
+    (state, reason)
+}
+
 struct View {
     summary: Summary,
     active: bool,
@@ -528,11 +589,14 @@ struct Summary {
     progress: Option<String>,
     wait: Option<Wait>,
     status: TaskStatus,
+    access: Option<task_access::Status>,
+    awaits_start: bool,
 }
 
 impl Summary {
-    fn task(self, db: &Connection) -> Result<Task> {
-        Ok(db
+    // Only returned rows verify their saved permission, so ranking stays bounded.
+    fn task(mut self, app: &Application, db: &Connection) -> Result<Task> {
+        let mut task = db
             .prepare_cached(
                 "SELECT t.project_id,t.id,t.title,a.id FROM tasks t
              LEFT JOIN attempts a ON a.rowid=?2 AND a.task_id=t.id WHERE t.rowid=?1",
@@ -548,9 +612,27 @@ impl Summary {
                     slots: self.slots,
                     progress: self.progress,
                     wait: self.wait,
-                    status: Some(self.status),
+                    status: None,
                 })
-            })?)
+            })?;
+        if self.awaits_start {
+            let (access, needs_person) =
+                task_access::Status::saved_ready(db, &app.store, &task.task)?;
+            self.access = access;
+            if needs_person {
+                self.status.owner = Owner::User;
+                self.status.next = Next::OpenMac;
+            }
+        } else if self.access.is_none() {
+            self.access = task_access::Status::saved(db, &app.store, &task.task)?;
+        }
+        if let Some(access) = &self.access {
+            let (state, reason) = access_fields(access);
+            self.status.access = Some(state);
+            self.status.access_reason = reason;
+        }
+        task.status = Some(self.status);
+        Ok(task)
     }
 }
 
@@ -619,6 +701,8 @@ fn view(
     };
     let (group, wait, owner, next) =
         current.decision(reason, starting, running_owner, scope, &project);
+    let awaits_start =
+        current.lifecycle == "ready" && matches!((&group, &owner), (Group::Waiting, Owner::Mac));
     let evidence = progress::read(db, row, &current, watch_at, start)?;
     if let Some(at) = evidence.progress_at {
         updated_at = updated_at.max(at);
@@ -630,6 +714,8 @@ fn view(
         owner,
         next,
         review_reason: current.review_reason(),
+        access: None,
+        access_reason: None,
         change_at,
         change,
     };
@@ -648,6 +734,8 @@ fn view(
             progress: evidence.progress,
             wait,
             status,
+            access: current.access,
+            awaits_start,
         },
     })
 }
@@ -751,7 +839,7 @@ fn read_detail(
         Next::ReviewPermission if !can_decide => status.next = Next::OpenMac,
         _ => (),
     }
-    data["summary"] = json!(item.summary.task(&db)?);
+    data["summary"] = json!(item.summary.task(app, &db)?);
     check_deadline(start)?;
     Ok((data, messages))
 }

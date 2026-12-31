@@ -83,6 +83,7 @@ pub(super) fn hold(attempt: &Attempt, status: Status) -> AttemptDecision {
 
 pub(super) fn observe(
     db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt: &Attempt,
     decision: &mut AttemptDecision,
 ) -> Result<()> {
@@ -106,7 +107,7 @@ pub(super) fn observe(
     }) = &decision.advance
     {
         if let Some(id) = reserved(db, &attempt.id, kind)? {
-            match crate::operations::target_admission::review(db, &attempt.id, &id) {
+            match crate::operations::target_admission::review(db, bundles, &attempt.id, &id) {
                 Ok(()) => return Ok(()),
                 Err(error) if gate::held(&error) => *decision = hold(attempt, status),
                 Err(error) => return Err(error),
@@ -171,7 +172,12 @@ fn release_unlaunched(
     {
         return Ok(None);
     }
-    match crate::operations::target_admission::review(&tx, &attempt.id, id) {
+    match crate::operations::target_admission::review(
+        &tx,
+        &app.store.compatibility_bundles,
+        &attempt.id,
+        id,
+    ) {
         Ok(()) => return Ok(None),
         Err(error) if gate::held(&error) => {}
         Err(error) => return Err(error),

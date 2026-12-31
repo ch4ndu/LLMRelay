@@ -144,6 +144,38 @@ class QueueViewTest {
             assertEquals("You · View guidance status", older.nextStep(guidance, answered))
             assertFalse(answered.canGuide())
         }
+        for (access in listOf("ADVANCING", "DECIDING", "ACCEPTED_LOCALLY", "FUTURE")) {
+            assertEquals("You · Check the question on the Mac", row.copy(accessName = access).nextStep(monitor))
+        }
+        val service = row.copy(
+            phase = "awaiting_plan_approval", waitName = null, group = QueueGroup.WAITING,
+            owner = TaskOwner.MAC, next = TaskNext.WAIT, accessName = "ADVANCING",
+        )
+        assertEquals("Mac · Recording a plan step your permission covers", service.nextStep(monitor))
+        assertEquals("Waiting", service.statusLabel())
+        assertEquals("Mac · Checking the result for local acceptance", service.copy(accessName = "DECIDING").nextStep(monitor))
+        for (access in listOf(null, "FUTURE")) {
+            val ordinary = service.copy(accessName = access)
+            assertEquals("Mac · Waiting", ordinary.nextStep(monitor))
+            assertEquals("Waiting · Awaiting plan approval", ordinary.statusLabel())
+        }
+        val accepted = service.copy(
+            phase = "done", group = QueueGroup.DONE, owner = TaskOwner.NONE, next = TaskNext.COMPLETE,
+            accessName = "ACCEPTED_LOCALLY",
+        )
+        assertEquals(
+            "The Mac accepted this result locally. This does not mean it was published or merged.",
+            accepted.nextStep(monitor),
+        )
+        assertEquals("No further action", accepted.copy(accessName = null).nextStep(monitor))
+        val declined = row.copy(
+            waitName = "BLOCKED", next = TaskNext.REVIEW_RESULT, accessName = "DECLINED", accessReasonName = "CHECKS",
+        )
+        assertEquals(
+            "You · Review the result on the Mac. The Mac declined local acceptance. " +
+                "A required check has no current passing result.",
+            declined.nextStep(monitor),
+        )
     }
 
     @Test
@@ -164,5 +196,17 @@ class QueueViewTest {
         val decoded = decodeMonitorReply<Detail>(requestJson.encodeToString(Reply(1, host, grant, detail))).value()
         assertEquals(ReviewReason.REVIEWER_EXITED, decoded.summary.reviewReason)
         assertFailsWith<IllegalArgumentException> { decoded.summary.copy(owner = null) }
+        assertNull(decoded.summary.access)
+        val status = text.replace("\"next\":", "\"access\":\"BLOCKED\",\"accessReason\":\"HOLD\",\"next\":")
+        val blocked = decodeMonitorReply<Page>(status).value().tasks.single()
+        assertEquals(TaskAccess.BLOCKED, blocked.access)
+        assertEquals(AccessReason.HOLD, blocked.accessReason)
+        val future = status.replace("\"BLOCKED\",\"accessReason\":\"HOLD\"", "\"FUTURE\",\"accessReason\":\"FUTURE\"")
+        val unknown = decodeMonitorReply<Page>(future).value().tasks.single()
+        assertEquals(TaskAccess.UNKNOWN, unknown.access)
+        assertEquals(AccessReason.UNCONFIRMED, unknown.accessReason)
+        assertEquals(needs.nextStep(setOf(Feature.MONITOR)), unknown.nextStep(setOf(Feature.MONITOR)))
+        val empty = status.replace("\"BLOCKED\",\"accessReason\":\"HOLD\"", "null,\"accessReason\":null")
+        assertEquals(needs, decodeMonitorReply<Page>(empty).value().tasks.single())
     }
 }

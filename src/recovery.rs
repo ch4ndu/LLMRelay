@@ -92,7 +92,7 @@ impl RestartGate {
             Self::QueueHeld => "project queue does not permit resume",
             Self::TaskAccessChanged => "Full access no longer matches this task. Review it before resuming.",
             Self::OriginalFolderRetired => crate::domain::ORIGINAL_FOLDER_RETIRED,
-            Self::ExplicitResumeRequired => "Full access was revoked. Resume this session individually to continue with prompts.",
+            Self::ExplicitResumeRequired => "This task does not resume automatically. Resume this session individually to continue with its current permissions.",
             Self::ControlHeld => "a manager stop or manager change still holds this attempt",
             Self::AttentionHeld => {
                 "task is paused, input-required, terminal, or no longer parked for restoration"

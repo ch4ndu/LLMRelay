@@ -47,12 +47,14 @@ struct State {
 }
 
 fn state(db: &Connection, scope: &Scope, held: bool) -> Result<Option<State>> {
+    let task_access::AcceptedResult { accepted, identity } = task_access::accepted_result(db)?;
     Ok(db.query_row(
-        "SELECT t.attention,a.status,t.lifecycle,q.branch,coalesce(b.family,'trip')='trip',
+        &format!(
+            "SELECT t.attention,a.status,t.lifecycle,q.branch,coalesce(b.family,'trip')='trip',
             d.repository IS NOT NULL,
             json_array(t.title,t.description,t.acceptance_criteria_json,
               a.phase,a.plan_hash,a.scope_hash,a.configuration_hash,a.selected_checks_revision,
-              a.manager_conformance_revision,a.human_acceptance_at,b.definition_hash,b.selection_hash,
+              a.manager_conformance_revision,{identity},b.definition_hash,b.selection_hash,
               d.version,d.registration,d.repository,c.id,c.parked_generation,
               (SELECT json_group_array(json_array(operation_id,request_hash,json_extract(result_json,'$.state'))
                 ORDER BY rowid) FROM operation_receipts WHERE actor_key=t.id AND operation_kind='pull_request_v5'),
@@ -90,14 +92,15 @@ fn state(db: &Connection, scope: &Scope, held: bool) -> Result<Option<State>> {
                  AND a.human_acceptance_at IS NULL AND (c.parked_generation IS NULL OR ?5))
              OR (t.lifecycle='awaiting_review' AND a.status IN ('running','held')
                  AND a.human_acceptance_at IS NULL)
-             OR (t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+             OR (t.lifecycle='done' AND a.status='done' AND {accepted}
                  AND a.accepted_snapshot_id IS NOT NULL))
            AND (c.parked_generation IS NULL OR EXISTS(SELECT 1 FROM parked_claims WHERE id=c.id))
            AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
            AND NOT EXISTS(SELECT 1 FROM task_access_grants g WHERE g.task_id=t.id
              AND g.state IN ('queued','active') AND g.attempt_id IS NOT a.id)
            AND NOT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=t.id AND intent IS NOT NULL)
-           AND NOT EXISTS(SELECT 1 FROM chat_project_leases WHERE project_id=p.id)",
+           AND NOT EXISTS(SELECT 1 FROM chat_project_leases WHERE project_id=p.id)"
+        ),
         params![scope.task_id, scope.attempt_id, scope.task_version, scope.project_id, held],
         |r| Ok(State {
             attention: r.get(0)?,
@@ -223,13 +226,15 @@ pub(super) fn seal(db: &Connection, s: &Source) -> Result<Option<Seal>> {
     let Some(id) = &s.accepted_snapshot_id else {
         return Ok(None);
     };
+    let decided = task_access::accepted_result(db)?.accepted;
     let accepted = db.query_row(
-        "SELECT t.lifecycle='done' FROM attempts a JOIN tasks t ON t.id=a.task_id
+        &format!(
+            "SELECT t.lifecycle='done' FROM attempts a JOIN tasks t ON t.id=a.task_id
          JOIN snapshots v ON v.id=a.accepted_snapshot_id AND v.attempt_id=a.id
            AND v.workspace_id=?3 AND v.complete=1 AND v.manifest_hash=?4 AND v.candidate_head=?6
          WHERE a.id=?1 AND t.id=?2 AND v.id=?8 AND a.candidate_hash=?4
            AND a.setup_operation_id IS NULL AND t.archived_at IS NULL
-           AND ((t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL)
+           AND ((t.lifecycle='done' AND a.status='done' AND {decided})
              OR (t.lifecycle='awaiting_review' AND a.status='running' AND a.human_acceptance_at IS NULL
                AND ((t.attention='none' AND ?11 IS NULL)
                  OR (t.attention='needs_human_review' AND ?11='needs_human_review'))
@@ -246,7 +251,8 @@ pub(super) fn seal(db: &Connection, s: &Source) -> Result<Option<Seal>> {
                  WHERE f.attempt_id=a.id AND f.kind='accepted' AND f.state='complete'
                    AND f.result_snapshot_id=v.id AND f.rowid>c.rowid
                    AND NOT EXISTS(SELECT 1 FROM freeze_intents n WHERE n.attempt_id=a.id
-                     AND n.kind='accepted' AND n.rowid>f.rowid))))",
+                     AND n.kind='accepted' AND n.rowid>f.rowid))))"
+        ),
         params![s.attempt_id, s.task_id, s.workspace_id, s.candidate_hash, s.base, s.head,
             s.snapshot_id, id, s.review.as_ref().map(|r| &r.request_id), s.round_id,
             serde_json::to_value(&s.prior_hold)?.as_str()],

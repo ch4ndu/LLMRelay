@@ -499,7 +499,7 @@ fn measure_setup_history(fixed_proof: bool) -> anyhow::Result<()> {
     )?;
     assert!(read(Some(cursor)).is_err());
     let db = store.lock()?;
-    let (setups, ..) = crate::trip::projected_rows(&db, true, false)?;
+    let (setups, ..) = crate::trip::projected_rows(&db, &store.compatibility_bundles, true, false)?;
     let sessions = setups[0]["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 6);
     assert!(sessions
@@ -517,7 +517,7 @@ fn measure_setup_history(fixed_proof: bool) -> anyhow::Result<()> {
         "run-002"
     );
     if fixed_proof {
-        check_exact_runtime_correction(&db)?;
+        check_exact_runtime_correction(&db, &store.compatibility_bundles)?;
         // Keep one retained first exit in the compact desktop read, even
         // when its ordinary recording would have fallen off the recent page.
         db.execute_batch(
@@ -564,7 +564,10 @@ fn measure_setup_history(fixed_proof: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn check_exact_runtime_correction(db: &rusqlite::Connection) -> anyhow::Result<()> {
+fn check_exact_runtime_correction(
+    db: &rusqlite::Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> anyhow::Result<()> {
     db.execute_batch(
         "UPDATE trip_runtime_admissions SET created_at=CASE id
              WHEN 'run-078' THEN '2026-01-01T00:00:00Z' WHEN 'run-079' THEN '2026-01-02T00:00:00Z'
@@ -576,7 +579,7 @@ fn check_exact_runtime_correction(db: &rusqlite::Connection) -> anyhow::Result<(
          UPDATE trip_runtime_probes SET capability_key='different',capability_id=NULL
              WHERE admission_id='run-080' AND role='plan_reviewer';",
     )?;
-    let (setups, ..) = crate::trip::projected_rows(db, true, false)?;
+    let (setups, ..) = crate::trip::projected_rows(db, bundles, true, false)?;
     let admissions = setups[0]["runtime_admissions"].as_array().unwrap();
     let old = admissions.iter().find(|a| a["id"] == "run-078").unwrap();
     let different = admissions.iter().find(|a| a["id"] == "run-080").unwrap();
@@ -612,7 +615,7 @@ fn check_exact_runtime_correction(db: &rusqlite::Connection) -> anyhow::Result<(
         "UPDATE capabilities SET status='unsupported' WHERE id='stable'",
         [],
     )?;
-    let (withdrawn, ..) = crate::trip::projected_rows(db, true, false)?;
+    let (withdrawn, ..) = crate::trip::projected_rows(db, bundles, true, false)?;
     assert!(!superseded(
         withdrawn[0]["runtime_admissions"].as_array().unwrap(),
         &compact

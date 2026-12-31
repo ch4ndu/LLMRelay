@@ -28,6 +28,8 @@ paging: |
   REPLACED requires a fresh first page. Do not splice a different result into a list.
   Times are epoch milliseconds. Journal rows are newest first, up to 2,000 per
   selection with gap on truncation. Older records may lack exact ownership.
+  Accepted locally and Local acceptance declined are the Mac's own decisions.
+  Result accepted remains a person's decision. An accepted entry needs its saved receipt.
   Show only fixed outcomes, no raw audit detail. Use a typed project or task filter.
   An unavailable check returns visible false and null episode. Never open that task.
   A Check contradicting loaded task facts retires those pages, including
@@ -39,6 +41,9 @@ tasks: |
   timestamp and hold from the current row, boundaries, Count and Check.
   Retain separate task holds. A replacement has its own attempt and episode.
   Project setup progress has no task episode.
+  While the Mac is deciding a result it may accept locally, REVIEW is CLEAR with
+  no episode. PLAN and CHANGES are CLEAR while it records a covered plan step.
+  A declined, held or unconfirmed decision returns to its wait.
   One row per visible task, in priority order PERMISSION, QUESTION, PLAN, CHANGES,
   REVIEW, RECOVERY, WATCH, PAUSED, BLOCKED, CLEAR. Within each wait, higher task
   priorities come first. Break ties by newest update, then task ID. CLEAR uses

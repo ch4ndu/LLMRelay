@@ -166,7 +166,10 @@ fn selected_start_rejects_an_advanced_saved_branch_without_pinning_the_scheduler
     let tx = db.transaction()?;
     let queue = reservation::prepare_reviewed_start(&tx, "draft")?;
     let reviewed = queue.scope()?;
-    assert_eq!(queue.persist(&tx, "draft")?, "main");
+    assert_eq!(
+        queue.persist(&tx, &app.store.compatibility_bundles, "draft")?,
+        "main"
+    );
     tx.commit()?;
     assert_eq!(reservation::scope(&db, "draft", true)?.0, reviewed);
     assert!(db.query_row(

@@ -240,9 +240,11 @@ impl Record {
         {
             return Ok(false);
         }
+        let accepted = crate::workflow::task_access::accepted_result(db)?.accepted;
         // There may be local rework rounds between two published revisions.
         Ok(db.query_row(
-            "WITH RECURSIVE lineage(id,operation,snapshot) AS (
+            &format!(
+                "WITH RECURSIVE lineage(id,operation,snapshot) AS (
                SELECT o.attempt_id,NULL,NULL FROM task_branch_owners o
                JOIN tasks t ON t.id=o.task_id JOIN projects p ON p.id=t.project_id
                JOIN workspaces w ON w.id=o.workspace_id AND w.attempt_id=o.attempt_id
@@ -275,8 +277,9 @@ impl Record {
                JOIN snapshots s ON s.id=l.snapshot AND s.manifest_hash=a.candidate_hash
                JOIN task_branch_owners o ON o.attempt_id=l.id
                WHERE l.id=?8 AND l.operation=?9 AND l.snapshot=?10 AND a.candidate_hash=?11
-                 AND a.human_acceptance_at IS NOT NULL AND a.base_revision=?12
-                 AND o.head=?13 AND o.generation=?14)",
+                 AND {accepted} AND a.base_revision=?12
+                 AND o.head=?13 AND o.generation=?14)"
+            ),
             params![
                 attempt,
                 generation,

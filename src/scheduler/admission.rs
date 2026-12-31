@@ -27,6 +27,7 @@ struct ReadyTask {
     base_revision: String,
     single_step: bool,
     has_task_access: bool,
+    checked_grant: Option<task_access::CheckedGrant>,
     start: Option<start::Request>,
     task_version: i64,
     project_version: i64,
@@ -35,10 +36,19 @@ struct ReadyTask {
 }
 
 impl ReadyTask {
+    fn automatic_start(&self) -> bool {
+        self.start.is_none()
+            && !self.single_step
+            && (!self.queue_paused
+                || self
+                    .checked_grant
+                    .as_ref()
+                    .is_some_and(task_access::CheckedGrant::bypasses_manual))
+    }
+
     fn explicit_start(&self) -> Option<(String, String)> {
         self.start
             .as_ref()
-            .filter(|_| !self.has_task_access)
             .map(|request| (self.task_id.clone(), request.id.clone()))
     }
 }
@@ -498,15 +508,59 @@ fn scheduler_capacity(connection: &Connection) -> Result<(i64, Vec<serde_json::V
     Ok((task_active, active_claims))
 }
 
+/// Global task limit, project task limit and the project's occupied places.
+fn project_places(connection: &Connection, project: &str) -> Result<(i64, i64, i64)> {
+    Ok(connection.query_row(
+        "SELECT global_limit,coalesce((SELECT task_limit FROM project_capacity WHERE project_id=?1),2),
+         (SELECT count(*) FROM occupied_claims c JOIN tasks t ON t.id=c.task_id WHERE t.project_id=?1)
+         FROM task_capacity",
+        [project],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?)
+}
+
+fn delivery_pending(connection: &Connection, repository: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delivery_holds WHERE repository_identity=?1 OR repository_identity IS NULL)",
+        [repository],
+        |row| row.get(0),
+    )?)
+}
+
+/// Owner of the first closed queue gate, from run controls through delivery in
+/// `evaluate_ready_task` order. It reads saved rows only and admits nothing.
+pub(crate) fn saved_queue_owner(
+    connection: &Connection,
+    project: &str,
+    repository: &str,
+    automatic: bool,
+    requested: bool,
+) -> Result<Option<DecisionOwner>> {
+    let controls = run_controls::load(connection, project)?;
+    if controls.settings.enabled {
+        if let Some((_, owner)) = run_controls::hold(&controls, automatic) {
+            return Ok(Some(owner));
+        }
+    }
+    let (global_active, _) = scheduler_capacity(connection)?;
+    let (global_limit, project_limit, project_active) = project_places(connection, project)?;
+    if global_active >= global_limit || project_active >= project_limit {
+        return Ok(Some(DecisionOwner::Service));
+    }
+    if !automatic && !requested {
+        return Ok(Some(DecisionOwner::Human));
+    }
+    Ok(delivery_pending(connection, repository)?.then_some(DecisionOwner::Human))
+}
+
 fn load_ready_tasks(connection: &Connection) -> Result<Vec<ReadyTask>> {
     // Keep explicit requests first. New projects join the rotation at creation
     // so a stream of arrivals cannot outrank a project already waiting its turn.
     let mut statement = connection.prepare(
         "SELECT t.id,p.id,p.repository_identity,p.repository_path,p.base_revision,
                 t.attention='run_next_requested',t.version,p.version,p.queue_paused,
-                EXISTS(SELECT 1 FROM task_access_grants
-                    WHERE task_id=t.id AND state IN ('queued','active')),
                 controls.started_at IS NOT NULL,request.start_id,request.version,request.scope_hash,request.branch,
+                t.id IN (SELECT task_id FROM task_access_grants),
                 coalesce(t.ready_at,t.created_at),t.rowid,coalesce(s.allow_parallel,0)
          FROM tasks t JOIN projects p ON p.id=t.project_id
          LEFT JOIN task_workflow_selections s ON s.task_id=t.id
@@ -522,8 +576,11 @@ fn load_ready_tasks(connection: &Connection) -> Result<Vec<ReadyTask>> {
     )?;
     let tasks = statement
         .query_map([], |row| {
+            let task_id: String = row.get(0)?;
             Ok(ReadyTask {
-                task_id: row.get(0)?,
+                has_task_access: row.get::<_, bool>(14)?
+                    && task_access::requires_grant(connection, &task_id)?,
+                task_id,
                 order: (row.get(15)?, row.get(16)?),
                 allow_parallel: row.get(17)?,
                 project_id: row.get(1)?,
@@ -534,14 +591,14 @@ fn load_ready_tasks(connection: &Connection) -> Result<Vec<ReadyTask>> {
                 task_version: row.get(6)?,
                 project_version: row.get(7)?,
                 queue_paused: row.get(8)?,
-                has_task_access: row.get(9)?,
-                controls_enabled: row.get(10)?,
-                start: match row.get(11)? {
+                checked_grant: None,
+                controls_enabled: row.get(9)?,
+                start: match row.get(10)? {
                     Some(id) => Some(start::Request {
                         id,
-                        version: row.get(12)?,
-                        scope_hash: row.get(13)?,
-                        branch: row.get(14)?,
+                        version: row.get(11)?,
+                        scope_hash: row.get(12)?,
+                        branch: row.get(13)?,
                     }),
                     None => None,
                 },
@@ -622,7 +679,9 @@ fn evaluate_ready_task(
                 Vec::new(),
             ));
         }
-        if !request.current(connection, &task.task_id, task.task_version)? {
+        if !task.has_task_access
+            && !request.current(connection, &task.task_id, task.task_version)?
+        {
             let returned =
                 crate::workspace::branch::returned_parent(connection, &task.task_id)?.is_some();
             return Ok(blocked_scheduler_evaluation(
@@ -643,17 +702,18 @@ fn evaluate_ready_task(
             ));
         }
     }
-    if task.has_task_access
-        && (task.single_step
-            || task_access::queue_authorized_in(connection, &task.task_id)? != Some(true))
-    {
+    if task.has_task_access && !task.single_step {
+        task.checked_grant =
+            task_access::checked_grant(connection, bundles, &task.task_id, task.start.as_ref())?;
+    }
+    if task.has_task_access && task.checked_grant.is_none() {
         return Ok(blocked_scheduler_evaluation(
             &task,
             "scheduler.task_access_stale",
             DecisionEvidenceState::Stale,
             DecisionOwner::Human,
             serde_json::json!({"task_id":task.task_id}),
-            Some("Full access no longer matches this task. Revoke access and review the task settings before starting.".into()),
+            Some("The saved permissions no longer match this task. Revoke access and review the task settings before starting.".into()),
             prerequisites,
             SchedulerMutation::None,
             None,
@@ -679,10 +739,7 @@ fn evaluate_ready_task(
     }
     if task.controls_enabled {
         let controls = run_controls::load(connection, &task.project_id)?;
-        let automatic = task.start.is_none()
-            && !task.single_step
-            && (!task.queue_paused || task.has_task_access);
-        if let Some((reason, owner)) = run_controls::hold(&controls, automatic) {
+        if let Some((reason, owner)) = run_controls::hold(&controls, task.automatic_start()) {
             let mut evidence = serde_json::to_value(controls)?;
             if reason == "scheduler.project_capacity_full" {
                 evidence["claims"] = active_claims
@@ -706,10 +763,8 @@ fn evaluate_ready_task(
             ));
         }
     }
-    let (global_limit, project_limit, project_active): (i64,i64,i64) = connection.query_row(
-        "SELECT global_limit,coalesce((SELECT task_limit FROM project_capacity WHERE project_id=?1),2),
-         (SELECT count(*) FROM occupied_claims c JOIN tasks t ON t.id=c.task_id WHERE t.project_id=?1)
-         FROM task_capacity", [&task.project_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let (global_limit, project_limit, project_active) =
+        project_places(connection, &task.project_id)?;
     if global_active >= global_limit {
         return Ok(blocked_scheduler_evaluation(
             &task,
@@ -749,7 +804,7 @@ fn evaluate_ready_task(
             Vec::new(),
         ));
     }
-    if task.queue_paused && !task.single_step && !task.has_task_access && task.start.is_none() {
+    if !task.automatic_start() && !task.single_step && task.start.is_none() {
         return Ok(blocked_scheduler_evaluation(
             &task,
             "scheduler.queue_paused",
@@ -771,7 +826,7 @@ fn evaluate_ready_task(
                 },
                 accounting_note: None,
             }),
-            vec!["set_queue_paused".into(), "run_next".into()],
+            vec!["set_queue_paused".into()],
         ));
     }
     prerequisites.push(scheduler_prerequisite(
@@ -783,13 +838,11 @@ fn evaluate_ready_task(
             "run_next_requested":task.single_step,
             "start_requested":task.start.is_some(),
             "task_access":task.has_task_access,
+            "starts_in_manual":task.checked_grant.as_ref().is_some_and(task_access::CheckedGrant::bypasses_manual),
         }),
         None,
     ));
-    let delivery_pending:bool=connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM delivery_holds WHERE repository_identity=?1 OR repository_identity IS NULL)",
-        params![task.repository_identity], |row| row.get(0))?;
-    if delivery_pending {
+    if delivery_pending(connection, &task.repository_identity)? {
         return Ok(blocked_scheduler_evaluation(
             &task,
             "scheduler.delivery_pending",
@@ -1904,7 +1957,6 @@ impl Scheduler {
             }
             blocked.push(evaluation);
         }
-        let mut grant = None;
         let preparation = if let Some(task) = &mut candidate {
             let id = &task.task_id;
             crate::workflow::require_workspace_execution_supported(transaction, id)?;
@@ -1932,9 +1984,6 @@ impl Scheduler {
                 let repo =
                     crate::workspace::inspect_for_registration(Path::new(&task.repository_path))?;
                 Self::validate_dependencies(transaction, id, &repo, &task.base_revision, false)?;
-            }
-            if task.has_task_access {
-                grant = Some(task_access::checked_grant(transaction, id)?);
             }
             task.base_revision =
                 crate::workspace::reservation::reserve(transaction, id, &task.base_revision)?;
@@ -2025,16 +2074,15 @@ impl Scheduler {
             repository_path,
             base_revision,
             single_step,
-            has_task_access,
+            checked_grant,
             start,
             controls_enabled,
             ..
         } = candidate;
         let knowledge = crate::knowledge::task_knowledge_confirmation_in(transaction, &task_id)?;
-        let attempt_id = if has_task_access {
-            let reserved = task_access::reserved_attempt_id_in(transaction, &task_id)?
-                .context("Full access no longer identifies a reserved workspace")?;
-            uuid::Uuid::parse_str(&reserved).context("Invalid reserved workspace identifier")?
+        let attempt_id = if let Some(grant) = &checked_grant {
+            uuid::Uuid::parse_str(grant.attempt())
+                .context("Invalid reserved workspace identifier")?
         } else {
             uuid::Uuid::new_v4()
         }
@@ -2114,6 +2162,15 @@ impl Scheduler {
         transaction.execute("INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at,separate_workspace)
             VALUES(?1,?2,?3,?4,'reserved',?5,?5,?6)",
             params![claim_id,task_id,attempt_id,repository_identity,now,separate.then_some(&workspace_id)])?;
+        if let Some(grant) = &checked_grant {
+            task_access::bind_attempt_in(
+                transaction,
+                &runtime.compatibility_bundles,
+                &task_id,
+                &attempt_id,
+                grant,
+            )?;
+        }
         if let Some(request) = &start {
             let consumed = transaction.execute(
                 "DELETE FROM task_start_requests WHERE task_id=?1 AND start_id=?2 AND version=?3",
@@ -2126,14 +2183,6 @@ impl Scheduler {
             transaction.execute(
                 "INSERT INTO automatic_task_starts(attempt_id,project_id) VALUES(?1,?2)",
                 params![attempt_id, project_id],
-            )?;
-        }
-        if has_task_access {
-            task_access::bind_attempt_in(
-                transaction,
-                &task_id,
-                &attempt_id,
-                grant.context("Missing checked task grant.")?,
             )?;
         }
         transaction.execute("INSERT INTO scheduler_projects(project_id,last_claimed_at) VALUES(?1,?2) ON CONFLICT(project_id) DO UPDATE SET last_claimed_at=excluded.last_claimed_at", params![project_id,now])?;

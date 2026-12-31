@@ -1534,6 +1534,7 @@ impl Application {
         if ordinary_task {
             crate::workflow::task_access::add_task_guidance(
                 &connection,
+                &self.store.compatibility_bundles,
                 &context.attempt_id,
                 &mut task,
             )?;

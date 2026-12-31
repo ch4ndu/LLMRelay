@@ -273,6 +273,56 @@ private struct TaskPage: View {
 
     @ViewBuilder private var taskAccess: some View {
         let access = task["task_access"]
+        if access.limitedAccess || access.pendingLocalDecision { limitedAccess(access) }
+        else { fullAccess(access) }
+    }
+
+    @ViewBuilder private func limitedAccess(_ access: J) -> some View {
+        let state = access["status"]["state"]
+        let choices = TaskChoices(access["choices"])
+        Divider()
+        Label(access.accessTitle, systemImage: "lock.shield").font(.headline)
+        if let status = access.accessStatus, state != "accepted_locally" || task.acceptedByService {
+            Text(verbatim: status).fixedSize(horizontal: false, vertical: true)
+        }
+        if access["reason"].present && !access["status"]["message"].present {
+            Text(verbatim: access["reason"].text).fixedSize(horizontal: false, vertical: true)
+        }
+        if let choices {
+            Text(verbatim: choices.summary(single: context.single)).font(studio.secondary).foregroundColor(studio.muted)
+        }
+        if task.acceptedByService || (state == "declined" && access["status"]["decided_at"].timestampDate != nil) {
+            Text(verbatim: "Decided " + access["status"]["decided_at"].localTime).font(studio.secondary).foregroundColor(studio.muted)
+        }
+        if state.oneOf("advancing", "deciding") {
+            Text("Next decision · Argus Prime").font(studio.secondary)
+        } else if state.oneOf("paused", "blocked", "declined") {
+            Text("Next decision · You").font(studio.secondary)
+            Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)
+        }
+        accessControls(access, paused: state == "paused")
+    }
+
+    @ViewBuilder private func accessControls(_ access: J, paused: Bool) -> some View {
+        if access.revocableGrant.present, !context.terminal {
+            HStack {
+                if !paused && context.live && context.allows("pause_now") {
+                    Button("Pause…") {
+                        context.control("pause_now", "Pause now", access.pendingLocalDecision
+                            ? "Pause this task and stop its local acceptance. You review the result."
+                            : "Ask all agents on this task to stop. Wait for confirmation before you resume.")
+                    }
+                }
+                Button(access.pendingLocalDecision ? "Withdraw local acceptance…"
+                       : access.limitedAccess ? "Revoke permission…" : "Revoke full access…", role: .destructive) {
+                    context.revokeTaskAccess()
+                }
+            }
+            .disabled(model.pending != nil || model.busy || model.readOnly)
+        }
+    }
+
+    @ViewBuilder private func fullAccess(_ access: J) -> some View {
         let state = access["state"]
         let paused = state == "active" && task["attention"] == "paused"
         if state.oneOf("active", "blocked", "revoked", "expired") {
@@ -294,17 +344,7 @@ private struct TaskPage: View {
             } else if state == "expired" {
                 Text("This authorization has ended. Further work needs your approval.")
             }
-            if state.oneOf("active", "blocked"), access["grant_id"].present, !context.terminal {
-                HStack {
-                    if !paused && context.live && context.allows("pause_now") {
-                        Button("Pause…") {
-                            context.control("pause_now", "Pause now", "Ask all agents on this task to stop. Wait for confirmation that they’ve stopped.")
-                        }
-                    }
-                    Button("Revoke full access…", role: .destructive) { context.revokeTaskAccess() }
-                }
-                .disabled(model.pending != nil || model.busy || model.readOnly)
-            }
+            accessControls(access, paused: paused)
         }
     }
 
@@ -439,6 +479,10 @@ private struct TaskPage: View {
 
     @ViewBuilder private var nextActions: some View {
         WaitingRequests(context: context)
+        if context.decidingLocally {
+            Text("Argus Prime is checking this result for local acceptance. You can review it yourself or withdraw local acceptance.")
+                .fixedSize(horizontal: false, vertical: true)
+        }
         if !context.beforeStart && attention.isEmpty && context.sessionRequests.isEmpty && context.waitingSessions.isEmpty {
             if !context.main && !context.terminal && task.automaticTaskStep == nil && !task["progress"]["waiting_reason"].text.isEmpty {
                 if context.reviewingResult || ["checks", "awaiting_checks"].contains(context.phase) {

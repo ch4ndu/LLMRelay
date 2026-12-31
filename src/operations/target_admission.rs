@@ -2,6 +2,7 @@
 // spawn after another writer commits. Persist only the exact handoff digest.
 use crate::delivery::target::gate::{self, Held, Permit, Step};
 use crate::domain::RoleKind;
+use crate::provider_compatibility::BundleSet;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -26,6 +27,7 @@ fn matches(db: &Connection, kind: &str, id: &str, key: &str, pin: &str) -> Resul
 
 pub(crate) fn single(
     db: &Connection,
+    bundles: &BundleSet,
     attempt: &str,
     step: Step,
     permit: Option<&Permit>,
@@ -33,32 +35,41 @@ pub(crate) fn single(
     if let Some(permit) = permit {
         permit.recheck(db, attempt, step).context(Held)?;
     } else {
-        ensure!(gate::pin(db, attempt).context(Held)?.is_none(), Held);
+        ensure!(
+            gate::pin(db, bundles, attempt).context(Held)?.is_none(),
+            Held
+        );
     }
     Ok(())
 }
 
 pub(crate) fn bind_review(
     db: &Connection,
+    bundles: &BundleSet,
     attempt: &str,
     request: &str,
     permit: Option<Permit>,
 ) -> Result<()> {
     if let Some(permit) = permit {
         let reservation = permit.bind(db, request).context(Held)?;
-        let pin = gate::review_pin(db, attempt, request)
+        let pin = gate::review_pin(db, bundles, attempt, request)
             .context(Held)?
             .context(Held)?;
         reservation.recheck(db, attempt, request).context(Held)?;
         record(db, "review_request", request, request, &pin)?;
     } else {
-        ensure!(gate::pin(db, attempt)?.is_none(), Held);
+        ensure!(gate::pin(db, bundles, attempt)?.is_none(), Held);
     }
     Ok(())
 }
 
-pub(crate) fn review(db: &Connection, attempt: &str, request: &str) -> Result<()> {
-    let Some(pin) = gate::review_pin(db, attempt, request).context(Held)? else {
+pub(crate) fn review(
+    db: &Connection,
+    bundles: &BundleSet,
+    attempt: &str,
+    request: &str,
+) -> Result<()> {
+    let Some(pin) = gate::review_pin(db, bundles, attempt, request).context(Held)? else {
         return Ok(());
     };
     if matches(db, "review_request", request, request, &pin)? {
@@ -83,11 +94,12 @@ pub(crate) fn bind_replacement(db: &Connection, attempt: &str, request: &str) ->
 
 pub(crate) fn launch(
     db: &Connection,
+    bundles: &BundleSet,
     attempt: &str,
     role: RoleKind,
     permit: Option<&Permit>,
 ) -> Result<Option<String>> {
-    let Some(pin) = gate::pin(db, attempt).context(Held)? else {
+    let Some(pin) = gate::pin(db, bundles, attempt).context(Held)? else {
         ensure!(permit.is_none(), Held);
         return Ok(None);
     };
@@ -103,7 +115,7 @@ pub(crate) fn launch(
             )
             .optional()?
             .context(Held)?;
-        review(db, attempt, &request)?;
+        review(db, bundles, attempt, &request)?;
     } else if let Some(permit) = permit {
         permit
             .recheck(db, attempt, Step::InitialWork)
@@ -112,13 +124,18 @@ pub(crate) fn launch(
         gate::ordinary(db, attempt, Step::FreshWork)?;
     }
     ensure!(
-        gate::pin(db, attempt).context(Held)?.as_ref() == Some(&pin),
+        gate::pin(db, bundles, attempt).context(Held)?.as_ref() == Some(&pin),
         Held
     );
     Ok(Some(pin))
 }
 
-fn session_pin(db: &Connection, session: &str, epoch: &str) -> Result<Option<String>> {
+fn session_pin(
+    db: &Connection,
+    bundles: &BundleSet,
+    session: &str,
+    epoch: &str,
+) -> Result<Option<String>> {
     let Some((attempt, generation, current)) = db
         .query_row(
             "SELECT g.attempt_id,g.id,s.transcript_epoch FROM sessions s
@@ -136,7 +153,7 @@ fn session_pin(db: &Connection, session: &str, epoch: &str) -> Result<Option<Str
     else {
         return Ok(None);
     };
-    let Some(pin) = gate::pin(db, &attempt)? else {
+    let Some(pin) = gate::pin(db, bundles, &attempt)? else {
         return Ok(None);
     };
     ensure!(current == epoch, Held);
@@ -152,15 +169,25 @@ fn session_pin(db: &Connection, session: &str, epoch: &str) -> Result<Option<Str
     ))?))
 }
 
-pub(crate) fn bind_session(db: &Connection, session: &str, epoch: &str) -> Result<()> {
-    if let Some(pin) = session_pin(db, session, epoch).context(Held)? {
+pub(crate) fn bind_session(
+    db: &Connection,
+    bundles: &BundleSet,
+    session: &str,
+    epoch: &str,
+) -> Result<()> {
+    if let Some(pin) = session_pin(db, bundles, session, epoch).context(Held)? {
         record(db, "session", session, epoch, &pin)?;
     }
     Ok(())
 }
 
-pub(crate) fn spawn(db: &Connection, session: &str, epoch: &str) -> Result<()> {
-    if let Some(pin) = session_pin(db, session, epoch).context(Held)? {
+pub(crate) fn spawn(
+    db: &Connection,
+    bundles: &BundleSet,
+    session: &str,
+    epoch: &str,
+) -> Result<()> {
+    if let Some(pin) = session_pin(db, bundles, session, epoch).context(Held)? {
         ensure!(matches(db, "session", session, epoch, &pin)?, Held);
         let (reviewer, generation, revision, request): (bool, String, i64, Option<String>) = db.query_row(
             "SELECT g.role IN ('plan_reviewer','code_reviewer','final_verifier'),g.id,g.config_revision,r.id

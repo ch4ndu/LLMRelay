@@ -171,8 +171,11 @@ impl Store {
         if !ready(&transaction, context)? {
             return Ok(None);
         }
-        let Some(body) =
-            crate::coordinator::current_manager_notice(&transaction, &context.attempt_id)?
+        let Some(body) = crate::coordinator::current_manager_notice(
+            &transaction,
+            &self.compatibility_bundles,
+            &context.attempt_id,
+        )?
         else {
             return Ok(None);
         };
@@ -678,7 +681,12 @@ mod tests {
         crate::trip::require_attempt_ready(&db, &context.attempt_id, None)?;
         assert!(ready(&db, &context)?);
         assert_eq!(
-            crate::coordinator::current_manager_notice(&db, &context.attempt_id)?.as_deref(),
+            crate::coordinator::current_manager_notice(
+                &db,
+                &store.compatibility_bundles,
+                &context.attempt_id
+            )?
+            .as_deref(),
             Some(NOTICE)
         );
         Ok(context)

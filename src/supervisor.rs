@@ -1608,7 +1608,11 @@ impl Supervisor {
         crate::store::require_session_worktree(&db, session)?;
         if agy && launch_cwd.is_some() {
             crate::workflow::require_supported_attempt_execution(&db, &attempt)?;
-            if !crate::workflow::task_access::can_advance_in(&db, &attempt)?
+            if !crate::workflow::task_access::can_advance_in(
+                &db,
+                &self.store.compatibility_bundles,
+                &attempt,
+            )?
                 || db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND interrupt_requested_at IS NOT NULL)
                       OR EXISTS(SELECT 1 FROM controls WHERE attempt_id=?2 AND kind IN
@@ -1723,7 +1727,12 @@ impl Supervisor {
                 crate::delivery::target::gate::Held
             );
         }
-        crate::operations::target_admission::spawn(&read, session_id, transcript_epoch)
+        crate::operations::target_admission::spawn(
+            &read,
+            &self.store.compatibility_bundles,
+            session_id,
+            transcript_epoch,
+        )
     }
 
     pub(crate) fn spawn_process_with_schedule_deadline(
@@ -4697,7 +4706,13 @@ mod tests {
                        'attempt','task','workspace',NULL,'task','base','owner','reserved')",
                     [],
                 )?;
-                crate::operations::target_admission::spawn(&tx, id, epoch).unwrap_err()
+                crate::operations::target_admission::spawn(
+                    &tx,
+                    &store.compatibility_bundles,
+                    id,
+                    epoch,
+                )
+                .unwrap_err()
             } else {
                 anyhow!("pre-child refusal")
             };

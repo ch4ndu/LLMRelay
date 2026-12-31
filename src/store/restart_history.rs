@@ -664,13 +664,18 @@ pub(super) fn require_explorer_resume(
 
 pub(super) fn require_current_restart_admission(
     transaction: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     session_id: &str,
     admission: RestartAdmissionBinding<'_>,
 ) -> Result<()> {
     // Revocation also increments the task version checked below. Recheck the
     // bound configuration here in case it changed without a task edit.
-    if crate::workflow::task_access::restart_allowed_in(transaction, admission.attempt_id, false)?
-        == Some(false)
+    if crate::workflow::task_access::restart_allowed_in(
+        transaction,
+        bundles,
+        admission.attempt_id,
+        false,
+    )? == Some(false)
     {
         bail!("Task access changed before restart. Review the task before resuming.")
     }

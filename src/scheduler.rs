@@ -11,7 +11,7 @@ mod admission;
 pub(crate) mod run_controls;
 mod successor;
 
-pub(crate) use admission::{read_only_decisions, ReworkAdmission};
+pub(crate) use admission::{read_only_decisions, saved_queue_owner, ReworkAdmission};
 #[cfg(test)]
 use admission::{reservation_contention, start_was_claimed};
 
@@ -179,7 +179,11 @@ impl Scheduler {
         crate::workflow::require_supported_attempt_execution(&tx, &plan.attempt_id)?;
         crate::workflow::require_workspace_execution_supported(&tx, &plan.task_id)?;
         if start::workspace_held(&tx, &plan.attempt_id, &plan.workspace_id)?
-            || !task_access::dispatch_allowed_in(&tx, &plan.attempt_id)?
+            || !task_access::dispatch_allowed_in(
+                &tx,
+                &self.store.compatibility_bundles,
+                &plan.attempt_id,
+            )?
         {
             bail!("Workspace preparation is on hold.")
         }
@@ -376,6 +380,7 @@ impl Scheduler {
                     } else {
                         crate::workspace::reservation::materialize_input(
                             &connection,
+                            &self.store.compatibility_bundles,
                             &plan.attempt_id,
                         )
                     }
@@ -621,7 +626,11 @@ impl Scheduler {
         }
         let held = plan.single_step
             || (replay.is_none()
-                && !task_access::dispatch_allowed_in(&transaction, &plan.attempt_id)?)
+                && !task_access::dispatch_allowed_in(
+                    &transaction,
+                    &self.store.compatibility_bundles,
+                    &plan.attempt_id,
+                )?)
             || start::workspace_held(&transaction, &plan.attempt_id, &plan.workspace_id)?;
         successor::publish(&transaction, &plan.attempt_id, &plan.workspace_id, replay)?;
         let workspace_changed = transaction.execute(
@@ -1152,6 +1161,7 @@ impl Scheduler {
                         if absent {
                             crate::workspace::reservation::materialize_input(
                                 &connection,
+                                &self.store.compatibility_bundles,
                                 attempt_id,
                             )?;
                         }
@@ -2464,7 +2474,7 @@ fn promote_workspace_reservation_in(
             == Some(true)
         || lifecycle == "validation"
         || !crate::workflow::workspace_automatic_dispatch_allowed(transaction, attempt_id)?
-        || !task_access::dispatch_allowed_in(transaction, attempt_id)?
+        || !task_access::dispatch_allowed_in(transaction, bundles, attempt_id)?
         || start::workspace_held(transaction, attempt_id, workspace_id)?;
     successor::publish(transaction, attempt_id, workspace_id, prepared.replay)?;
     let workspace_changed = transaction.execute(

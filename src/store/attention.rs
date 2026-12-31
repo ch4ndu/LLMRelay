@@ -113,7 +113,7 @@ impl Store {
         };
         pass.observe_unaccepted_processes()?;
         pass.observe_quiet_turns()?;
-        pass.observe_attempts_without_live_session()?;
+        pass.observe_attempts_without_live_session(&self.compatibility_bundles)?;
         pass.observe_unaccepted_guidance()?;
         pass.observe_permissions_on_exited_sessions()?;
         pass.observe_resume_failures_after_acceptance()?;
@@ -742,9 +742,13 @@ impl ObservationPass<'_> {
         Ok((subject.bound(binding), finding))
     }
 
-    fn observe_attempts_without_live_session(&self) -> Result<()> {
+    fn observe_attempts_without_live_session(
+        &self,
+        bundles: &crate::provider_compatibility::BundleSet,
+    ) -> Result<()> {
         let kind = ObservationKind::AttemptWithoutLiveSession;
-        let waiting = crate::coordinator::attempts_waiting_on_manager_turn(self.transaction)?;
+        let waiting =
+            crate::coordinator::attempts_waiting_on_manager_turn(self.transaction, bundles)?;
         let mut subjects = waiting.iter().cloned().collect::<BTreeSet<_>>();
         subjects.extend(
             self.unresolved(kind)?

@@ -1539,6 +1539,116 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn task_grants_use_the_owner_current_policy_through_withdrawal() -> Result<()> {
+        use crate::store::Store;
+        use crate::workflow::task_access::signed::{
+            queue, queued_current, request_start, running_current, start_running,
+        };
+
+        let owner = |name: &str| -> Result<_> {
+            let (root, cleanup) = crate::checks::temp_root(name);
+            std::fs::create_dir_all(root.join("state"))?;
+            let (bytes, key) = signed(&example(1));
+            let catalog = Catalog::load(&root, &key)?;
+            catalog.install(&bytes, &key)?;
+            let path = root.join("state/state.sqlite3");
+            let mut store = Store::open(&path)?;
+            store.compatibility_bundles =
+                Arc::new(BundleSet::embedded().with_catalog(catalog.clone()));
+            let reader = store.independent_reader()?;
+            assert!(Arc::ptr_eq(
+                &store.compatibility_bundles,
+                &reader.compatibility_bundles
+            ));
+            let mut unmapped = Store::open_current_readonly(&path)?;
+            let empty = Catalog::load(&root.join("unmapped"), &key)?;
+            unmapped.compatibility_bundles = Arc::new(BundleSet::embedded().with_catalog(empty));
+            Ok((store, reader, unmapped, catalog, cleanup))
+        };
+        let withdraw = |catalog: &Catalog, version: &str| -> Result<()> {
+            let mut data = example(2);
+            data["entries"] = json!([]);
+            data["revoked_versions"] = json!([{"provider":"claude","version":version}]);
+            let (bytes, key) = signed(&data);
+            catalog.install(&bytes, &key)
+        };
+        let none = || Ok(());
+
+        for (version, when_eligible, stage) in [
+            (INSTALLED, false, "queued"),
+            (INSTALLED, false, "hash"),
+            (INSTALLED, false, "bind"),
+            (INSTALLED, false, "running"),
+            (INSTALLED, true, "queued"),
+            (INSTALLED, true, "bind"),
+            (INSTALLED, true, "running"),
+            (PROFILE, false, "running"),
+            (PROFILE, true, "running"),
+        ] {
+            let (store, reader, unmapped, catalog, _cleanup) = owner("signed-task-grant")?;
+            let compiled = version == PROFILE;
+            assert!(queue(&store, Some("2.1.325 (Claude Code)"), when_eligible).is_err());
+            queue(&store, Some(version), when_eligible)?;
+            assert!(queued_current(&store)? && queued_current(&reader)?);
+            assert_eq!(queued_current(&unmapped)?, compiled);
+            if stage == "queued" {
+                withdraw(&catalog, version)?;
+                assert!(!queued_current(&store)? && !queued_current(&reader)?);
+                assert!(request_start(&store, none).is_err());
+                continue;
+            }
+            if when_eligible {
+                // This grant starts itself, so a separate Start stays refused.
+                assert!(request_start(&store, none).is_err());
+            } else {
+                let requested = request_start(&store, || match stage {
+                    "hash" => withdraw(&catalog, version),
+                    _ => Ok(()),
+                });
+                if stage == "hash" {
+                    assert!(requested.is_err());
+                    continue;
+                }
+                requested?;
+                assert!(queued_current(&store)? && queued_current(&reader)?);
+            }
+            let started = start_running(&store, || match stage {
+                "bind" => withdraw(&catalog, version),
+                _ => Ok(()),
+            });
+            if stage == "bind" {
+                assert!(started.is_err());
+                assert!(!queued_current(&store)? && !queued_current(&reader)?);
+                continue;
+            }
+            started?;
+            assert!(running_current(&store)? && running_current(&reader)?);
+            assert_eq!(running_current(&unmapped)?, compiled);
+            withdraw(&catalog, version)?;
+            assert!(!running_current(&store)? && !running_current(&reader)?);
+            assert_eq!(running_current(&unmapped)?, compiled);
+        }
+
+        // TRIP grants require six roles. Each launch checks its own signed role scope.
+        let (store, reader, _, catalog, _cleanup) = owner("signed-trip-grant")?;
+        queue(&store, None, false)?;
+        withdraw(&catalog, INSTALLED)?;
+        assert!(store
+            .compatibility_bundles
+            .resolve(
+                Provider::Claude,
+                INSTALLED,
+                crate::domain::RoleKind::Manager
+            )
+            .is_err());
+        request_start(&store, none)?;
+        start_running(&store, none)?;
+        assert!(running_current(&store)? && running_current(&reader)?);
+        Ok(())
+    }
+
     #[test]
     fn trust_comes_from_app_and_covers_the_exact_bytes() {
         let mut data = example(1);

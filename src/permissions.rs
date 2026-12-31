@@ -7,6 +7,7 @@ use crate::providers::codex::structured_writer::{
     TRANSPORT as CODEX_WRITER_TRANSPORT, TRIP_TRANSPORT,
 };
 use crate::store::Store;
+use crate::workflow::task_access::{LimitedAccess, PermissionGrant};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -80,6 +81,18 @@ fn task_access_command(provider: Provider, payload: &serde_json::Value) -> bool 
         }
         Provider::Agy => false,
     }
+}
+
+fn eligible_task_command(
+    actor: &PermissionActor,
+    profile: &str,
+    payload: &serde_json::Value,
+) -> bool {
+    supports_task_access(
+        actor.provider,
+        profile,
+        actor.actor == crate::domain::ExecutionActor::SINGLE_AGENT_KEY,
+    ) && task_access_command(actor.provider, payload)
 }
 
 pub const APPLICATION_DECISION_SECONDS: i64 = 24 * 60 * 60;
@@ -736,7 +749,11 @@ fn permission_invocation(
         ],
         |row| row.get(0),
     ).context("The permission request no longer matches the running session")?;
-    crate::store::json_hash(&(facts, profile, &request.workspace, &request.registered_root))
+    let binding = (facts, profile, &request.workspace, &request.registered_root);
+    match LimitedAccess::invocation_link(db, &actor.attempt_id)? {
+        Some(link) => crate::store::json_hash(&(binding, link)),
+        None => crate::store::json_hash(&binding),
+    }
 }
 
 fn grant_context(db: &Connection, actor: &PermissionActor) -> Result<(bool, i64)> {
@@ -748,6 +765,91 @@ fn grant_context(db: &Connection, actor: &PermissionActor) -> Result<(bool, i64)
         params![actor.task_id, actor.attempt_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?)
+}
+
+enum InspectedCommands<'a> {
+    Full(Box<PermissionGrant<'a>>),
+    Limited(LimitedAccess),
+}
+
+impl<'a> InspectedCommands<'a> {
+    fn read(db: &Transaction<'_>, store: &Store, attempt: &'a str) -> Result<Self> {
+        match LimitedAccess::inspect(db, &store.compatibility_bundles, attempt)? {
+            Some(access) => Ok(Self::Limited(access)),
+            None => Ok(Self::Full(Box::new(PermissionGrant::read(db, attempt)?))),
+        }
+    }
+
+    fn current(self, db: &Transaction<'_>, store: &Store, attempt: &str) -> Result<CommandPolicy> {
+        match self {
+            Self::Full(proof) => Ok(CommandPolicy::Full(proof.current(db)?)),
+            Self::Limited(proof) => {
+                let current = LimitedAccess::saved(db, &store.compatibility_bundles, attempt)?
+                    .context("Task permissions ended")?;
+                anyhow::ensure!(
+                    current.binding() == proof.binding(),
+                    "Task permissions changed"
+                );
+                Ok(CommandPolicy::Limited(current))
+            }
+        }
+    }
+}
+
+// Matching a family inspects the executable and its project. Carry only the
+// exact rule from that reader into the grant's write-side recheck.
+struct InspectedRule {
+    id: String,
+    binding: String,
+}
+
+impl InspectedRule {
+    fn binding(db: &Connection, id: &str) -> Result<Option<String>> {
+        Ok(db.query_row(
+            "SELECT json_array(id,revision,provider,project_id,role,policy_fingerprint,lifetime,
+                 session_id,role_generation_id,native_session_id,worktree_path,registered_root,
+                 repository_identity,executable_kind,executable_value,created_at)
+             FROM permission_rules WHERE id=?1 AND revoked_at IS NULL",
+            [id],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    fn read(db: &Connection, id: String) -> Result<Self> {
+        let binding = Self::binding(db, &id)?.context("The saved command rule changed")?;
+        Ok(Self { id, binding })
+    }
+
+    fn current(&self, db: &Connection) -> Result<bool> {
+        Ok(Self::binding(db, &self.id)?.as_ref() == Some(&self.binding))
+    }
+}
+
+enum CommandPolicy {
+    Ordinary,
+    OneTimeOnly,
+    Full(String),
+    Limited(LimitedAccess),
+}
+
+impl CommandPolicy {
+    fn allows_rules(&self) -> bool {
+        match self {
+            Self::Ordinary => true,
+            Self::Limited(access) => access.allows_command_rules(),
+            Self::OneTimeOnly | Self::Full(_) => false,
+        }
+    }
+
+    fn grant(&self) -> Option<(&str, &'static str)> {
+        match self {
+            Self::Full(id) => Some((id, "Allowed by Full access for this task")),
+            Self::Limited(access) => access
+                .command_grant()
+                .map(|id| (id, "Allowed by this task's agent command permission")),
+            Self::Ordinary | Self::OneTimeOnly => None,
+        }
+    }
 }
 
 pub(crate) fn begin_permission(
@@ -942,15 +1044,28 @@ pub(crate) fn begin_permission(
         .map(|(value, _)| value.policy_fingerprint.clone())
         .unwrap_or_default();
     let credential = saved_hook.as_ref().map(|hook| hook.credential);
+    let expanded = !payload["requested_access"].is_null()
+        || !payload["additional_permissions"].is_null()
+        || !payload["sandbox_permissions"].is_null()
+        || !raw_input["additional_permissions"].is_null()
+        || !raw_input["sandbox_permissions"].is_null();
+    let mut inspected_rule = None;
     let inspected = if let Some((request, profile)) = request_context.filter(|_| actionable) {
         let binding = permission_invocation(&reader, context, credential, request, profile)?;
         let (had_grant, version) = grant_context(&reader, context)?;
         // Failed grant evidence can leave a manual request, never a saved-rule match.
         let grant = if had_grant {
-            crate::workflow::task_access::PermissionGrant::read(&reader, &context.attempt_id).ok()
+            InspectedCommands::read(&reader, store, &context.attempt_id).ok()
         } else {
             None
         };
+        if let (Some(InspectedCommands::Limited(access)), Some(candidate)) = (&grant, &family) {
+            if !expanded && access.allows_command_rules() {
+                inspected_rule = matching_rule(&reader, context, request, candidate)?
+                    .map(|id| InspectedRule::read(&reader, id))
+                    .transpose()?;
+            }
+        }
         Some((grant, had_grant, version, binding))
     } else {
         None
@@ -963,16 +1078,34 @@ pub(crate) fn begin_permission(
         hook_trust(&transaction)? == trust,
         "The saved permission hook changed"
     );
-    let (grant, restricted, invocation) = match inspected {
+    let (commands, invocation) = match inspected {
         Some((grant, had_grant, version, binding)) => {
             let (has_grant, current_version) = grant_context(&transaction, context)?;
-            let restricted = had_grant || has_grant || version != current_version;
-            let grant = grant
-                .filter(|_| version == current_version)
-                .and_then(|proof| proof.current(&transaction).ok());
-            let (current, eligible, profile) =
-                request_context_in(store, &transaction, context, payload)?;
-            validate_call_cwd(&raw_input, &current.workspace)?;
+            let limited = matches!(grant, Some(InspectedCommands::Limited(_)));
+            let commands = match (had_grant, has_grant, version == current_version, grant) {
+                (false, false, true, _) => CommandPolicy::Ordinary,
+                _ if limited && expanded => CommandPolicy::OneTimeOnly,
+                (true, true, true, Some(proof)) => proof
+                    .current(&transaction, store, &context.attempt_id)
+                    .unwrap_or(CommandPolicy::OneTimeOnly),
+                _ => CommandPolicy::OneTimeOnly,
+            };
+            let (current, eligible, profile) = if limited {
+                let (request, _) = request_context.context("Missing permission request")?;
+                let profile = crate::providers::require_session_profile(
+                    &transaction,
+                    &store.compatibility_bundles,
+                    &context.session_id,
+                    &context.transcript_epoch,
+                    context.provider,
+                )?;
+                let eligible = eligible_task_command(context, &profile, payload);
+                (request.clone(), eligible, profile)
+            } else {
+                let current = request_context_in(store, &transaction, context, payload)?;
+                validate_call_cwd(&raw_input, &current.0.workspace)?;
+                current
+            };
             let fresh =
                 permission_invocation(&transaction, context, credential, &current, &profile)?;
             if fresh != binding
@@ -981,11 +1114,11 @@ pub(crate) fn begin_permission(
             {
                 bail!("The session or workspace changed during the permission request")
             }
-            (grant, restricted, Some(binding))
+            (commands, Some(binding))
         }
-        None => (None, false, None),
+        None => (CommandPolicy::Ordinary, None),
     };
-    let (family, family_error) = if family.is_some() && restricted {
+    let (family, family_error) = if family.is_some() && !commands.allows_rules() {
         (
             None,
             Some("This task only allows one-time command approvals.".to_owned()),
@@ -1106,6 +1239,10 @@ pub(crate) fn begin_permission(
         "authorization_id":execution.3
     });
     if actionable {
+        if let CommandPolicy::Limited(access) = &commands {
+            detail["task_access_binding"] = access.binding().into();
+            detail["task_access_payload_hash"] = crate::store::json_hash(&payload_json)?.into();
+        }
         let origin = if call.is_some() {
             RequestOrigin::Owned
         } else {
@@ -1159,8 +1296,12 @@ pub(crate) fn begin_permission(
             return Ok(BridgeStart::Pending { request_id });
         }
         let automatic = saved_hook.is_none() || matches!(native, NativeOrder::Open);
-        let rule = match (&family, request_context) {
-            (Some(candidate), Some((request, _))) if automatic && !restricted => {
+        let rule = match (&commands, &family, request_context) {
+            (CommandPolicy::Limited(_), Some(_), _) if automatic => match inspected_rule {
+                Some(rule) if rule.current(&transaction)? => Some(rule.id),
+                _ => None,
+            },
+            (CommandPolicy::Ordinary, Some(candidate), Some((request, _))) if automatic => {
                 matching_rule(&transaction, context, request, candidate)?
             }
             _ => None,
@@ -1186,14 +1327,14 @@ pub(crate) fn begin_permission(
                 &now.to_rfc3339(),
                 None,
             )?;
-        } else if let Some(grant_id) = grant {
+        } else if let Some((grant_id, reason)) = commands.grant() {
             if automatic && context.writer && task_command && link.is_some() {
                 let changed = transaction.execute(
                     "UPDATE permission_requests SET state='approved_once',decision_kind='task_access',
-                       decision_actor='task_access',decision_reason='Allowed by Full access for this task',
+                       decision_actor='task_access',decision_reason=?3,
                        decided_at=?1,revision=revision+1,updated_at=?1
                      WHERE id=?2 AND state='pending' AND delivery_state='not_reserved'",
-                    params![now.to_rfc3339(),request_id],
+                    params![now.to_rfc3339(),request_id,reason],
                 )?;
                 if changed != 1 {
                     bail!("The command changed before this task could authorize it")
@@ -1969,13 +2110,84 @@ fn require_scheduled_allow_in(store: &Store, connection: &Connection, request: &
     Ok(())
 }
 
+fn request_access_binding(db: &Connection, request: &str) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT json_extract(detail_json,'$.task_access_binding') FROM audit_events
+         WHERE entity_kind='permission_request' AND entity_id=?1 AND event_code='permission.requested'
+           AND json_type(detail_json,'$.task_access_binding') IS NOT NULL",
+        [request],
+        |row| row.get(0),
+    ).optional()?)
+}
+
+fn reusable_scope_current(
+    db: &Connection,
+    store: &Store,
+    request: &str,
+    inspect: bool,
+) -> Result<bool> {
+    let (attempt, linked): (String, bool) = db.query_row(
+        "SELECT p.attempt_id,EXISTS(SELECT 1 FROM task_access_grants g
+          WHERE g.attempt_id=p.attempt_id OR g.reserved_attempt=p.attempt_id
+            OR (g.task_id=p.task_id AND g.state IN ('queued','active')))
+         FROM permission_requests p WHERE p.id=?1",
+        [request],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if let Some(binding) = request_access_binding(db, request)? {
+        let proof = if inspect {
+            LimitedAccess::inspect(db, &store.compatibility_bundles, &attempt)
+        } else {
+            LimitedAccess::saved(db, &store.compatibility_bundles, &attempt)
+        };
+        return Ok(proof.is_ok_and(|current| {
+            current
+                .is_some_and(|access| access.binding() == binding && access.allows_command_rules())
+        }));
+    }
+    Ok(!linked)
+}
+
 fn approved_grant_current(
     db: &Connection,
     request: &str,
     attempt: &str,
     digest: &str,
+    limited: Option<&LimitedAccess>,
 ) -> Result<bool> {
-    let Some(grant) = crate::workflow::task_access::grant_id_in(db, attempt)? else {
+    let grant = if let Some(access) = limited {
+        let payload: Option<String> = db
+            .query_row(
+                "SELECT h.payload_json FROM permission_requests p
+             JOIN permission_request_hooks l ON l.permission_request_id=p.id
+             JOIN hook_events h ON h.id=l.hook_event_id AND h.event_name='PermissionRequest'
+               AND h.session_id=p.session_id AND h.role_generation_id=p.role_generation_id
+               AND h.provider=p.provider AND h.native_session_id=p.native_session_id
+             WHERE p.id=?1",
+                [request],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            return Ok(false);
+        };
+        let exact: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_events e JOIN permission_request_hooks l
+             ON l.permission_request_id=e.entity_id WHERE e.entity_kind='permission_request'
+             AND e.entity_id=?1 AND e.event_code='permission.requested'
+             AND json_extract(e.detail_json,'$.request_hook_event_id')=l.hook_event_id
+             AND json_extract(e.detail_json,'$.task_access_payload_hash')=?2)",
+            params![request, crate::store::json_hash(&payload)?],
+            |row| row.get(0),
+        )?;
+        if !exact {
+            return Ok(false);
+        }
+        access.command_grant().map(str::to_owned)
+    } else {
+        crate::workflow::task_access::grant_id_in(db, attempt)?
+    };
+    let Some(grant) = grant else {
         return Ok(false);
     };
     Ok(db.query_row(
@@ -1987,6 +2199,96 @@ fn approved_grant_current(
         params![request, grant, digest],
         |row| row.get(0),
     )?)
+}
+
+struct LimitedDelivery {
+    access: LimitedAccess,
+    context: RequestContext,
+    rule: Option<InspectedRule>,
+    family: Option<String>,
+    digest: String,
+    revision: i64,
+}
+
+impl LimitedDelivery {
+    fn inspect(
+        db: &Transaction<'_>,
+        store: &Store,
+        request: &str,
+        actor: &PermissionActor,
+    ) -> Result<Option<Self>> {
+        let row = db.query_row(
+            "SELECT p.revision,p.native_session_id,p.cwd,p.policy_fingerprint,p.input_json,
+                    p.matching_rule_id,p.family_json,w.path,r.repository_path,r.repository_identity
+             FROM permission_requests p JOIN workspaces w ON w.attempt_id=p.attempt_id
+             JOIN projects r ON r.id=p.project_id JOIN audit_events e ON e.entity_id=p.id
+             WHERE p.id=?1 AND p.attempt_id=?2 AND p.delivery_state='not_reserved'
+               AND (p.state='approved_rule' OR (p.state='approved_once' AND p.decision_kind='task_access'))
+               AND e.entity_kind='permission_request' AND e.event_code='permission.requested'
+               AND json_type(e.detail_json,'$.task_access_binding')='text'
+               AND NOT EXISTS(SELECT 1 FROM permission_native_resolutions WHERE permission_request_id=p.id)",
+            params![request, actor.attempt_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?)),
+        ).optional()?;
+        let Some((revision, native, cwd, policy, input, rule, family, workspace, root, identity)) =
+            row
+        else {
+            return Ok(None);
+        };
+        let Some(access) =
+            LimitedAccess::inspect(db, &store.compatibility_bundles, &actor.attempt_id)?
+        else {
+            return Ok(None);
+        };
+        let workspace = std::fs::canonicalize(workspace)?;
+        if std::fs::canonicalize(cwd)? != workspace
+            || crate::workspace::inspect(&workspace)?.identity != identity
+        {
+            return Ok(None);
+        }
+        validate_call_cwd(&serde_json::from_str(&input)?, &workspace)?;
+        let context = RequestContext {
+            native_session_id: native,
+            workspace,
+            registered_root: std::fs::canonicalize(root)?,
+            repository_identity: identity,
+            policy_fingerprint: policy,
+        };
+        let rule = if let Some(id) = rule {
+            let candidate =
+                serde_json::from_str(family.as_deref().context("Missing command family")?)?;
+            if !access.allows_command_rules()
+                || !matching_rule_current(
+                    db,
+                    &id,
+                    actor.provider,
+                    &actor.actor,
+                    &actor.project_id,
+                    &actor.attempt_id,
+                    &actor.session_id,
+                    &actor.role_generation_id,
+                    &context,
+                    &candidate,
+                )?
+            {
+                return Ok(None);
+            }
+            Some(InspectedRule::read(db, id)?)
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            access,
+            context,
+            rule,
+            family,
+            digest: hex::encode(Sha256::digest(input.as_bytes())),
+            revision,
+        }))
+    }
 }
 
 pub fn consume_ready_response(
@@ -2048,6 +2350,22 @@ pub(crate) fn consume_permission(
     PermissionCall::check(call)?;
     let mut connection = store.admission_connection()?;
     PermissionCall::check(call)?;
+    let (was_pending, inspected) = {
+        let reader = connection.transaction()?;
+        let pending: bool = reader.query_row(
+            "SELECT EXISTS(SELECT 1 FROM permission_requests WHERE id=?1 AND state='pending')",
+            [request_id],
+            |row| row.get(0),
+        )?;
+        let proof = if pending {
+            None
+        } else {
+            LimitedDelivery::inspect(&reader, store, request_id, credential_context)
+                .ok()
+                .flatten()
+        };
+        (pending, proof)
+    };
     // Revalidate and reserve the one-shot response in one write transaction.
     // Never retry delivery after an uncertain write to the native hook.
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2111,6 +2429,7 @@ pub(crate) fn consume_permission(
         input_json: String,
         input_digest: String,
         task_access: bool,
+        revision: i64,
     }
     let row: Option<ReadyRequest> = transaction
         .query_row(
@@ -2119,7 +2438,7 @@ pub(crate) fn consume_permission(
                     pr.matching_rule_id,pr.family_json,s.status,COALESCE(s.native_session_id,''),COALESCE(s.capability_key,''),
                     pr.delivery_state,s.provider,rg.status,rg.role,rg.provider,w.path,w.state,w.repository_identity,p.repository_path,
                     p.repository_identity,a.configuration_revision,pr.tool_name,pr.input_json,pr.input_digest,
-                    pr.decision_kind IS 'task_access'
+                    pr.decision_kind IS 'task_access',pr.revision
              FROM permission_requests pr JOIN sessions s ON s.id=pr.session_id
              JOIN role_generations rg ON rg.id=pr.role_generation_id
              JOIN attempts a ON a.id=pr.attempt_id JOIN tasks t ON t.id=pr.task_id
@@ -2163,6 +2482,7 @@ pub(crate) fn consume_permission(
                     input_json: row.get(31)?,
                     input_digest: row.get(32)?,
                     task_access: row.get(33)?,
+                    revision: row.get(34)?,
                 })
             },
         )
@@ -2251,19 +2571,60 @@ pub(crate) fn consume_permission(
             invalid = true;
         }
     }
-    if !invalid
-        && row.task_access
-        && (state != "approved_once"
-            || !approved_grant_current(&transaction, request_id, &row.attempt, &row.input_digest)?)
-    {
-        expire_request(
-            &transaction,
-            request_id,
-            "Full access no longer covers this task or command",
-            &now,
-            None,
-        )?;
-        invalid = true;
+    if !invalid && (row.task_access || state == "approved_rule" || inspected.is_some()) {
+        let binding = request_access_binding(&transaction, request_id)?;
+        if was_pending && binding.is_some() {
+            // A human saved the rule between snapshots. Inspect it on the next
+            // pass before reserving any response for this invocation.
+            PermissionCall::commit(call, transaction, None)?;
+            return Ok(None);
+        }
+        let current = inspected.as_ref().map(|proof| &proof.access);
+        let same = binding.as_deref() == current.map(LimitedAccess::binding)
+            && inspected.as_ref().is_none_or(|proof| {
+                proof.revision == row.revision
+                    && proof.digest == row.input_digest
+                    && proof.family == row.family_json
+                    && proof.context.native_session_id == row.native
+                    && proof.context.policy_fingerprint == row.policy
+                    && LimitedAccess::saved(
+                        &transaction,
+                        &store.compatibility_bundles,
+                        &row.attempt,
+                    )
+                    .is_ok_and(|access| {
+                        access.is_some_and(|a| a.binding() == proof.access.binding())
+                    })
+            });
+        let valid = if row.task_access {
+            state == "approved_once"
+                && credential_context.writer
+                && same
+                && approved_grant_current(
+                    &transaction,
+                    request_id,
+                    &row.attempt,
+                    &row.input_digest,
+                    current,
+                )?
+        } else {
+            let (has_grant, _) = grant_context(&transaction, credential_context)?;
+            state == "approved_rule"
+                && same
+                && match current {
+                    Some(access) => has_grant && access.allows_command_rules(),
+                    None => !has_grant,
+                }
+        };
+        if !valid {
+            let reason = if row.task_access && binding.is_none() {
+                "Full access no longer covers this task or command"
+            } else {
+                "Task permissions changed before this command could be delivered"
+            };
+            expire_request(&transaction, request_id, reason, &now, None)?;
+            invalid = true;
+        }
     }
     if invalid && state == "pending" {
         state = "expired".to_owned();
@@ -2281,36 +2642,50 @@ pub(crate) fn consume_permission(
     }
     let mut rule_revision = None;
     if matches!(state.as_str(), "approved_once" | "approved_rule") && !invalid {
-        let canonical_workspace = canonical_text(Path::new(&row.workspace)).ok();
-        let canonical_cwd = canonical_text(Path::new(&row.cwd)).ok();
-        let canonical_root = canonical_text(Path::new(&row.registered_root)).ok();
-        let inspected_identity = canonical_workspace
-            .as_deref()
-            .and_then(|workspace| crate::workspace::inspect(Path::new(workspace)).ok())
-            .map(|repository| repository.identity);
-        let current_request_context = match (canonical_workspace.as_ref(), canonical_root.as_ref())
-        {
-            (Some(workspace), Some(root))
-                if canonical_cwd.as_ref() == Some(workspace)
-                    && row.workspace_state == "ready"
-                    && row.workspace_identity == row.project_identity
-                    && inspected_identity.as_ref() == Some(&row.project_identity) =>
-            {
-                Some(RequestContext {
-                    native_session_id: row.native.clone(),
-                    workspace: PathBuf::from(workspace),
-                    registered_root: PathBuf::from(root),
-                    repository_identity: row.project_identity.clone(),
-                    policy_fingerprint: row.policy.clone(),
-                })
+        let current_request_context = if let Some(proof) = &inspected {
+            (row.workspace_state == "ready"
+                && row.workspace_identity == row.project_identity
+                && proof.context.repository_identity == row.project_identity
+                && proof.context.workspace == Path::new(&row.cwd))
+            .then(|| proof.context.clone())
+        } else {
+            let canonical_workspace = canonical_text(Path::new(&row.workspace)).ok();
+            let canonical_cwd = canonical_text(Path::new(&row.cwd)).ok();
+            let canonical_root = canonical_text(Path::new(&row.registered_root)).ok();
+            let inspected_identity = canonical_workspace
+                .as_deref()
+                .and_then(|workspace| crate::workspace::inspect(Path::new(workspace)).ok())
+                .map(|repository| repository.identity);
+            match (canonical_workspace.as_ref(), canonical_root.as_ref()) {
+                (Some(workspace), Some(root))
+                    if canonical_cwd.as_ref() == Some(workspace)
+                        && row.workspace_state == "ready"
+                        && row.workspace_identity == row.project_identity
+                        && inspected_identity.as_ref() == Some(&row.project_identity) =>
+                {
+                    Some(RequestContext {
+                        native_session_id: row.native.clone(),
+                        workspace: PathBuf::from(workspace),
+                        registered_root: PathBuf::from(root),
+                        repository_identity: row.project_identity.clone(),
+                        policy_fingerprint: row.policy.clone(),
+                    })
+                }
+                _ => None,
             }
-            _ => None,
         };
         invalid = current_request_context.is_none();
         if state == "approved_rule" && !invalid {
-            let (has_grant, _) = grant_context(&transaction, credential_context)?;
-            invalid = has_grant
-                || match (
+            invalid = if let Some(proof) = &inspected {
+                match &proof.rule {
+                    Some(rule) => {
+                        row.matching_rule.as_ref() != Some(&rule.id)
+                            || !rule.current(&transaction)?
+                    }
+                    None => true,
+                }
+            } else {
+                match (
                     row.matching_rule.as_deref(),
                     row.family_json.as_deref(),
                     current_request_context.as_ref(),
@@ -2333,7 +2708,8 @@ pub(crate) fn consume_permission(
                         }
                     }
                     _ => true,
-                };
+                }
+            };
             if !invalid {
                 rule_revision = transaction
                     .query_row(
@@ -2354,7 +2730,9 @@ pub(crate) fn consume_permission(
         }
         if let Some(current) = current_request_context.filter(|_| !invalid) {
             let authorized = (|| -> Result<()> {
-                validate_call_cwd(&serde_json::from_str(&row.input_json)?, &current.workspace)?;
+                if inspected.is_none() {
+                    validate_call_cwd(&serde_json::from_str(&row.input_json)?, &current.workspace)?;
+                }
                 let profile = crate::providers::require_session_profile(
                     &transaction,
                     &store.compatibility_bundles,
@@ -2863,6 +3241,10 @@ impl ApprovalCommit {
             binding: Self::binding(tx, result)?,
         };
         require_allow_in(store, tx, request_id)?;
+        anyhow::ensure!(
+            reusable_scope_current(tx, store, request_id, false)?,
+            DecisionRefused("Task permissions changed before this rule was saved.")
+        );
         tx.query_row(
             "SELECT 1 FROM permission_requests p JOIN permission_rules r ON r.id=p.matching_rule_id
              WHERE p.id=?1 AND p.revision=?2 AND p.state='approved_rule' AND p.delivery_state='not_reserved'
@@ -3127,6 +3509,11 @@ fn apply_decision(
         let family: FamilyCandidate = serde_json::from_str(family_json.as_deref().ok_or(
             DecisionRefused("this request has no safely reusable command family"),
         )?)?;
+        if !reusable_scope_current(transaction, store, request_id, false)? {
+            bail!(DecisionRefused(
+                "Task permissions changed before this rule was saved."
+            ))
+        }
         if family.registered_root != canonical_text(Path::new(&registered_root))?
             || family.repository_identity != identity
             || family.worktree_path != canonical_text(Path::new(&worktree))?
@@ -3735,11 +4122,7 @@ fn request_context_in(
     if repository.identity != identity {
         bail!("managed worktree no longer has the registered Git common-directory identity")
     }
-    let task_command = supports_task_access(
-        context.provider,
-        &profile,
-        context.actor == crate::domain::ExecutionActor::SINGLE_AGENT_KEY,
-    ) && task_access_command(context.provider, payload);
+    let task_command = eligible_task_command(context, &profile, payload);
     Ok((
         RequestContext {
             native_session_id: native,
@@ -6033,6 +6416,14 @@ pub fn coverage_preview(
             false,
         ));
     };
+    if !reusable_scope_current(&tx, store, &sample.request_id, true)? {
+        return Ok(response(
+            "unavailable",
+            "task_access_changed",
+            "Task permissions changed. Refresh the request before reviewing a rule.",
+            false,
+        ));
+    }
     let family: FamilyCandidate = serde_json::from_str(&family)?;
     let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
         WHERE s.id=?1 AND rg.id=?2 AND s.native_session_id=?3 AND s.capability_key=?4 AND s.status='running'

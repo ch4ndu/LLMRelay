@@ -25,27 +25,33 @@ pub(super) fn advance_task_approval(
 ) -> Result<serde_json::Value> {
     use crate::domain::{HumanCommand, TripHumanAction};
     let operation_id = uuid::Uuid::new_v4().to_string();
-    let command = match approval {
-        TaskApproval::Plan(plan_hash) => HumanCommand::ApprovePlan {
-            operation_id,
-            task_id: attempt.task_id.clone(),
-            attempt_id: attempt.id.clone(),
-            expected_version: attempt.task_version,
-            plan_hash,
-        },
-        TaskApproval::Implementation(plan_hash) => HumanCommand::Trip {
-            operation_id,
-            action: TripHumanAction::AuthorizeImplementation {
+    let (command, authority) = match approval {
+        TaskApproval::Plan(plan_hash, authority) => (
+            HumanCommand::ApprovePlan {
+                operation_id,
                 task_id: attempt.task_id.clone(),
                 attempt_id: attempt.id.clone(),
-                expected_task_version: attempt.task_version,
+                expected_version: attempt.task_version,
                 plan_hash,
             },
-        },
+            authority,
+        ),
+        TaskApproval::Implementation(plan_hash, authority) => (
+            HumanCommand::Trip {
+                operation_id,
+                action: TripHumanAction::AuthorizeImplementation {
+                    task_id: attempt.task_id.clone(),
+                    attempt_id: attempt.id.clone(),
+                    expected_task_version: attempt.task_version,
+                    plan_hash,
+                },
+            },
+            authority,
+        ),
     };
     // Run the existing exact-plan transitions independently. Revocation can
     // win either race, including between plan approval and permission to edit.
-    let result = crate::workflow::execute_authorized(app, &attempt.id, &command)?;
+    let result = crate::workflow::execute_authorized(app, &attempt.id, &command, &authority)?;
     Ok(serde_json::json!({
         "action":result.state,"attempt_id":attempt.id,"operation_id":result.operation_id,
         "authority":"task_access"
@@ -81,7 +87,8 @@ pub(super) fn advance_planning(
                 .into_iter()
                 .find(|current| current.id == attempt.id);
             let queued = if let Some(current) = current {
-                let decision = evaluate_attempt(&transaction, &current)?;
+                let decision =
+                    evaluate_attempt(&transaction, &app.store.compatibility_bundles, &current)?;
                 if matches!(decision.advance, AttemptAdvance::Planning(
                     PlanningSelection::NotifyManagerOfExplorerEvidence { decision_id: ref id }
                 ) if id == &decision_id)
@@ -509,6 +516,7 @@ pub(super) fn advance_checks(
                         let read = db.transaction()?;
                         let proven = retired.matches_trip_refusal(
                             &read,
+                            &app.store.compatibility_bundles,
                             &attempt.id,
                             candidate,
                             &check_id,

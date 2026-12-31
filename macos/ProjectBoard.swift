@@ -283,7 +283,7 @@ struct ProjectBoard: View {
                     QueuePreviewButton(model: model, project: project)
                         .id([model.state["incarnation"].text, project.id])
                     QueueStartMode(model: model, owner: project, revision: revision)
-                    DesktopHelp("Start queued tasks", "Automatic starts can use credits. This setting applies to current and future tasks in this project. Drafts stay drafts. Manual mode doesn’t stop running work, individual starts, approved checks or tasks with Full access.")
+                    DesktopHelp("Start queued tasks", "Automatic starts can use credits. This setting applies to current and future tasks in this project. Drafts stay drafts. Manual mode doesn’t stop running work, individual starts, approved checks or tasks authorized to start in Manual mode.")
                 }
                 .studioCard()
             }
@@ -547,11 +547,13 @@ private struct UpNext: View {
             if ticket.originalFolder {
                 Text("New work requires a separate workspace.").foregroundColor(studio.colors.warning)
             } else if model.state.workspaceRunIssue(for: row.task) != nil {
-                Text("Open the task to check any pending Start or revoke Full access.")
+                Text("Open the task to check any pending Start or revoke its permission.")
+            } else if row.task["task_access"].startsInManual {
+                Text(verbatim: row.task["task_access"].accessTitle + " can start this task even in Manual mode.")
             } else if row.task["task_access"]["state"] == "active" {
-                Text("Full access can start this task even in Manual mode.")
+                Text("This task is authorized and follows the project queue. In Manual mode, choose Start on the task.")
             } else if row.task["task_access"]["state"] == "blocked" {
-                Text("Full access is blocked. Open the task to review the grant.")
+                Text(verbatim: row.task["task_access"].accessTitle + " is blocked. Open the task to review it.")
             } else if row.prepareOnly {
                 Text("Preparation stops before the agent runs. Choose Continue in Decisions to start.")
             } else if row.readiness == .manual {
@@ -649,7 +651,7 @@ private struct BoardCard: View {
                 Text(verbatim: ticket.task.taskConcurrency)
             }
             if ticket.task["task_access"]["state"] == "active" {
-                Label("Full access on", systemImage: "lock.open")
+                Label(ticket.task["task_access"].accessTitle + " on", systemImage: "lock.open")
                     .foregroundColor(studio.colors.accent)
             }
         }.font(studio.secondary).foregroundColor(studio.muted)

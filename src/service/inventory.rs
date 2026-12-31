@@ -173,12 +173,13 @@ pub(super) fn read_summary(
         ..Summary::default()
     };
     read_tasks(db, deadline, &mut summary)?;
+    let unapplied = unapplied_sql(db)?;
     for (kind, sql, total) in [
         ("check", "SELECT c.id,c.status,a.task_id,t.title FROM check_runs c
            JOIN attempts a ON a.id=c.attempt_id JOIN tasks t ON t.id=a.task_id
            WHERE c.status IN ('launch_reserved','running','recovery_required','launch_ambiguous') ORDER BY c.id",
            &mut summary.active_checks),
-        ("result", UNAPPLIED, &mut summary.unapplied_results),
+        ("result", unapplied.as_str(), &mut summary.unapplied_results),
     ] {
         let mut statement = db.prepare(sql)?;
         let mut rows = statement.query([])?;
@@ -261,15 +262,20 @@ fn read_tasks(db: &Connection, deadline: Instant, summary: &mut Summary) -> Resu
 }
 
 // Accepted isolated results require the independent merge record checked above.
-const UNAPPLIED: &str = "
+fn unapplied_sql(db: &Connection) -> Result<String> {
+    let accepted = crate::workflow::task_access::accepted_result(db)?.accepted;
+    Ok(format!(
+        "
     SELECT a.accepted_snapshot_id,'unapplied',t.id,t.title FROM attempts a
     JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
     LEFT JOIN task_workflow_selections sel ON sel.task_id=t.id
     LEFT JOIN workspaces w ON w.attempt_id=a.id
-    WHERE a.status='done' AND a.human_acceptance_at IS NOT NULL AND a.accepted_snapshot_id IS NOT NULL
+    WHERE a.status='done' AND {accepted} AND a.accepted_snapshot_id IS NOT NULL
       AND p.internal_purpose IS NULL AND COALESCE(sel.workspace_mode,'isolated_worktree')!='main_checkout'
       AND COALESCE(json_extract(w.policy_json,'$.workspace_mode'),'isolated_worktree')!='main_checkout'
-    ORDER BY a.id";
+    ORDER BY a.id"
+    ))
+}
 
 fn read_workspaces(
     db: &Connection,

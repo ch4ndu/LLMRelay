@@ -1312,14 +1312,15 @@ fn scope(
             && !crate::workflow::start::restore_held(db)?,
         HOLD
     );
-    let ended: bool = db.query_row("SELECT t.lifecycle='cancelled' FROM tasks t
+    let accepted = crate::workflow::task_access::accepted_result(db)?.accepted;
+    let ended: bool = db.query_row(&format!("SELECT t.lifecycle='cancelled' FROM tasks t
         JOIN projects p ON p.id=t.project_id
         WHERE t.id=?1 AND t.version=?2 AND t.archived_at IS NULL AND (
           (t.lifecycle='cancelled' AND EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id
             AND phase='ended' AND version=t.version))
           OR (t.lifecycle='done' AND EXISTS(SELECT 1 FROM attempts a JOIN snapshots s ON s.id=a.accepted_snapshot_id
             JOIN task_branch_owners o ON o.attempt_id=a.id AND o.workspace_id=s.workspace_id
-            WHERE a.task_id=t.id AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+            WHERE a.task_id=t.id AND a.status='done' AND {accepted}
             AND o.state='owned' AND o.head=s.candidate_head AND s.complete=1 AND s.manifest_hash=a.candidate_hash)))
         AND NOT EXISTS(SELECT 1 FROM chat_project_leases WHERE repository_identity=p.repository_identity)
         AND NOT EXISTS(SELECT 1 FROM occupied_claims claims WHERE repository_identity=p.repository_identity
@@ -1339,7 +1340,7 @@ fn scope(
         AND NOT EXISTS(SELECT 1 FROM rework_intents i JOIN attempts a ON a.id=i.parent_attempt_id
           WHERE a.task_id=t.id AND i.state IN ('reserved','materializing','recovery_required'))
         AND NOT EXISTS(SELECT 1 FROM delivery_holds WHERE repository_identity=p.repository_identity OR repository_identity IS NULL)
-        AND NOT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=t.id AND remaining_count=0)",
+        AND NOT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=t.id AND remaining_count=0)"),
         params![task,version], |r| r.get(0)).context(BUSY)?;
     publication.confirm(db, paths, task)?;
     let (delivery, integrated) = publication.binding.clone();
@@ -2742,8 +2743,10 @@ fn linked_binding(db: &Connection, claim: &str) -> Result<Option<String>> {
 
 pub(crate) fn parked(db: &Connection, claim: &str) -> Result<String> {
     let linked = linked_binding(db, claim)?;
+    let accepted = crate::workflow::task_access::accepted_result(db)?.accepted;
     let (attempt, task, generation, proof, source): (String,String,String,String,String) = db.query_row(
-        "SELECT a.id,t.id,o.generation,place.proof,
+        &format!(
+            "SELECT a.id,t.id,o.generation,place.proof,
             json_object('task_id',t.id,'attempt_id',a.id,'base_revision',a.base_revision,
                 'workspace_mode','isolated_worktree','workspace_identity',c.repository_identity,
                 'candidate',json_object('snapshot_id',s.snapshot_id,'manifest_hash',s.candidate_hash,
@@ -2757,12 +2760,13 @@ pub(crate) fn parked(db: &Connection, claim: &str) -> Result<String> {
            AND s.snapshot_id=json_extract(place.proof,'$[3]') AND s.candidate_hash=json_extract(place.proof,'$[4]')
          WHERE c.id=?1 AND c.state='running' AND (json_extract(?2,'$.place')=place.proof OR
            (?2 IS NULL AND s.candidate_hash=a.candidate_hash AND (t.lifecycle='awaiting_review' OR
-           (t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+           (t.lifecycle='done' AND a.status='done' AND {accepted}
              AND EXISTS(SELECT 1 FROM snapshots accepted WHERE accepted.id=a.accepted_snapshot_id
                AND accepted.attempt_id=a.id AND accepted.complete=1 AND accepted.workspace_id=o.workspace_id
                AND accepted.manifest_hash=s.candidate_hash AND accepted.candidate_head=o.head)))))
          AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
-         AND NOT EXISTS(SELECT 1 FROM cmux_task_workspaces WHERE task_id=t.id AND state IN ('opening','open','unknown'))",
+         AND NOT EXISTS(SELECT 1 FROM cmux_task_workspaces WHERE task_id=t.id AND state IN ('opening','open','unknown'))"
+        ),
         params![claim, linked], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     require_live(db, &task)?;
     for (reason, sql) in crate::operations::REWORK_PARENT_FENCES {

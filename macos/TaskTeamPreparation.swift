@@ -46,7 +46,7 @@ func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async t
     let local = try await RuntimeInspection.inspect(inspected, model: model)
     try Task.checkCancellation()
     for (role, profile) in zip(roles, profiles) {
-        if let issue = local.issue(profile, role: role, main: scope.main, fullAccess: scope.fullAccess) {
+        if let issue = local.issue(profile, role: role, main: scope.main, fullAccess: scope.needsGrant) {
             return .blocked(role.roleTitle + " · " + issue)
         }
         if localTeam && !local.installation(profile).mapsFirstUse("trip:" + role) {

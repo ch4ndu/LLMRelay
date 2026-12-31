@@ -205,7 +205,11 @@ pub(super) fn prepare<'a>(
         let (repo, _) = crate::workspace::reservation::project(&db, &owner.task)?;
         super::Scheduler::validate_dependencies(&db, &owner.task, &repo, &owner.head, false)?;
         ensure!(
-            crate::workflow::task_access::dispatch_allowed_in(&db, attempt)?,
+            crate::workflow::task_access::dispatch_allowed_in(
+                &db,
+                &store.compatibility_bundles,
+                attempt
+            )?,
             HOLD
         );
         let existing = saved(&db, &activation.request(attempt))?;

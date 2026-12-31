@@ -3,6 +3,7 @@ use super::{
     checkout_identity, inspect_for_registration, read_only_git_command, setup, RepositoryInfo,
 };
 use crate::domain::{TaskDto, WorkspaceEdit, WorkspaceMode, WorkspacePlan};
+use crate::provider_compatibility::BundleSet;
 use crate::store::{json_hash, Store};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -1288,7 +1289,13 @@ impl QueueReview {
         json_hash(&self.review)
     }
 
-    pub(crate) fn persist(self, tx: &Transaction<'_>, task: &str) -> Result<String> {
+    pub(crate) fn persist(
+        self,
+        tx: &Transaction<'_>,
+        bundles: &BundleSet,
+        task: &str,
+    ) -> Result<String> {
+        crate::workflow::task_access::advance_start_in(tx, bundles, task)?;
         if let QueueWrite::Save { explicit } = self.write {
             super::branch::record(tx, task, &self.review.branch, &self.review.base)?;
             save(tx, task, &self.review, explicit)?;
@@ -1324,6 +1331,10 @@ pub(crate) fn prepare_queue(db: &Connection, task: &str) -> Result<Option<QueueR
 
 pub(crate) fn prepare_reviewed_start(db: &Connection, task: &str) -> Result<QueueReview> {
     ensure!(
+        !crate::workflow::task_access::has_grant(db, task)?,
+        "Review this task's permissions and start it on the Mac."
+    );
+    ensure!(
         super::branch::returned_parent(db, task)?.is_none(),
         "Review the returned task on the Mac before starting."
     );
@@ -1356,7 +1367,7 @@ pub(crate) fn prepare_reviewed_start(db: &Connection, task: &str) -> Result<Queu
 #[cfg(test)]
 pub(crate) fn queue(tx: &Transaction<'_>, task: &str) -> Result<Option<String>> {
     prepare_queue(tx, task)?
-        .map(|q| q.persist(tx, task))
+        .map(|q| q.persist(tx, &BundleSet::embedded(), task))
         .transpose()
 }
 
@@ -1455,7 +1466,7 @@ fn reviewed_edits(
     Ok(current)
 }
 
-pub(crate) fn materialize_input(db: &Connection, attempt: &str) -> Result<()> {
+pub(crate) fn materialize_input(db: &Connection, bundles: &BundleSet, attempt: &str) -> Result<()> {
     let Some((task, base)) = pin_binding(db, attempt)? else {
         return Ok(());
     };
@@ -1501,7 +1512,7 @@ pub(crate) fn materialize_input(db: &Connection, attempt: &str) -> Result<()> {
         },
     )?;
     ensure!(
-        crate::workflow::task_access::dispatch_allowed_in(db, attempt)?,
+        crate::workflow::task_access::dispatch_allowed_in(db, bundles, attempt)?,
         "Task access changed. Review the task before preparing the workspace."
     );
     Ok(())

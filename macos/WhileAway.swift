@@ -45,7 +45,10 @@ struct AwayMarker: Codable, Equatable {
             progress["last_meaningful_at"].text, progress["last_meaningful_event"].text,
             task["permission_waiting"].flag ? "waiting" : "", task["task_access"]["state"].text
         ]
-        return desktopDigest((parts + Set(bindings).sorted()).joined(separator: "\u{0}"))
+        let access = task["task_access"]
+        let permission = access.limitedAccess || access.pendingLocalDecision
+            ? [access["status"]["state"].text, access["status"]["reason"].text, access["pending_decision"]["grant_id"].text] : []
+        return desktopDigest((parts + permission + Set(bindings).sorted()).joined(separator: "\u{0}"))
     }
 
     func changes(_ tickets: [WorkspaceTicket]) -> [WorkspaceTicket] {

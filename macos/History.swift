@@ -24,6 +24,9 @@ private func historyLabel(_ key: String) -> String {
     case "role_result": return "Report"
     case "session.resume.rejected": return "Session resume refused"
     case "attempt.phase.changed": return "Workflow step changed"
+    case "task_access.local_accepted": return "Result accepted by Argus Prime on this Mac"
+    case "task_access.local_declined": return "Local acceptance declined by Argus Prime"
+    case "task_access.decision": return "Task permission decision"
     case "review.result.applied": return "Review result recorded"
     case "human_change": return "User decision"
     case "human_changes": return "User decisions"
@@ -51,6 +54,7 @@ private extension J {
     func historyField(_ key: String) -> String {
         let value = self[key]
         if key == "actor_kind", value == "human" { return "User" }
+        if key == "actor_kind", value == "service" { return "Argus Prime" }
         return value.displayField(key) ?? value.historyValue
     }
 
@@ -332,7 +336,7 @@ struct HistoryView: View {
             let record = model.readOnly ? J.null : model.state.delivery(for: target)
             return task.acceptedResultLabel(record, notice: model.state.targetNotice(for: task))
         }
-        return task["active_attempt"]["progression"].acceptanceLabel ?? historyLabel(task["lifecycle"].text)
+        return task.serviceAcceptanceLabel ?? task["active_attempt"]["progression"].acceptanceLabel ?? historyLabel(task["lifecycle"].text)
     }
 
     private func taskHeader(_ task: J) -> some View {

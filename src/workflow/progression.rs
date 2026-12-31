@@ -1606,7 +1606,7 @@ pub(super) fn replace_reviewer(
         bail!("The failed request or its handoff changed. Review the current replacement.")
     }
     checked_source(tx, &view, artifacts, false)?;
-    inherited.recheck(tx, attempt_id)?;
+    inherited.recheck(tx, bundles, attempt_id)?;
     crate::scheduler::run_controls::reacquire(tx, attempt_id)?;
     let request_id = crate::review::replacement::reserve(tx, &offer, operation_id, now)?;
     bump_task(tx, task_id, *expected_version, now)?;

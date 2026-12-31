@@ -138,7 +138,7 @@ fn managed_reservation_rechecks_move_task_edit_and_billed_delivery() -> Result<(
     let (_scratch, store, refs, request) = managed_reservation(1)?;
     let mut db = store.admission_connection()?;
     let tx = db.transaction()?;
-    let dispatch = || request.require_reserved(&tx);
+    let dispatch = || request.require_reserved(&tx, &store.compatibility_bundles);
     dispatch()?;
     tx.execute_batch("SAVEPOINT edit; UPDATE tasks SET version=version+1 WHERE id='t';")?;
     assert!(held(&dispatch().unwrap_err()));
@@ -191,7 +191,11 @@ fn unchanged_base_survives_a_refused_inspection_without_reviving_dispatch() -> R
         None,
     )?;
     assert_eq!(poll(&tx, "a", Step::FreshWork), Status::Ordinary);
-    assert!(held(&request.require_reserved(&tx).unwrap_err()));
+    assert!(held(
+        &request
+            .require_reserved(&tx, &store.compatibility_bundles)
+            .unwrap_err()
+    ));
     fs::write(refs.join("main"), "2".repeat(40))?;
     assert_eq!(poll(&tx, "a", Step::InitialWork), Status::Changed);
     Ok(())
@@ -201,11 +205,14 @@ fn unchanged_base_survives_a_refused_inspection_without_reviving_dispatch() -> R
 fn proven_nondelivery_frees_capacity_without_reviving_the_old_dispatch() -> Result<()> {
     let (root, store, refs, old) = managed_reservation(1)?;
     let service = ReviewService::new(store.clone(), root.0.clone());
-    old.require_reserved(&*store.lock()?)?;
+    old.require_reserved(&*store.lock()?, &store.compatibility_bundles)?;
     service.mark_delivery_failure(&old.request_id, None, false, "Launch refused")?;
     {
         let db = store.lock()?;
-        assert!(held(&old.require_reserved(&db).unwrap_err()));
+        assert!(held(
+            &old.require_reserved(&db, &store.compatibility_bundles)
+                .unwrap_err()
+        ));
         assert!(latest_relevant(&db, "a", Some("plan"))?.is_none());
         assert!(progression::has_capacity(&db, "a", 1)?);
     }
@@ -225,14 +232,17 @@ fn proven_nondelivery_frees_capacity_without_reviving_the_old_dispatch() -> Resu
         &fresh.request_id,
         "plan"
     )?);
-    fresh.require_reserved(&db)?;
-    assert!(held(&old.require_reserved(&db).unwrap_err()));
+    fresh.require_reserved(&db, &store.compatibility_bundles)?;
+    assert!(held(
+        &old.require_reserved(&db, &store.compatibility_bundles)
+            .unwrap_err()
+    ));
     Ok(())
 }
 
 fn reserve_reviewer_session(store: &Store, request: &ReviewDispatch) -> Result<()> {
     let db = store.lock()?;
-    request.require_reserved(&db)?;
+    request.require_reserved(&db, &store.compatibility_bundles)?;
     db.execute_batch(
         "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,
            status,authority_generation,created_at,updated_at)
@@ -241,7 +251,7 @@ fn reserve_reviewer_session(store: &Store, request: &ReviewDispatch) -> Result<(
            executable_version,transcript_epoch,created_at,updated_at)
          VALUES('s','g','codex','launch_reserved','{}','1','epoch','now','now')",
     )?;
-    target_admission::bind_session(&db, "s", "epoch")
+    target_admission::bind_session(&db, &store.compatibility_bundles, "s", "epoch")
 }
 
 #[test]
@@ -262,8 +272,16 @@ fn released_request_cannot_dispatch_or_hide_the_prior_verdict() -> Result<()> {
     let released = service.reserve_request("a", "plan", &paid.prompt, paid.handoff.clone())?;
     service.mark_delivery_failure(&released.request_id, None, false, "Launch refused")?;
     let db = store.lock()?;
-    assert!(held(&released.require_reserved(&db).unwrap_err()));
-    assert!(held(&paid.require_reserved(&db).unwrap_err()));
+    assert!(held(
+        &released
+            .require_reserved(&db, &store.compatibility_bundles)
+            .unwrap_err()
+    ));
+    assert!(held(
+        &paid
+            .require_reserved(&db, &store.compatibility_bundles)
+            .unwrap_err()
+    ));
     assert_eq!(latest_relevant(&db, "a", None)?, Some(paid.request_id));
     db.execute_batch("SAVEPOINT invalid_handoff")?;
     db.execute(
@@ -301,7 +319,8 @@ fn managed_review_requires_exact_input_at_binding_and_spawn() -> Result<()> {
     assert!(held(&bind().unwrap_err()));
     store.bind_invocation_input("s", &prompt, Some(&request.request_id))?;
     bind()?;
-    let spawn = || target_admission::spawn(&*store.lock()?, "s", "epoch");
+    let spawn =
+        || target_admission::spawn(&*store.lock()?, &store.compatibility_bundles, "s", "epoch");
     spawn()?;
     let supervisor = crate::supervisor::Supervisor::new(store.clone(), root.0.clone());
     let final_check = || supervisor.check_spawn_target("s", "epoch", Some("boot"));

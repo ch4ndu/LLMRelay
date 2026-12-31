@@ -11,7 +11,7 @@ func nextWriterPreparation(_ scope: PreparationScope, model: DesktopModel) async
         if admission.fields["probe_task_id"] == .null {
             let (installation, check) = try await inspectSelection(writer.config, model: model)
             let inspection = try await writerInspection(installation, check: check, model: model,
-                                                        fullAccess: scope.fullAccess)
+                                                        fullAccess: scope.needsGrant)
             if let issue = inspection.issue { return .blocked(issue) }
             guard installation.mapsFirstUse("writer") else {
                 return .blocked("\(providerName(writer.provider)) has no local Single agent mapping for this installation. Check AI tools or select another agent. For a compatible version, review paid tests in Project setup.")
@@ -20,7 +20,7 @@ func nextWriterPreparation(_ scope: PreparationScope, model: DesktopModel) async
         }
     }
     return try await writerPreparation(scope) {
-        try await inspectWriterProbe($0, model: model, fullAccess: scope.fullAccess)
+        try await inspectWriterProbe($0, model: model, fullAccess: scope.needsGrant)
     }
 }
 

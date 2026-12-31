@@ -702,7 +702,7 @@ fn check_linked_access(live: bool) -> Result<()> {
     assert!(pin(&db).is_err());
     assert!(checkpoint::access(&db, "a", true).is_err());
     assert_eq!(
-        task_access::restart_allowed_in(&db, "a", false)?,
+        task_access::restart_allowed_in(&db, &app.store.compatibility_bundles, "a", false)?,
         Some(false)
     );
     Ok(())

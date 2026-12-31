@@ -50,6 +50,7 @@ impl Worker<'_> {
         let live = self.refresh(&prepared.checkpoint)?;
         evidence::recheck(
             self.db,
+            &self.app.store.compatibility_bundles,
             &self.app.paths,
             self.ready,
             prepared,
@@ -122,13 +123,17 @@ impl Worker<'_> {
 
     fn compare(&self, live: bool) -> Result<Receipt> {
         let paths = &self.app.paths;
+        let bundles = &self.app.store.compatibility_bundles;
         let remote = if live {
-            Some(self.remote(&evidence::observe(self.db, paths, self.ready, None)?)?)
+            Some(self.remote(&evidence::observe(
+                self.db, bundles, paths, self.ready, None,
+            )?)?)
         } else {
             None
         };
         let prepared = evidence::prepare(
             self.db,
+            bundles,
             paths,
             self.ready,
             self.command,
@@ -231,6 +236,7 @@ impl Worker<'_> {
         let remote = self.refresh(point)?;
         let prepared = evidence::prepare(
             self.db,
+            &self.app.store.compatibility_bundles,
             &self.app.paths,
             self.ready,
             self.command,

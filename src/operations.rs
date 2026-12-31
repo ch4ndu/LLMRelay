@@ -3777,7 +3777,7 @@ impl Application {
         self.require_attempt_workspace(&request.attempt_id)?;
         let linked = {
             let db = self.store.lock()?;
-            request.require_reserved(&db)?;
+            request.require_reserved(&db, &self.store.compatibility_bundles)?;
             gate::inherited::linked(&db, &request.attempt_id)?
         };
         if linked {

@@ -96,7 +96,48 @@ internal fun Detail.guidanceLabel(features: Set<Feature>, pending: Boolean) = wh
     else -> "Manager guidance"
 }
 
+private val Task.serviceStep: String?
+    get() = when {
+        group == QueueGroup.WAITING && owner == TaskOwner.MAC && next == TaskNext.WAIT -> when (access) {
+            TaskAccess.ADVANCING -> "Mac · Recording a plan step your permission covers"
+            TaskAccess.DECIDING -> "Mac · Checking the result for local acceptance"
+            else -> null
+        }
+        group == QueueGroup.DONE && access == TaskAccess.ACCEPTED_LOCALLY ->
+            "The Mac accepted this result locally. This does not mean it was published or merged."
+        else -> null
+    }
+
+private val Task.accessNote: String?
+    get() = when (access) {
+        TaskAccess.BLOCKED -> "The Mac cannot use the task permission. ${accessReason.explanation()}"
+        TaskAccess.DECLINED -> "The Mac declined local acceptance. ${accessReason.explanation()}"
+        TaskAccess.PAUSED -> "The task permission is paused."
+        TaskAccess.WITHDRAWN -> "The task permission was withdrawn."
+        TaskAccess.EXPIRED -> "The task permission expired."
+        TaskAccess.WAITING, TaskAccess.ACTIVE, TaskAccess.ADVANCING, TaskAccess.DECIDING,
+        TaskAccess.ACCEPTED_LOCALLY, TaskAccess.UNKNOWN, null -> null
+    }
+
+private fun AccessReason?.explanation() = when (this) {
+    AccessReason.WITHDRAWN -> "The choice for a local decision ended before the handoff."
+    AccessReason.PERMISSION -> "A required permission could not be confirmed."
+    AccessReason.CHANGED -> "The task, files or setup could not be matched to the reviewed work."
+    AccessReason.REVIEW -> "The plan, review or Manager handoff could not be confirmed."
+    AccessReason.CHECKS -> "A required check has no current passing result."
+    AccessReason.HOLD -> "A request, exception or recovery is still open."
+    AccessReason.UNCONFIRMED, null -> "The saved evidence could not be confirmed."
+}
+
+internal fun Task.statusLabel(): String {
+    val phaseLabel = phase.plainLabel()
+    // The saved phase still names a person's approval while the Mac takes that step.
+    if (group == null || phaseLabel == group.label()) return phaseLabel
+    return if (serviceStep != null) group.label() else "${group.label()} · $phaseLabel"
+}
+
 internal fun Task.nextStep(features: Set<Feature>, detail: Detail? = null, pending: Boolean = false): String {
+    serviceStep?.let { return it }
     val actor = when (owner) {
         TaskOwner.USER -> "You"
         TaskOwner.MAC -> "Mac"
@@ -123,7 +164,8 @@ internal fun Task.nextStep(features: Set<Feature>, detail: Detail? = null, pendi
         TaskNext.COMPLETE -> "No further action"
         TaskNext.UNKNOWN, null -> "Next step unknown"
     }
-    return if (actor == null) step else "$actor · $step"
+    val action = if (actor == null) step else "$actor · $step"
+    return accessNote?.let { "$action. $it" } ?: action
 }
 
 internal fun ReviewReason.explanation() = when (this) {
@@ -145,9 +187,7 @@ private fun Activity(
         Caption("${task.phase.plainLabel()} · Updated ${age(task.updatedAt, now)}")
         Text(task.progress?.plainLabel() ?: "Progress unknown", style = MaterialTheme.typography.bodyMedium)
     } else {
-        val phase = task.phase.plainLabel()
-        val status = if (phase == group.label()) phase else "${group.label()} · $phase"
-        Caption("$status · Priority ${task.priority}")
+        Caption("${task.statusLabel()} · Priority ${task.priority}")
         Caption(task.lastChange(now))
         Text(task.nextStep(features, detail, pending), style = MaterialTheme.typography.bodyMedium)
     }

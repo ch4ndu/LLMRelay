@@ -219,15 +219,15 @@ struct WorkspaceTicket: Identifiable {
             if lane == .queued, start["version"] == task["version"], start["reason"].present {
                 status = "Start requested · " + start["reason"].text
             } else if lane == .queued, let waitReason {
-                status = task["task_access"]["state"] == "active" ? "Full access · " + waitReason : waitReason
+                status = task["task_access"]["state"] == "active" ? task["task_access"].accessTitle + " · " + waitReason : waitReason
             } else {
                 status = classification.1
             }
         }
         let progress = task["progress"]
-        let times = [progress["last_meaningful_at"], progress["waiting_since"],
-                     task["active_attempt"]["human_acceptance_at"]] + sessions.map { $0["updated_at"] }
-        lastActivity = times.compactMap(\.timestampDate).max()
+        let times = [progress["last_meaningful_at"].timestampDate, progress["waiting_since"].timestampDate,
+                     task["active_attempt"]["human_acceptance_at"].timestampDate, task.serviceAcceptanceDate]
+        lastActivity = (times + sessions.map { $0["updated_at"].timestampDate }).compactMap { $0 }.max()
     }
 
     private static func classify(_ task: J, _ project: J, _ item: J, _ sessions: [J], _ draftDecision: J, _ access: TeamAccess?,
@@ -242,7 +242,10 @@ struct WorkspaceTicket: Identifiable {
             !task["lifecycle"].oneOf("done", "cancelled", "ended") {
             return (.attention, "On hold · Separate workspace required")
         }
-        if !item.isNull && !(item["action"]["kind"] == "review_plan" && task.automaticTaskStep != nil) {
+        let deciding = task.isolatedTask && lifecycle == "awaiting_review" && phase == "awaiting_human_review" &&
+            task["task_access"]["status"]["state"] == "deciding"
+        if !item.isNull && !(item["action"]["kind"] == "review_plan" && task.automaticTaskStep != nil) &&
+            !(item["action"]["kind"] == "review_result" && deciding) {
             switch item["action"]["kind"].text {
             case "review_plan" where phase == "awaiting_plan_approval": return (.attention, task.targetPlanLabel(notice))
             case "review_plan" where phase == "awaiting_implementation_authorization": return (.attention, "Allow file changes")
@@ -258,7 +261,7 @@ struct WorkspaceTicket: Identifiable {
         if active.contains(where: { !$0["native_prompt"].isNull && !$0["native_prompt"]["dismissed"].flag }) {
             return (.attention, "Check the agent’s terminal")
         }
-        if task["task_access"]["state"] == "blocked" { return (.attention, "Full access blocked") }
+        if task["task_access"]["state"] == "blocked" { return (.attention, task["task_access"].accessTitle + " blocked") }
         if let step = task.automaticTaskStep { return (.running, step) }
         switch attention {
         case "paused": return (.attention, "Paused")
@@ -266,7 +269,7 @@ struct WorkspaceTicket: Identifiable {
         case "queued_capacity": return (.queued, task["progress"]["waiting_reason"].present ? task["progress"]["waiting_reason"].text : "Waiting for capacity")
         case "run_next_requested": return (.queued, "Preparing")
         case "needs_input": return (.attention, "Needs your input")
-        case "needs_human_review": return (.attention, "Your review")
+        case "needs_human_review" where !deciding: return (.attention, "Your review")
         case "needs_review_budget", "needs_recovery", "resume_failed", "restart_parked", "blocked":
             return (.attention, desktopWords(attention).capitalized)
         default: break
@@ -283,10 +286,15 @@ struct WorkspaceTicket: Identifiable {
             return (.draft, blocked ? "Draft · " + teamSetupHint : "Draft")
         }
         if lifecycle == "ready" {
-            if task["task_access"]["state"] == "active" { return (.queued, "Queued · Full access") }
+            if task["task_access"]["state"] == "active" {
+                let access = task["task_access"]
+                return (.queued, access.waitsForStart && project["queue_paused"].flag
+                        ? "Queued · Authorized, waiting for your Start" : "Queued · " + access.accessTitle)
+            }
             return (.queued, project["queue_paused"].flag ? "Queued · Manual mode" : "Queued")
         }
         if task["progress"]["reason_code"] == "workflow.checks_held" { return (.running, "Checks on hold") }
+        if deciding { return (.running, "Checking the result for local acceptance") }
         switch stage.isEmpty ? phase : stage {
         case "planning" where task["workflow"]["family"] != "single_agent":
             return (.running, task.targetPlanLabel(notice, waiting: true))
@@ -314,7 +322,7 @@ extension J {
     func acceptedResultLabel(_ delivery: J, notice: J) -> String {
         let progression = self["active_attempt"]["progression"]
         let replacement = self["workflow"]["family"] != "single_agent" && notice["state"] == "successor"
-        let acceptance = progression.acceptanceLabel ?? "Accepted locally"
+        let acceptance = serviceAcceptanceLabel ?? progression.acceptanceLabel ?? "Accepted locally"
         let prefix = replacement ? "Replacement · " : ""
         if delivery.isNull { return prefix + acceptance }
         let reason = delivery["reason"]
@@ -328,6 +336,10 @@ extension J {
         return prefix + delivery.deliveryLabel
     }
 
+    var serviceAcceptanceLabel: String? {
+        acceptedByService ? "Accepted by Argus Prime on this Mac" : nil
+    }
+
     var isAutomaticWait: Bool {
         let target = self["target"]
         return target["kind"] == "task" && ["queued_capacity", "run_next_requested", "pause_requested"].contains {
@@ -336,7 +348,7 @@ extension J {
     }
 
     var automaticTaskStep: String? {
-        guard !mainCheckout, self["task_access"]["state"] == "active" else { return nil }
+        guard isolatedTask, self["task_access"].continuesTrip else { return nil }
         switch self["progress"]["reason_code"].text {
         case "workflow.task_plan_approval": return "Automatically approving the reviewed plan"
         case "workflow.task_implementation_authorization": return "Authorizing file changes"

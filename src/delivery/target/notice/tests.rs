@@ -165,7 +165,9 @@ fn desktop_observes_single_agent_target_movement_without_a_task_update() -> Resu
         crate::workflow::validate_workspace_checkout(&db, "task", &policy)?;
         assert_eq!(reservation::setup_binding(&db, "attempt")?, Some(binding));
         assert!(crate::workflow::task_access::dispatch_allowed_in(
-            &db, "attempt"
+            &db,
+            &app.store.compatibility_bundles,
+            "attempt"
         )?);
         for transition in [
             "UPDATE workspaces SET state='ready' WHERE id='workspace' AND state='reserved'",

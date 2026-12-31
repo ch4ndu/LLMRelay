@@ -2,9 +2,41 @@
 //! before the write transaction checks it again and reserves the workspace.
 use super::{json_hash, json_rows, task_family};
 use crate::domain::{OperationResult, Provider, WorkflowFamily};
+use crate::provider_compatibility::BundleSet;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
+
+mod acceptance;
+mod admission;
+mod consent;
+mod execution;
+mod preferences;
+mod progression;
+mod status;
+mod terms;
+
+pub(crate) use acceptance::{
+    accepted_locally_at, accepted_result, records_local_decisions, AcceptedResult, LocalResult,
+    Refusal,
+};
+pub(crate) use admission::{
+    advance_start_in, bind_attempt_in, checked_grant, requires_grant, CheckedGrant,
+};
+pub(super) use admission::{require_explicit_start, start_request_hash};
+pub(super) use consent::Consent;
+pub(crate) use execution::{
+    continued_after_withdrawal, exact_decision_current, withdrawal_binding, withdrawn,
+    withdrawn_wait_current, LimitedAccess, LimitedCheck,
+};
+pub(super) use preferences::{
+    clear_inapplicable, copy_defaults, project_defaults, save_choices, save_defaults,
+    split_settings, SETTING as DEFAULTS_SETTING,
+};
+pub(crate) use progression::{PlanAuthority, PlanStep};
+pub(crate) use status::{State, Status};
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use terms::tests::signed;
 
 pub(super) struct Scope {
     hash: String,
@@ -15,6 +47,7 @@ pub(super) struct Scope {
     single: bool,
 }
 
+#[derive(Clone, Copy)]
 enum WorkspaceSource<'a> {
     Review(Option<&'a crate::workspace::reservation::QueueReview>),
     PendingStart,
@@ -187,7 +220,7 @@ impl Scope {
         None
     }
 
-    fn needs_preparation(&self, bundles: &crate::provider_compatibility::BundleSet) -> bool {
+    fn needs_preparation(&self, bundles: &BundleSet) -> bool {
         if !self.single {
             return self.agents.len() != 6;
         }
@@ -239,6 +272,17 @@ pub(super) fn projection(
     store: &crate::store::Store,
     task: &crate::domain::TaskDto,
 ) -> Result<Value> {
+    let mut access = access_projection(db, store, task)?;
+    status::describe(db, store, &task.id, &mut access)?;
+    consent::describe(db, store, task, &mut access)?;
+    Ok(access)
+}
+
+fn access_projection(
+    db: &Connection,
+    store: &crate::store::Store,
+    task: &crate::domain::TaskDto,
+) -> Result<Value> {
     let grant: Option<(String,String,Option<String>)> = db.query_row(
         "SELECT id,state,attempt_id FROM task_access_grants WHERE task_id=?1 ORDER BY rowid DESC LIMIT 1",
         [&task.id], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
@@ -247,15 +291,31 @@ pub(super) fn projection(
             if let Some(reason) = super::checkout_authorization_problem(db, &task.id)? {
                 return Ok(json!({"state":"blocked","grant_id":id,"reason":reason}));
             }
-            let valid = match attempt {
-                Some(attempt) => bound_grant(db, &attempt, false)?.is_some(),
-                None => queue_authorized_in(db, &task.id)? == Some(true),
-            };
-            return Ok(if valid {
-                json!({"state":"active","grant_id":id})
+            if let Some(attempt) = attempt {
+                if terms::has_companion(db, &id)? {
+                    if let Some(access) = attached(
+                        db,
+                        &store.compatibility_bundles,
+                        &attempt,
+                        WorkspaceSource::Review(None),
+                        false,
+                    )? {
+                        return Ok(access.projection());
+                    }
+                } else if bound_grant(db, &attempt, false)?.is_some() {
+                    return Ok(json!({"state":"active","grant_id":id}));
+                }
             } else {
-                json!({"state":"blocked","grant_id":id,"reason":"The task, agents or folder changed. Revoke access and review the task."})
-            });
+                let request = super::start::Request::read(db, &task.id)?;
+                if let Some(checked) =
+                    checked_grant(db, &store.compatibility_bundles, &task.id, request.as_ref())?
+                {
+                    return Ok(checked.projection());
+                }
+            }
+            return Ok(
+                json!({"state":"blocked","grant_id":id,"reason":"The task, agents or folder changed. Revoke access and review the task."}),
+            );
         }
         if task.lifecycle != "backlog" {
             return Ok(json!({"state":state}));
@@ -297,29 +357,37 @@ pub(super) fn projection(
             )
         })
         .collect();
-    // Descriptions are free text and can differ from the command the host runs.
-    // Keep argument boundaries visible, including whitespace and control characters.
     let checks = scope
         .checks
         .iter()
         .map(|c| {
-            let command = match c[3].as_str() {
-                Some("exact_shell") => format!("/bin/sh -lc {}", c[6]),
-                Some("exact_argv" | "structured_argv") => {
-                    let args: Vec<String> = serde_json::from_str(c[5].as_str().unwrap_or("[]"))?;
-                    std::iter::once(c[4].to_string())
-                        .chain(args.into_iter().map(|arg| Value::String(arg).to_string()))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                }
-                _ => bail!("Unknown check type. Review the commands in project settings."),
-            };
-            Ok(format!("{command}\nFolder {} · {} seconds", c[1], c[7]))
+            Ok(format!(
+                "{}\nFolder {} · {} seconds",
+                check_command(c)?,
+                c[1],
+                c[7]
+            ))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(
         json!({"state":"available","scope_hash":scope.hash,"folder":scope.folder,"agents":agents,"checks":checks}),
     )
+}
+
+// Descriptions are free text and can differ from the command the host runs.
+// Keep argument boundaries visible, including whitespace and control characters.
+fn check_command(check: &Value) -> Result<String> {
+    Ok(match check[3].as_str() {
+        Some("exact_shell") => format!("/bin/sh -lc {}", check[6]),
+        Some("exact_argv" | "structured_argv") => {
+            let args: Vec<String> = serde_json::from_str(check[5].as_str().unwrap_or("[]"))?;
+            std::iter::once(check[4].to_string())
+                .chain(args.into_iter().map(|arg| Value::String(arg).to_string()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+        _ => bail!("Unknown check type. Review the commands in project settings."),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -342,29 +410,22 @@ pub(super) fn authorize_in(
             "This task or its access checks changed. Review the agents, folder and commands again."
         )
     }
-    db.execute("INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,folder,scope_hash,state,created_at)
-                VALUES(?1,?2,?3,?4,?5,?6,'queued',?7)",
-        params![id,task,version,scope.attempt,scope.folder,scope.hash,now])?;
-    Ok(())
+    queue_grant(db, &scope, task, version, id, &scope.hash, now)
 }
 
-pub(crate) fn queue_authorized_in(db: &Connection, task: &str) -> Result<Option<bool>> {
-    let grant: Option<(i64, String, bool)> = db
-        .query_row(
-            "SELECT g.ready_version,g.scope_hash,g.state='queued' AND t.lifecycle='ready'
-                AND t.attention NOT IN ('paused','pause_requested','restart_parked','resume_failed')
-                AND t.version=g.ready_version AND t.archived_at IS NULL AND g.attempt_id IS NULL
-         FROM task_access_grants g JOIN tasks t ON t.id=g.task_id
-         WHERE g.task_id=?1 AND g.state IN ('queued','active')",
-            [task],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    Ok(grant.map(|(version, hash, pending)| {
-        pending
-            && Scope::load(db, task, version)
-                .is_ok_and(|s| s.hash == hash && s.unsupported().is_none())
-    }))
+fn queue_grant(
+    db: &Transaction<'_>,
+    scope: &Scope,
+    task: &str,
+    version: i64,
+    id: &str,
+    hash: &str,
+    now: &str,
+) -> Result<()> {
+    db.execute("INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,folder,scope_hash,state,created_at)
+                VALUES(?1,?2,?3,?4,?5,?6,'queued',?7)",
+        params![id,task,version,scope.attempt,scope.folder,hash,now])?;
+    Ok(())
 }
 
 pub(crate) fn has_grant(db: &Connection, task: &str) -> Result<bool> {
@@ -374,52 +435,6 @@ pub(crate) fn has_grant(db: &Connection, task: &str) -> Result<bool> {
         [task],
         |row| row.get(0),
     )?)
-}
-
-pub(crate) fn reserved_attempt_id_in(db: &Connection, task: &str) -> Result<Option<String>> {
-    Ok(db
-        .query_row(
-            "SELECT reserved_attempt FROM task_access_grants WHERE task_id=?1 AND state='queued'",
-            [task],
-            |r| r.get(0),
-        )
-        .optional()?)
-}
-
-pub(crate) struct CheckedGrant(String);
-
-pub(crate) fn checked_grant(db: &Transaction<'_>, task: &str) -> Result<CheckedGrant> {
-    if queue_authorized_in(db, task)? != Some(true) {
-        bail!("The authorized task changed. Revoke access and review the task.")
-    }
-    Ok(CheckedGrant(db.query_row(
-        "SELECT scope_hash FROM task_access_grants WHERE task_id=?1 AND state='queued'",
-        [task],
-        |r| r.get(0),
-    )?))
-}
-
-pub(crate) fn bind_attempt_in(
-    db: &Transaction<'_>,
-    task: &str,
-    attempt: &str,
-    checked: CheckedGrant,
-) -> Result<()> {
-    let changed = db.execute(
-        "UPDATE task_access_grants SET state='active',attempt_id=?2 WHERE task_id=?1 AND reserved_attempt=?2 AND state='queued'
-           AND scope_hash=?3 AND attempt_id IS NULL
-           AND EXISTS (SELECT 1 FROM workspaces w JOIN attempts a ON a.id=w.attempt_id JOIN tasks t ON t.id=a.task_id
-             JOIN projects p ON p.id=t.project_id WHERE a.task_id=?1 AND a.id=?2 AND w.path=task_access_grants.folder
-             AND t.lifecycle='ready' AND t.archived_at IS NULL AND t.version=task_access_grants.ready_version
-             AND t.attention NOT IN ('paused','pause_requested','restart_parked','resume_failed')
-             AND w.repository_identity=p.repository_identity AND w.base_revision=a.base_revision
-             AND w.base_revision=(SELECT reserved_base FROM task_workspace_plans WHERE task_id=t.id))",
-        params![task, attempt, checked.0],
-    )?;
-    if changed != 1 {
-        bail!("The authorized workspace changed. Revoke access and review the task.")
-    }
-    Ok(())
 }
 
 type GrantRow = (String, String, i64, String);
@@ -452,18 +467,59 @@ fn bound_grant(db: &Connection, attempt: &str, require_running: bool) -> Result<
     checked_scope(db, attempt, require_running, WorkspaceSource::Review(None))
 }
 
+// A current attachment removes the common dispatch hold. It does not answer
+// any of the command, check, progression or automatic restart questions.
+fn attached(
+    db: &Connection,
+    bundles: &BundleSet,
+    attempt: &str,
+    source: WorkspaceSource<'_>,
+    running: bool,
+) -> Result<Option<LimitedAccess>> {
+    none_when_stale(LimitedAccess::read(db, bundles, attempt, source, running))
+}
+
+fn attached_check(
+    db: &Connection,
+    bundles: &BundleSet,
+    attempt: &str,
+    source: WorkspaceSource<'_>,
+) -> Result<Option<LimitedCheck>> {
+    none_when_stale(LimitedAccess::check(db, bundles, attempt, source))
+}
+
+fn none_when_stale<T>(inspected: Result<Option<T>>) -> Result<Option<T>> {
+    match inspected {
+        Ok(access) => Ok(access),
+        Err(error) => match error.downcast_ref::<rusqlite::Error>() {
+            None | Some(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Some(_) => Err(error),
+        },
+    }
+}
+
+fn active_reservation(db: &Connection, attempt: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_access_grants WHERE reserved_attempt=?1 AND state='active')",
+        [attempt],
+        |r| r.get(0),
+    )
+}
+
 // After an Inspected workspace has been checked against the write snapshot,
 // compare the current grant to the stored scope without invoking Git again.
-pub(crate) fn recheck_prepared_access(db: &Transaction<'_>, attempt: &str) -> Result<()> {
+pub(crate) fn recheck_prepared_access(
+    db: &Transaction<'_>,
+    bundles: &BundleSet,
+    attempt: &str,
+) -> Result<()> {
     if let Some(reason) = super::attempt_checkout_problem(db, attempt)? {
         bail!("{reason}")
     }
-    let active: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_access_grants WHERE attempt_id=?1 AND state='active')",
-        [attempt],
-        |r| r.get(0),
-    )?;
-    if active && checked_scope(db, attempt, false, WorkspaceSource::PendingStart)?.is_none() {
+    if active_reservation(db, attempt)?
+        && checked_scope(db, attempt, false, WorkspaceSource::PendingStart)?.is_none()
+        && attached(db, bundles, attempt, WorkspaceSource::PendingStart, true)?.is_none()
+    {
         bail!(
             "The task's access changed before launch. Refresh the task and review its permissions."
         )
@@ -480,6 +536,10 @@ fn checked_scope(
     let Some((id, task, version, hash)) = grant_row(db, attempt, require_running)? else {
         return Ok(None);
     };
+    // Callers asking for Full access must never receive a limited grant ID.
+    if terms::has_companion(db, &id)? {
+        return Ok(None);
+    }
     let current = match source {
         WorkspaceSource::Review(_) => {
             #[cfg(test)]
@@ -538,7 +598,9 @@ impl<'a> PermissionGrant<'a> {
     fn review(db: &Connection, row: &GrantRow) -> Result<Scope> {
         let scope = Scope::load(db, &row.1, row.2)?;
         anyhow::ensure!(
-            scope.hash == row.3 && scope.unsupported().is_none(),
+            scope.hash == row.3
+                && scope.unsupported().is_none()
+                && !terms::has_companion(db, &row.0)?,
             "The task's reviewed access changed"
         );
         Ok(scope)
@@ -616,7 +678,7 @@ fn checked_binding(
         return Ok(None);
     }
     let scope = Scope::build(db, &task, version, false, WorkspaceSource::PendingStart)?;
-    if scope.hash != hash || scope.unsupported().is_some() {
+    if scope.hash != hash || scope.unsupported().is_some() || terms::has_companion(db, &id)? {
         return Ok(None);
     }
     access_binding(db, attempt, (id, task, version, hash), scope.folder).map(Some)
@@ -628,10 +690,12 @@ fn access_binding(
     (id, task, version, hash): GrantRow,
     folder: String,
 ) -> Result<String> {
+    let acceptance = accepted_result(db)?.identity;
     let dependencies: String = db.query_row(
-        "SELECT json_group_array(json_array(d.depends_on_task_id,d.integration_commit,
+        &format!(
+            "SELECT json_group_array(json_array(d.depends_on_task_id,d.integration_commit,
              d.integration_ref,d.verification_json,t.lifecycle,t.archived_at,
-             d.integration_manifest_hash,d.verified_at,a.id,a.base_revision,a.human_acceptance_at,
+             d.integration_manifest_hash,d.verified_at,a.id,a.base_revision,{acceptance},
              a.candidate_hash,a.accepted_snapshot_id,s.complete,s.manifest_hash,s.manifest_json,
              s.candidate_head,s.workspace_id,o.generation,o.workspace_id,o.head,o.state,
              w.generation,q.reserved_base,x.state,x.intent,p.repository_identity,
@@ -652,7 +716,8 @@ fn access_binding(
          LEFT JOIN delivery_workspaces w ON w.workspace_id=s.workspace_id
          LEFT JOIN task_workspace_plans q ON q.task_id=t.id
          LEFT JOIN task_branch_owners o ON o.attempt_id=a.id
-         LEFT JOIN workspace_cleanup x ON x.task_id=t.id WHERE d.task_id=?1",
+         LEFT JOIN workspace_cleanup x ON x.task_id=t.id WHERE d.task_id=?1"
+        ),
         [&task], |r| r.get(0),
     )?;
     json_hash(&(
@@ -668,6 +733,59 @@ fn access_binding(
 
 pub(crate) fn authorized_in(db: &Connection, attempt: &str) -> Result<bool> {
     Ok(grant_id_in(db, attempt)?.is_some())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CheckCoverage {
+    Ordinary,
+    Full,
+    FullFileWait,
+    Limited,
+    /// The grant was withdrawn. Saved rules cannot replace an exact decision.
+    ExactOnly,
+    Stale,
+}
+
+pub(crate) fn selected_check_coverage(
+    db: &Connection,
+    bundles: &BundleSet,
+    attempt: &str,
+    check: &str,
+    file_wait: bool,
+) -> Result<CheckCoverage> {
+    if LimitedAccess::linked(db, attempt)? {
+        return Ok(
+            match attached_check(db, bundles, attempt, WorkspaceSource::Review(None))? {
+                Some(LimitedCheck::Live(access) | LimitedCheck::Held(access)) => {
+                    if access.check_grant(false, check).is_some() {
+                        CheckCoverage::Limited
+                    } else {
+                        CheckCoverage::Ordinary
+                    }
+                }
+                Some(LimitedCheck::Withdrawn(_)) => CheckCoverage::ExactOnly,
+                None => CheckCoverage::Stale,
+            },
+        );
+    }
+    Ok(if file_wait {
+        if checked_scope(db, attempt, false, WorkspaceSource::PendingStart)?.is_some() {
+            CheckCoverage::FullFileWait
+        } else {
+            CheckCoverage::Stale
+        }
+    } else if authorized_in(db, attempt)? {
+        CheckCoverage::Full
+    } else if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_access_grants g JOIN attempts a ON a.id=g.attempt_id
+         WHERE a.id=?1 AND a.status='running' AND g.state='active')",
+        [attempt],
+        |r| r.get::<_, bool>(0),
+    )? {
+        CheckCoverage::Stale
+    } else {
+        CheckCoverage::Ordinary
+    })
 }
 
 // Rework or replanning can create a child before the parent reaches Review.
@@ -688,54 +806,63 @@ pub(crate) fn end_for_replacement_in(db: &Transaction<'_>, parent: &str) -> Resu
     Ok(id)
 }
 
-/// A control or a plan review can spend several seconds checking the source
-/// checkout. Do that on a reader, then check the same grant and attachment
-/// against the current state before committing a decision.
+#[derive(PartialEq)]
+enum ManualBinding {
+    Legacy(String),
+    Limited(String),
+}
+
+fn manual_binding(
+    db: &Connection,
+    bundles: &BundleSet,
+    attempt: &str,
+    source: WorkspaceSource<'_>,
+) -> Result<Option<ManualBinding>> {
+    if LimitedAccess::linked(db, attempt)? {
+        return Ok(attached(db, bundles, attempt, source, false)?
+            .map(|access| ManualBinding::Limited(access.binding().to_owned())));
+    }
+    Ok(checked_scope(db, attempt, false, source)?.map(ManualBinding::Legacy))
+}
+
+/// Check the source on a reader before a person's Continue action.
 pub(crate) struct InspectedGrant<'a> {
     attempt: &'a str,
-    require_running: bool,
-    observed: Option<(String, crate::workspace::admission::Inspected)>,
+    observed: Option<(ManualBinding, crate::workspace::admission::Inspected)>,
 }
 
 impl<'a> InspectedGrant<'a> {
     pub(crate) fn read(
         db: &Transaction<'_>,
+        bundles: &BundleSet,
         attempt: &'a str,
-        require_running: bool,
     ) -> Result<Self> {
-        let observed = match bound_grant(db, attempt, require_running)? {
+        let observed = match manual_binding(db, bundles, attempt, WorkspaceSource::Review(None))? {
             Some(id) => Some((
                 id,
                 crate::workspace::admission::Inspected::read(db, attempt)?,
             )),
             None => None,
         };
-        Ok(Self {
-            attempt,
-            require_running,
-            observed,
+        Ok(Self { attempt, observed })
+    }
+
+    pub(crate) fn manual_restart_allowed(
+        &self,
+        db: &Transaction<'_>,
+        bundles: &BundleSet,
+    ) -> Result<Option<bool>> {
+        restart_eligibility(db, self.attempt, false, || {
+            let Some((binding, workspace)) = &self.observed else {
+                return Ok(false);
+            };
+            let current = manual_binding(db, bundles, self.attempt, WorkspaceSource::PendingStart)?;
+            if current.as_ref() != Some(binding) {
+                return Ok(false);
+            }
+            workspace.recheck(db)?;
+            Ok(true)
         })
-    }
-
-    pub(crate) fn current(&self, db: &Transaction<'_>) -> Result<Option<String>> {
-        let Some((id, workspace)) = &self.observed else {
-            return Ok(None);
-        };
-        let current = checked_scope(
-            db,
-            self.attempt,
-            self.require_running,
-            WorkspaceSource::PendingStart,
-        )?;
-        if current.as_ref() != Some(id) {
-            return Ok(None);
-        }
-        workspace.recheck(db)?;
-        Ok(current)
-    }
-
-    pub(crate) fn manual_restart_allowed(&self, db: &Transaction<'_>) -> Result<Option<bool>> {
-        restart_eligibility(db, self.attempt, false, || Ok(self.current(db)?.is_some()))
     }
 }
 
@@ -744,12 +871,33 @@ impl<'a> InspectedGrant<'a> {
 /// must not be mistaken for a change to the task's scope.
 pub(crate) fn restart_allowed_in(
     db: &Connection,
+    bundles: &BundleSet,
     attempt: &str,
     automatic: bool,
 ) -> Result<Option<bool>> {
     restart_eligibility(db, attempt, automatic, || {
-        Ok(bound_grant(db, attempt, false)?.is_some())
+        if automatic {
+            return Ok(bound_grant(db, attempt, false)?.is_some()
+                || resumes_with_local_decision(db, bundles, attempt)?);
+        }
+        Ok(manual_binding(db, bundles, attempt, WorkspaceSource::Review(None))?.is_some())
     })
+}
+
+fn resumes_with_local_decision(
+    db: &Connection,
+    bundles: &BundleSet,
+    attempt: &str,
+) -> Result<bool> {
+    // The saved binding rules out other limited grants before Git is inspected.
+    for source in [WorkspaceSource::PendingStart, WorkspaceSource::Review(None)] {
+        if !attached(db, bundles, attempt, source, false)?
+            .is_some_and(|access| access.resumes_automatically())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn restart_eligibility(
@@ -771,6 +919,7 @@ fn restart_eligibility(
         )
         .optional()?;
     Ok(match state.as_deref() {
+        None if LimitedAccess::linked(db, attempt)? => Some(false),
         None => None,
         Some("active") => Some(check_active()?),
         Some("revoked") => Some(!automatic),
@@ -780,8 +929,16 @@ fn restart_eligibility(
 
 /// Explain how to work on this task without modifying a provider's profile
 /// or carrying an earlier permission into a retained agent's next turn.
-pub(crate) fn add_task_guidance(db: &Connection, attempt: &str, task: &mut Value) -> Result<()> {
-    if authorized_in(db, attempt)? {
+pub(crate) fn add_task_guidance(
+    db: &Connection,
+    bundles: &BundleSet,
+    attempt: &str,
+    task: &mut Value,
+) -> Result<()> {
+    let unattended = authorized_in(db, attempt)?
+        || attached(db, bundles, attempt, WorkspaceSource::PendingStart, true)?
+            .is_some_and(|access| access.resumes_automatically());
+    if unattended {
         task["task_access"] = json!({
             "mode": "unattended",
             "guidance": "Resolve routine implementation choices within the task and report your assumptions. Keep your assigned role, file limits and review steps. AgentPane handles covered permissions. Stop for missing authority, a required external prompt or a decision that would change scope. Never accept or publish the result."
@@ -798,7 +955,12 @@ enum AccessCheck {
 
 // An explicit pause leaves the grant visible and revocable. A revoked
 // attempt may later continue with ordinary prompts after handback.
-fn blocked_in(db: &Connection, attempt: &str, check: AccessCheck) -> Result<bool> {
+fn blocked_in(
+    db: &Connection,
+    bundles: &BundleSet,
+    attempt: &str,
+    check: AccessCheck,
+) -> Result<bool> {
     if super::end::blocks_attempt(db, attempt)? {
         return Ok(true);
     }
@@ -813,20 +975,35 @@ fn blocked_in(db: &Connection, attempt: &str, check: AccessCheck) -> Result<bool
             crate::workspace::branch::verify_active(db, attempt)?
         }
     }
-    let row: Option<(String, bool)> = db.query_row(
-        "SELECT g.state,t.attention IN ('paused','pause_requested','restart_parked','resume_failed')
+    let row: Option<(String, String, bool, bool)> = db.query_row(
+        "SELECT g.id,g.state,t.attention IN ('paused','pause_requested','restart_parked','resume_failed')
             OR EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1 AND kind IN ('pause_now','cancel')
-                    AND state NOT IN ('rejected','finished','cancelled','superseded'))
+                    AND state NOT IN ('rejected','finished','cancelled','superseded')),
+            EXISTS(SELECT 1 FROM attempts WHERE id=?1 AND status='workspace_reserved')
          FROM task_access_grants g JOIN tasks t ON t.id=g.task_id WHERE g.attempt_id=?1",
         [attempt],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     ).optional()?;
-    let Some((state, pausing)) = row else {
-        return Ok(false);
+    let Some((id, state, pausing, reserved)) = row else {
+        return LimitedAccess::linked(db, attempt);
     };
     let publishing = matches!(check, AccessCheck::Dispatch);
     Ok(match state.as_str() {
         "active" if pausing => true,
+        "active" if terms::has_companion(db, &id)? => {
+            let source = if matches!(check, AccessCheck::DesktopPoll) {
+                WorkspaceSource::PendingStart
+            } else {
+                WorkspaceSource::Review(None)
+            };
+            // A recorded check wait is current evidence, not a changed grant.
+            attached(db, bundles, attempt, source, !(publishing && reserved))?.is_none()
+                && (publishing
+                    || !matches!(
+                        attached_check(db, bundles, attempt, source)?,
+                        Some(LimitedCheck::Held(_))
+                    ))
+        }
         "active" if matches!(check, AccessCheck::DesktopPoll) => {
             match checked_scope(db, attempt, false, WorkspaceSource::PendingStart) {
                 Ok(grant) => grant.is_none(),
@@ -836,6 +1013,7 @@ fn blocked_in(db: &Connection, attempt: &str, check: AccessCheck) -> Result<bool
         }
         "active" => bound_grant(db, attempt, false)?.is_none(),
         "revoked" => publishing || pausing,
+        _ if terms::has_companion(db, &id)? => true,
         _ => publishing,
     })
 }
@@ -863,17 +1041,21 @@ fn settling_result(db: &Connection, attempt: &str) -> Result<bool> {
     }
 }
 
-pub(crate) fn dispatch_allowed_in(db: &Connection, attempt: &str) -> Result<bool> {
-    Ok(!blocked_in(db, attempt, AccessCheck::Dispatch)?)
+pub(crate) fn dispatch_allowed_in(
+    db: &Connection,
+    bundles: &BundleSet,
+    attempt: &str,
+) -> Result<bool> {
+    Ok(!blocked_in(db, bundles, attempt, AccessCheck::Dispatch)?)
 }
 
-pub(crate) fn can_advance_in(db: &Connection, attempt: &str) -> Result<bool> {
-    Ok(!blocked_in(db, attempt, AccessCheck::Advance)?)
+pub(crate) fn can_advance_in(db: &Connection, bundles: &BundleSet, attempt: &str) -> Result<bool> {
+    Ok(!blocked_in(db, bundles, attempt, AccessCheck::Advance)?)
 }
 
 // Polls report blockers only. Selecting work requires the live grant and branch checks.
-pub(crate) fn poll_blocked_in(db: &Connection, attempt: &str) -> Result<bool> {
-    blocked_in(db, attempt, AccessCheck::DesktopPoll)
+pub(crate) fn poll_blocked_in(db: &Connection, bundles: &BundleSet, attempt: &str) -> Result<bool> {
+    blocked_in(db, bundles, attempt, AccessCheck::DesktopPoll)
 }
 
 #[derive(PartialEq)]
@@ -886,7 +1068,11 @@ pub(crate) enum PauseEvidence {
 
 // Only grant_row guarantees a saved reservation. Without one, building a
 // draft scope can inspect Git, even with PendingStart.
-pub(crate) fn pause_evidence(db: &Connection, attempt: &str) -> Result<PauseEvidence> {
+pub(crate) fn pause_evidence(
+    db: &Connection,
+    bundles: &BundleSet,
+    attempt: &str,
+) -> Result<PauseEvidence> {
     let Some((id, task, version, hash)) = grant_row(db, attempt, false)? else {
         return Ok(PauseEvidence::MissingBinding);
     };
@@ -900,6 +1086,19 @@ pub(crate) fn pause_evidence(db: &Connection, attempt: &str) -> Result<PauseEvid
     let Some(workspace) = crate::workspace::reservation::check_binding(db, attempt)? else {
         return Ok(PauseEvidence::MissingBinding);
     };
+    if terms::has_companion(db, &id)? {
+        if let Some(current) = attached(db, bundles, attempt, WorkspaceSource::PendingStart, true)?
+        {
+            return Ok(PauseEvidence::RequiresInspection {
+                access: current.binding().to_owned(),
+                workspace,
+            });
+        }
+        return Ok(PauseEvidence::InvalidScope {
+            scope: Scope::build(db, &task, version, false, WorkspaceSource::PendingStart)?.hash,
+            workspace,
+        });
+    }
     let scope = Scope::build(db, &task, version, false, WorkspaceSource::PendingStart)?;
     if scope.hash != hash || scope.unsupported().is_some() {
         return Ok(PauseEvidence::InvalidScope {
@@ -974,6 +1173,10 @@ pub(super) fn revoke_in(
     grant: &str,
     now: &str,
 ) -> Result<OperationResult> {
+    // The execution grant expires at review. A pending local decision outlives it.
+    if let Some(withdrawn) = LocalResult::withdraw(db, id, task, version, grant)? {
+        return Ok(withdrawn);
+    }
     let unstarted = if crate::delivery::target::materialize::activation::queued(db, task)? {
         revoke_held_grant(db, task, version, grant, now)?;
         true

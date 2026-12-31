@@ -281,6 +281,10 @@ pub(crate) struct TaskStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_reason: Option<ReviewReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_reason: Option<AccessReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub change_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<String>,
@@ -327,6 +331,36 @@ pub(crate) enum Next {
 pub(crate) enum ReviewReason {
     ReviewerExited,
     DeliveryFailed,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum AccessState {
+    Waiting,
+    Active,
+    Advancing,
+    Paused,
+    Blocked,
+    Deciding,
+    AcceptedLocally,
+    Declined,
+    Withdrawn,
+    Expired,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum AccessReason {
+    Withdrawn,
+    Permission,
+    Changed,
+    Review,
+    Checks,
+    Hold,
+    #[serde(other)]
+    Unconfirmed,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]

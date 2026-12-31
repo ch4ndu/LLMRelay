@@ -96,6 +96,7 @@ pub(crate) fn read_only_restart_decisions(
                     .map(|error| format!("{error:#}"));
             let continue_allowed = crate::workflow::ordinary_control_policy(
                 connection,
+                bundles,
                 &facts.task_id,
                 Some(&facts.attempt_id),
             )?

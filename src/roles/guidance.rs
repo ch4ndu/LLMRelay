@@ -456,8 +456,11 @@ impl RoleService {
                         [session_id],
                         |row| row.get(0),
                     )?;
-                    let Some(body) =
-                        crate::coordinator::current_manager_notice(&connection, &attempt)?
+                    let Some(body) = crate::coordinator::current_manager_notice(
+                        &connection,
+                        &self.store.compatibility_bundles,
+                        &attempt,
+                    )?
                     else {
                         return Ok(None);
                     };

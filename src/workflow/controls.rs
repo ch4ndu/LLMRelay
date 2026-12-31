@@ -204,12 +204,13 @@ pub(crate) fn pending_continue(
 /// coordinator gates again. A started writer uses the typed Resume action.
 pub(crate) fn task_pause_control_allowed(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt: &str,
     action: &str,
 ) -> Result<bool> {
     Ok(task_pause_control_matches(connection, attempt, action)?
         && (action == "pause_now"
-            || task_access::restart_allowed_in(connection, attempt, false)? == Some(true)))
+            || task_access::restart_allowed_in(connection, bundles, attempt, false)? == Some(true)))
 }
 
 pub(crate) fn task_pause_control_matches(
@@ -309,6 +310,7 @@ pub(super) fn prepared_single_agent_continue_allowed(
 
 pub(crate) fn ordinary_control_policy(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     task_id: &str,
     attempt_id: Option<&str>,
 ) -> Result<Vec<String>> {
@@ -431,7 +433,7 @@ pub(crate) fn ordinary_control_policy(
         if rework.is_none() && !manager_control_active {
             for action in ["pause_now", "continue"] {
                 if !controls.iter().any(|c| c == action)
-                    && task_pause_control_allowed(connection, attempt_id, action)?
+                    && task_pause_control_allowed(connection, bundles, attempt_id, action)?
                 {
                     controls.push(action.to_owned());
                 }

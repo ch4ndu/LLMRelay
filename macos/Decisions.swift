@@ -284,6 +284,7 @@ struct DecisionContext {
         }
         return phase == "awaiting_human_review" && !actions.contains { $0["kind"] == "migrate_attempt" }
     }
+    var decidingLocally: Bool { live && task["task_access"]["status"]["state"] == "deciding" }
     var showsResultDecision: Bool {
         if page == .inbox && queueFocus != nil { return false }
         guard live else { return false }
@@ -586,7 +587,7 @@ struct DecisionContext {
     }
     var acceptedResult: Bool {
         let mode = task["workflow"].isNull ? J.string("isolated_worktree") : task["workflow"]["workspace_mode"]
-        guard task["lifecycle"] == "done", attempt["status"] == "done", attempt["human_acceptance_at"].filled,
+        guard task["lifecycle"] == "done", attempt["status"] == "done", attempt["human_acceptance_at"].filled || task.acceptedByService,
               mode == task["workspace_mode"], mode == "main_checkout" || mode == "isolated_worktree",
               exactSnapshot, attempt["accepted_snapshot_id"] == snapshot["id"] else { return false }
         if single {
@@ -733,9 +734,9 @@ struct DecisionContext {
                 feedbackFor reviewTarget: ChangeTarget? = nil,
                 success: (() -> Void)? = nil) {
         let access = task["task_access"]
-        let accessControl = access["state"].oneOf("active", "blocked") && access["grant_id"].present &&
+        let accessControl = access.revocableGrant.present &&
             ((request["kind"] == "control" && request["action"] == "pause_now" && allows("pause_now")) ||
-             (request["kind"] == "revoke_task_access" && request["grant_id"] == access["grant_id"]))
+             (request["kind"] == "revoke_task_access" && request["grant_id"] == access.revocableGrant))
         let permitted = page == .decisions || (page == .sessions && request["kind"] == "guidance") ||
             (page == .inbox && queueFocus == nil &&
                 (accessControl || request["kind"].oneOf("human_review", "accept_result", "request_rework", "add_task_comment")))
@@ -796,10 +797,17 @@ struct DecisionContext {
     }
 
     func revokeTaskAccess() {
+        let access = task["task_access"]
+        let command = task.taskCommand("revoke_task_access", ["grant_id": access.revocableGrant])
+        if access.pendingLocalDecision && !access["state"].oneOf("active", "blocked") {
+            submit("Withdraw local acceptance", command,
+                   "Stop Argus Prime from accepting this result. The result stays on this Mac and waits for your review.")
+            return
+        }
         let effect = beforeStart
-            ? "Revoke full access, remove this task from the queue and return it to Drafts."
+            ? "Revoke this task’s permission, remove this task from the queue and return it to Drafts."
             : "Stop automatic approvals and ask running agents to pause. Changes already made stay in the workspace."
-        submit("Revoke access", task.taskCommand("revoke_task_access", ["grant_id": task["task_access"]["grant_id"]]), effect)
+        submit("Revoke access", command, effect)
     }
 }
 
@@ -956,7 +964,7 @@ struct DecisionsView: View {
                         } else if attempt["phase"] == "planning" && task["workflow"]["family"] != "single_agent" && task["lifecycle"] == "in_progress" {
                             StudioBadge(task.targetPlanLabel(notice, waiting: true))
                         } else {
-                            StudioBadge(attempt["progression"].acceptanceLabel ?? status)
+                            StudioBadge(task.serviceAcceptanceLabel ?? attempt["progression"].acceptanceLabel ?? status)
                         }
                     }
                     Text(verbatim: task.id).font(.caption.monospaced()).foregroundColor(studio.muted)
@@ -1184,14 +1192,15 @@ private struct TaskDecisions: View {
         if let end = context.state.taskEnd(for: task), end.hasIntent {
             status = end.phase.label
         } else if context.terminal {
-            status = attempt["progression"].acceptanceLabel ?? (task["archived"].flag ? "Archived" : task["lifecycle"].words.capitalized)
+            status = task.serviceAcceptanceLabel ?? attempt["progression"].acceptanceLabel ?? (task["archived"].flag ? "Archived" : task["lifecycle"].words.capitalized)
         } else if context.main && !context.reviewingResult { status = "Original folder · Legacy" }
         else if task["lifecycle"] == "backlog" { status = "Draft" }
         else if context.queuedWriterTest { status = "Agent check" }
         else if task["lifecycle"] == "ready" { status = "Queued" }
         else if checksFirst { status = "Selected checks" }
+        else if context.decidingLocally { status = "Checking the result for local acceptance" }
         else if context.reviewingResult { status = "Ready for your review" }
-        else if task["task_access"]["state"] == "blocked" { status = "Full access needs attention" }
+        else if task["task_access"]["state"] == "blocked" { status = task["task_access"].accessTitle + " needs attention" }
         else if let step = task.automaticTaskStep { status = step }
         else if !context.single && context.phase == "planning" { status = task.targetPlanLabel(context.state.targetNotice(for: task), waiting: true) }
         else if context.phase == "awaiting_plan_approval" { status = task.targetPlanLabel(context.state.targetNotice(for: task)) }
@@ -1241,6 +1250,9 @@ private struct TaskDecisions: View {
                     facts("Task \(task.id) · version \(context.version.digits)\nRun \(attempt.id.isEmpty ? "not started" : attempt.id) · \(attempt["status"].words)")
                     if attempt["parent_attempt_id"].filled { facts("Rework of \(attempt["parent_attempt_id"].text)") }
                     if attempt["human_acceptance_at"].filled { facts("Accepted \(attempt["human_acceptance_at"].localTime)") }
+                    if let label = task.serviceAcceptanceLabel {
+                        facts(label + " " + task["task_access"]["status"]["decided_at"].localTime + ". Not published or merged by this decision.")
+                    }
                 }
             }
             if context.model.pending != nil {
@@ -1830,7 +1842,7 @@ struct InboxReviewBar: View {
                         if !active.isNull {
                             Text(verbatim: "Start requested · " + active["reason"].text)
                         } else if context.task["lifecycle"] == "ready" {
-                            Text(context.project["queue_paused"].flag && context.task["task_access"]["state"] != "active"
+                            Text(context.project["queue_paused"].flag && !context.task["task_access"].startsInManual
                                  ? "Queued. This project uses manual starts."
                                  : "Queued. Eligible tasks can start automatically.")
                         } else {
@@ -1861,7 +1873,7 @@ struct InboxReviewBar: View {
     private var nextStep: String {
         if context.main { return retiredCheckoutNotice }
         if context.task["task_access"]["state"] == "blocked" { return "Revoke access in Overview and review the task." }
-        if let step = context.task.automaticTaskStep { return step + " under this task’s full access." }
+        if let step = context.task.automaticTaskStep { return step + ". " + context.task["task_access"].accessTitle + " covers this step." }
         switch context.phase {
         case "planning" where !context.single: return context.task.targetPlanLabel(context.state.targetNotice(for: context.task), waiting: true)
         case "awaiting_plan_approval": return context.task.targetPlanLabel(context.state.targetNotice(for: context.task)) + ". File changes need separate permission."
@@ -1870,7 +1882,7 @@ struct InboxReviewBar: View {
             let complete = context.single ? context.singleChecksComplete && !context.run["selected_check_ids"].items.isEmpty
                 : context.requiredChecksComplete
             if complete { return "Checks passed. No action needed." }
-            if context.task["task_access"]["state"] == "active" {
+            if context.task["task_access"].coversChecks {
                 if context.task["attention"] == "needs_input" || context.decision["reason_code"] == "workflow.check_failure" {
                     return "Checks need your attention. Review the run evidence before continuing."
                 }
@@ -2839,7 +2851,7 @@ extension DecisionContext {
         else { return [] }
         let progression = attempt["progression"]
         var labels = [String]()
-        if acceptedResult { labels.append(progression.acceptanceLabel ?? "Accepted locally") }
+        if acceptedResult { labels.append(task.serviceAcceptanceLabel ?? progression.acceptanceLabel ?? "Accepted locally") }
         if single {
             guard boundResult else { return labels }
             if run["selected_check_ids"] == [] {
@@ -3401,8 +3413,9 @@ struct SingleCheckPresentation {
     let status: String
     let allowTitle: String?
     let allowForRun: Bool
+    let explanation: String?
 
-    init(_ check: J, passed: Bool) {
+    init(_ check: J, passed: Bool, accessState: J = .null) {
         let state = check["latest_run_status"]
         let refused = state == "not_started"
         let failed = state == "finished" && check["latest_run_passed"] == false
@@ -3418,7 +3431,10 @@ struct SingleCheckPresentation {
         let ready = !passed && (!state.filled || failed || (refused && check["latest_run_id"].filled))
             && (check["authorization"] != "authorized" || failed)
         allowTitle = ready ? (failed ? "Allow one more check" : "Allow one check") : nil
-        allowForRun = ready && !failed && !refused
+        let withdrawn = accessState == "withdrawn"
+        allowForRun = ready && !failed && !refused && !withdrawn
+        explanation = ready && withdrawn
+            ? "This task’s permission was withdrawn. Allow each check separately when it’s waiting for you." : nil
     }
 }
 
@@ -3446,8 +3462,8 @@ private struct SingleChecks: View {
                 Text("A check did not start. Only a new one-time permission can start it.")
             } else if context.project.checksHeld {
                 Text("Approved checks will wait until you release the hold.")
-            } else if context.task["task_access"]["state"] == "active" {
-                Text("The selected checks can run automatically under this task’s full access.")
+            } else if context.task["task_access"].coversChecks {
+                Text("This task’s permission lets the selected checks run automatically.")
             } else {
                 Text("Each selected check must pass on this result. Another run after a failure needs new permission.")
             }
@@ -3483,7 +3499,8 @@ private struct SingleChecks: View {
     @ViewBuilder private func selected(_ check: J) -> some View {
         let passed = context.singlePass(check)
         let state = check["latest_run_status"]
-        let presentation = SingleCheckPresentation(check, passed: passed)
+        let presentation = SingleCheckPresentation(check, passed: passed,
+            accessState: context.currentRun ? context.task["task_access"]["status"]["state"] : .null)
         prose(check["check_key"].text).font(.headline)
         StudioBadge(presentation.status, passed ? .success : .neutral)
         if !context.main && state == "not_started" && check["authorization"] != "authorized" {
@@ -3501,6 +3518,7 @@ private struct SingleChecks: View {
             if let title = presentation.allowTitle, context.boundResult, context.phase == "awaiting_checks",
                context.runActionAvailable("authorize_check"), check["check_id"].filled,
                check["exact_command_hash"].digest, check["scope_hash"].digest {
+                if !context.main, let explanation = presentation.explanation { Text(explanation) }
                 HStack {
                     if !context.main {
                         Button(title) {

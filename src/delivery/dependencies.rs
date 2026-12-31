@@ -47,16 +47,17 @@ pub(super) fn current_owner(db: &Connection, task: &str, attempt: &str) -> Resul
 }
 
 pub(crate) fn required(db: &Connection, task: &str) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM task_dependencies d JOIN attempts a
+    let accepted = crate::workflow::task_access::accepted_result(db)?.accepted;
+    Ok(db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM task_dependencies d JOIN attempts a
         ON a.task_id=d.depends_on_task_id JOIN snapshots s ON s.id=a.accepted_snapshot_id
-        WHERE d.task_id=?1 AND a.human_acceptance_at IS NOT NULL AND (
+        WHERE d.task_id=?1 AND {accepted} AND (
             EXISTS(SELECT 1 FROM task_branch_owners WHERE attempt_id=a.id)
             OR EXISTS(SELECT 1 FROM local_review_rounds WHERE attempt_id=a.id)
             OR EXISTS(SELECT 1 FROM delivery_workspaces g WHERE g.workspace_id=s.workspace_id)
             OR EXISTS(SELECT 1 FROM task_workspace_plans p WHERE p.task_id=a.task_id AND p.reserved_base IS NOT NULL)
             OR EXISTS(SELECT 1 FROM operation_receipts r WHERE r.operation_kind IN
                 ('pull_request_v5','taskdeck_delivery_v5','taskdeck_delivery_pending')
-                AND json_extract(r.result_json,'$.target.snapshot_id')=s.id)))",[task],|r|r.get(0))?)
+                AND json_extract(r.result_json,'$.target.snapshot_id')=s.id)))"),[task],|r|r.get(0))?)
 }
 
 pub(super) fn blob(repo: &RepositoryInfo, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
@@ -141,7 +142,8 @@ pub(super) fn current_merge(db: &Connection, record: &journal::Record) -> Result
 }
 
 pub(super) fn merged(db: &Connection, snapshot: &str) -> Result<Option<journal::Record>> {
-    let raw:Option<String>=db.query_row("SELECT r.result_json FROM operation_receipts r
+    let accepted = crate::workflow::task_access::accepted_result(db)?.accepted;
+    let raw:Option<String>=db.query_row(&format!("SELECT r.result_json FROM operation_receipts r
         JOIN tasks t ON t.id=r.actor_key JOIN attempts a ON a.task_id=t.id
         JOIN snapshots s ON s.id=a.accepted_snapshot_id AND s.attempt_id=a.id
         JOIN claims c ON c.attempt_id=a.id AND c.task_id=t.id AND c.state='complete'
@@ -152,12 +154,12 @@ pub(super) fn merged(db: &Connection, snapshot: &str) -> Result<Option<journal::
         AND t.lifecycle='done' AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
         AND NOT EXISTS(SELECT 1 FROM pending_publications WHERE task_id=t.id)
         AND NOT EXISTS(SELECT 1 FROM attempts newer WHERE newer.task_id=t.id AND newer.rowid>a.rowid)
-        AND a.human_acceptance_at IS NOT NULL AND s.manifest_hash=a.candidate_hash
+        AND {accepted} AND s.manifest_hash=a.candidate_hash
         AND json_extract(r.result_json,'$.state')='merged' AND json_extract(r.result_json,'$.id')=r.operation_id
         AND json_extract(r.result_json,'$.target.snapshot_id')=s.id AND json_extract(r.result_json,'$.target.attempt_id')=a.id
         AND json_extract(r.result_json,'$.target.task_id')=t.id AND json_extract(r.result_json,'$.target.project_id')=p.id
         AND json_extract(r.result_json,'$.target.candidate_hash')=a.candidate_hash
-        AND json_extract(r.result_json,'$.head')=s.candidate_head AND json_extract(r.result_json,'$.base')=a.base_revision",
+        AND json_extract(r.result_json,'$.head')=s.candidate_head AND json_extract(r.result_json,'$.base')=a.base_revision"),
         [snapshot],|r|r.get(0)).optional()?;
     let Some(raw) = raw else { return Ok(None) };
     let r: journal::Record = serde_json::from_str(&raw)?;

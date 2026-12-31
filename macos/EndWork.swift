@@ -100,11 +100,14 @@ struct TaskEnd {
             return active.isNull || (link["started"].flag && active["id"].present)
         }) else { return nil }
         // Bind the review to consequential scope. Live output can advance the service revision.
-        return [project["id"], project["display_name"], project["repository_identity"], project["repository_path"],
+        var pins: [J] = [project["id"], project["display_name"], project["repository_identity"], project["repository_path"],
                 task["id"], task["version"], task["title"], task["lifecycle"], attempt["id"], task["workspace_mode"],
                 workflow["family"], task["task_access"]["state"], task["task_access"]["grant_id"],
                 row["phase"], row["review_key"], row["attempt_id"], row["workspace_count"], row["original"],
                 row["choice"], row["end_id"], .array(dependents.sorted { $0["task_id"].text < $1["task_id"].text })]
+        let access = task["task_access"]
+        if access.pendingLocalDecision { pins.append(access["pending_decision"]["grant_id"]) }
+        return pins
     }
 
     func details(task: J, project: J, state: J) -> String {
@@ -131,7 +134,10 @@ struct TaskEnd {
         }
         if task["lifecycle"] == "ready" { lines.append("This task will leave the queue.") }
         if task["task_access"]["state"].oneOf("active", "blocked") {
-            lines.append("Full access ends with this task. A new draft needs its own authorization.")
+            lines.append(task["task_access"].accessTitle + " ends with this task. A new draft needs its own authorization.")
+        }
+        if task["task_access"].pendingLocalDecision {
+            lines.append("Ending this task also withdraws its pending local acceptance.")
         }
         lines.append("Argus Prime will stop work on this task and verify that its processes have exited. Local history and any published branch or pull request will stay in place.")
         if row["original"].flag { lines.append("Original folder edits stay in place, including uncommitted changes.") }
@@ -220,7 +226,8 @@ extension DesktopRequest {
                 return state.endBlocksWork(state.row("tasks", session["task_id"].text))
             }
         }
-        guard action.oneOf("start_task", "make_ready", "authorize_task_access", "approve_workspace_setup", "resume_review_commit", "verify_main_checkout",
+        guard action.oneOf("start_task", "make_ready", "authorize_task_access", "set_task_access_choices",
+                           "authorize_task_access_choices", "approve_workspace_setup", "resume_review_commit", "verify_main_checkout",
                            "set_task_workflow", "set_role_settings", "activate_task_profile", "update_task",
                            "add_dependency", "remove_dependency", "redirect_dependency",
                            "delete_draft_task", "control", "apply_transition", "switch_role_request", "check_run",
@@ -518,7 +525,7 @@ struct EndedDependency: View {
         } else if !state.startRequest(for: task.id).isNull {
             Text("Withdraw Start before changing this dependency.")
         } else if task["task_access"]["state"].oneOf("active", "blocked") {
-            Text("Review and revoke Full access on the task’s Overview before changing this dependency.")
+            Text("Review and revoke this task’s permission in its Overview before changing this dependency.")
         } else if task["workflow"]["checkout_authorized"].flag {
             Text("Review the saved workspace and access before changing this dependency.")
         } else if state.canChangeDependency(task, after: end) {

@@ -30867,7 +30867,7 @@ fn g14_failed_setup_manager_signal_persists_exact_identity_recovery() {
         .as_str()
         .unwrap()
         .contains("not attached to this service boot"));
-    let (setup_rows, _, _, _, _) = agentpane::trip::state_rows(&fixture.connection()).unwrap();
+    let (setup_rows, _, _, _, _) = agentpane::trip::state_rows(&fixture.store).unwrap();
     let retry_projection = setup_rows
         .into_iter()
         .find(|row| row["setup_operation_id"].as_str() == Some(setup.as_str()))
@@ -32081,7 +32081,7 @@ fn assert_codex_setup_turns_stop_once(unbalanced_report_tools: bool) {
            '9999-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
         params![context.session_id, context.role_generation_id],
     );
-    let (setup_rows, _, _, _, _) = agentpane::trip::state_rows(&fixture.connection()).unwrap();
+    let (setup_rows, _, _, _, _) = agentpane::trip::state_rows(&fixture.store).unwrap();
     let projected_session = setup_rows
         .into_iter()
         .find(|row| row["setup_operation_id"].as_str() == Some(setup.as_str()))
@@ -32192,7 +32192,7 @@ fn assert_codex_setup_turns_stop_once(unbalanced_report_tools: bool) {
         "SELECT resume_count FROM sessions WHERE id=(SELECT id FROM sessions LIMIT 1)",
         1,
     );
-    let (setup_rows, _, _, _, _) = agentpane::trip::state_rows(&fixture.connection()).unwrap();
+    let (setup_rows, _, _, _, _) = agentpane::trip::state_rows(&fixture.store).unwrap();
     let setup_row = setup_rows
         .into_iter()
         .find(|row| row["setup_operation_id"].as_str() == Some(setup.as_str()))
@@ -49422,33 +49422,201 @@ fn single_agent_reader_initial_resume_policy_and_reviewer_credentials_are_separa
 
 #[test]
 fn task_access_single_agent_stops_at_a_checked_result() -> anyhow::Result<()> {
-    exercise_task_access_single_agent_check(false)
+    exercise_task_access_single_agent_check(SingleCheckCase::Passes)
 }
 
 #[test]
 fn task_access_cannot_retry_a_refused_single_agent_check() -> anyhow::Result<()> {
-    exercise_task_access_single_agent_check(true)
+    exercise_task_access_single_agent_check(SingleCheckCase::Refused)
 }
 
-fn exercise_task_access_single_agent_check(refuse: bool) -> anyhow::Result<()> {
-    let (fixture, repository) = task_access_fixture("task-access-checked");
-    let setup = admitted_single_agent_project_with(
-        &fixture,
-        &repository,
-        serde_json::json!([{
-            "check_key":"says-done","command_kind":"exact_shell",
-            "shell_command":"grep -q DONE result.txt","cwd":".","timeout_seconds":30,
-            "original_text":"result.txt says DONE"
-        }]),
+#[test]
+fn task_access_withdrawn_single_agent_wait_needs_a_fresh_allow_once() -> anyhow::Result<()> {
+    exercise_task_access_single_agent_check(SingleCheckCase::WithdrawnWhileWaiting)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SingleCheckCase {
+    Passes,
+    Refused,
+    WithdrawnWhileWaiting,
+}
+
+fn exercise_withdrawn_single_agent_wait(
+    fixture: &Fixture,
+    app: &Application,
+    task: &str,
+    check: &str,
+) -> anyhow::Result<()> {
+    let choices = agentpane::domain::TaskAccessChoices {
+        start: agentpane::domain::TaskAccessStart::WhenEligible,
+        ..Default::default()
+    };
+    let consent = task_choices_command(app, fixture, task, "one-grant", choices)?;
+    let saved = workflow::state(&fixture.store)?;
+    let saved = saved.tasks.iter().find(|row| row.id == task).unwrap();
+    let next = &saved.task_access["consent"]["terms"]["next_decision"];
+    assert_eq!(next["owner"], "person");
+    let decision = next["decision"].as_str().unwrap();
+    assert!(decision.contains("Approve any required check"));
+    assert!(decision.contains("review the result"));
+    app.execute_human_command(&consent)?;
+
+    let (context, _) = running_single_agent(fixture, task);
+    single_agent_session_start(fixture, &context);
+    finish_single_agent_writer(fixture, app, &context, "result.txt", "DONE\n");
+    tick_until(fixture, app, "held");
+    let displayed = single_agent_run(fixture, task).checks.remove(0);
+    assert_eq!(displayed.authorization, "missing");
+    app.execute_human_command(&HumanCommand::RevokeTaskAccess {
+        operation_id: "withdraw".into(),
+        expected_version: fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
+        task_id: task.into(),
+        grant_id: "one-grant".into(),
+    })?;
+    fixture.assert_scalar("SELECT state FROM task_access_grants", "revoked".to_owned());
+    fixture.assert_scalar(
+        &format!(
+            "SELECT status FROM attempts WHERE id='{}'",
+            context.attempt_id
+        ),
+        "needs_input".to_owned(),
     );
-    let check: String = fixture.scalar("SELECT id FROM execution_verification_checks");
+    fixture.assert_scalar(
+        &format!(
+            "SELECT count(*) FROM controls WHERE attempt_id='{}'",
+            context.attempt_id
+        ),
+        0_i64,
+    );
+
+    let allow = |operation: &str, row: &agentpane::domain::SingleAgentCheckDto, lifetime: &str| {
+        workflow_command(
+            fixture,
+            serde_json::json!({
+                "kind":"authorize_check","operation_id":operation,"task_id":task,
+                "attempt_id":context.attempt_id,"check_id":row.check_id,
+                "exact_command_hash":row.exact_command_hash,"scope_hash":row.scope_hash,
+                "decision":"authorized","lifetime":lifetime
+            }),
+        )
+    };
+    let assert_refused = |operation: &str, position: usize, lifetime: &str| {
+        let row = single_agent_run(fixture, task).checks.remove(position);
+        let refused = allow(operation, &row, lifetime).unwrap_err();
+        assert!(
+            refused.to_string().contains("Allow each check once"),
+            "{refused:#}"
+        );
+    };
+    let stale = allow("allow-stale", &displayed, "once").unwrap_err();
+    assert!(
+        stale.to_string().contains("changed since you reviewed"),
+        "{stale:#}"
+    );
+    // A saved row without a person's command never authorizes the check.
+    fixture.execute(
+        "INSERT INTO workflow_check_authorizations(id,attempt_id,check_id,selected_revision,
+           exact_command_hash,scope_hash,decision,lifetime,created_at)
+         SELECT 'synthetic',attempt_id,?2,selected_check_revision,?3,?4,'authorized','once','now'
+         FROM workflow_result_bindings WHERE attempt_id=?1",
+        params![
+            context.attempt_id,
+            check,
+            displayed.exact_command_hash,
+            displayed.scope_hash
+        ],
+    );
+    let run_check = |id: &str| app.checks.run_single_agent_check(&context.attempt_id, id);
+    assert!(run_check(check).is_err());
+    fixture.assert_scalar("SELECT count(*) FROM check_runs", 0_i64);
+    assert_refused("allow-for-run", 0, "run");
+    assert_refused("allow-other-check", 1, "once");
+
+    let current = single_agent_run(fixture, task).checks.remove(0);
+    assert_eq!(current.authorization, "missing");
+    assert_ne!(current.scope_hash, displayed.scope_hash);
+    let allowed = allow("allow-current", &current, "once")?;
+    assert_eq!(allowed.detail["hold_released"], true);
+    assert_refused("allow-twice", 0, "once");
+    assert_refused("allow-run-after-once", 0, "run");
+    assert_eq!(
+        single_agent_run(fixture, task).checks[0].authorization,
+        "authorized"
+    );
+    let finished = tick_until(fixture, app, "single_agent_check_finished");
+    assert_eq!(finished["result"]["passed"], true, "{finished}");
+    assert!(allow("allow-again", &current, "once").is_err());
+    assert!(run_check(check).is_err());
+
+    // The next check waits after the withdrawal and needs its own decision.
+    tick_until(fixture, app, "held");
+    let second = single_agent_run(fixture, task).checks.remove(1);
+    assert_eq!(second.authorization, "missing");
+    assert!(run_check(&second.check_id).is_err());
+    fixture.assert_scalar("SELECT count(*) FROM check_runs", 1_i64);
+    assert_refused("allow-second-for-run", 1, "run");
+    let allowed = allow("allow-second", &second, "once")?;
+    assert_eq!(allowed.detail["hold_released"], true);
+    let finished = tick_until(fixture, app, "single_agent_check_finished");
+    assert_eq!(finished["result"]["passed"], true, "{finished}");
+    assert!(run_check(&second.check_id).is_err());
+    tick_until(fixture, app, "single_agent_checks_passed");
+    let result = single_agent_run(fixture, task);
+    assert!(result
+        .checks
+        .iter()
+        .all(|row| row.latest_run_passed == Some(true)));
+    assert!(result
+        .available_actions
+        .iter()
+        .any(|action| action == "accept_result"));
+    fixture.assert_scalar("SELECT count(*) FROM check_runs", 2_i64);
+    fixture.assert_scalar(
+        "SELECT count(*) FROM workflow_check_authorizations WHERE consumed_at IS NOT NULL",
+        2_i64,
+    );
+    // The two decisions and the synthetic row. Refused commands record none.
+    fixture.assert_scalar("SELECT count(*) FROM workflow_check_authorizations", 3_i64);
+    fixture.assert_scalar("SELECT count(*) FROM workflow_result_acceptances", 0_i64);
+    Ok(())
+}
+
+fn exercise_task_access_single_agent_check(case: SingleCheckCase) -> anyhow::Result<()> {
+    let refuse = case == SingleCheckCase::Refused;
+    let (fixture, repository) = task_access_fixture("task-access-checked");
+    let withdraws = case == SingleCheckCase::WithdrawnWhileWaiting;
+    let mut checks = vec![serde_json::json!({
+        "check_key":"says-done","command_kind":"exact_shell",
+        "shell_command":"grep -q DONE result.txt","cwd":".","timeout_seconds":30,
+        "original_text":"result.txt says DONE"
+    })];
+    if withdraws {
+        checks.push(serde_json::json!({
+            "check_key":"size","command_kind":"exact_shell",
+            "shell_command":"test -s result.txt","cwd":".","timeout_seconds":30,
+            "original_text":"result.txt has contents"
+        }));
+    }
+    let setup = admitted_single_agent_project_with(&fixture, &repository, checks.into());
+    let check: String =
+        fixture.scalar("SELECT id FROM execution_verification_checks WHERE check_key='says-done'");
+    let mut check_ids = vec![check.clone()];
+    if withdraws {
+        check_ids.push(
+            fixture.scalar("SELECT id FROM execution_verification_checks WHERE check_key='size'"),
+        );
+    }
     let task = workflow_command(&fixture, serde_json::json!({
         "kind":"create_task","operation_id":"checked","project_id":setup.project_id,
         "title":"Say done","description":"Write DONE","acceptance_criteria":["The fixture says done"],
         "priority":0, "selection":{"family":"single_agent","execution_config_revision_id":setup.config_id,
-            "profile_revision_id":setup.profile_revision_id,"check_ids":[check]}
+            "profile_revision_id":setup.profile_revision_id,"check_ids":check_ids}
     }))?.entity_id;
     let app = single_agent_application(&fixture);
+    if withdraws {
+        return exercise_withdrawn_single_agent_wait(&fixture, &app, &task, &check);
+    }
     let preview = workflow::state(&fixture.store)?
         .tasks
         .into_iter()
@@ -57986,7 +58154,10 @@ const STATE_PROJECTED_TABLES: [&str; 122] = [
 ];
 
 // No per-row cursor trigger. Some commands explicitly advance the revision instead.
-const STATE_UNPROJECTED_TABLES: [&str; 31] = [
+const STATE_UNPROJECTED_TABLES: [&str; 33] = [
+    // Choice saves advance the cursor through the owning project or task version.
+    "project_task_access_defaults",
+    "task_access_choices",
     "chat_members",
     "chat_output",
     "check_processes",
@@ -58101,6 +58272,121 @@ fn committed_state_revision(connection: &Connection) -> i64 {
         .unwrap()
 }
 
+// Direct SQL proves the table guards and cursor only. Service admission has its own tests.
+fn assert_task_permission_cursors(connection: &Connection) {
+    const RECORDS: &str = "SELECT json_array(
+        (SELECT json_group_array(json_array(grant_id,terms_version,choices_json,request_hash,restore_id))
+           FROM task_access_terms),
+        (SELECT json_group_array(json_array(grant_id,task_id,reserved_attempt,task_version,disposition,
+                  snapshot_id,candidate_hash,evidence_hash)) FROM task_local_acceptance),
+        (SELECT json_group_array(json_array(operation_id,grant_id,task_id,attempt_id,snapshot_id,
+                  candidate_hash,evidence_hash,actor_kind,reviewed_version,accepted_version,created_at))
+           FROM task_local_acceptance_receipts))";
+    const UNAVAILABLE: &str = "The local decision is no longer available.";
+    const IMMUTABLE: &str = "The local decision is immutable.";
+
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .unwrap();
+    let original = committed_state_revision(connection);
+    let tx = connection.unchecked_transaction().unwrap();
+    tx.execute_batch(
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+           VALUES('p','p','/tmp/task-permission-cursor','task-permission-cursor','base','now','now');
+         INSERT INTO tasks(id,project_id,title,lifecycle,version,created_at,updated_at)
+           VALUES('t','p','t','in_progress',2,'now','now');
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,
+             accepted_snapshot_id,candidate_hash,created_at,updated_at)
+           VALUES('a','t','context','awaiting_human_review','base',1,'running','s','candidate','now','now');
+         INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,
+             candidate_head,created_at)
+           VALUES('s','a','accepted','base','candidate','{}',1,'head','now');
+         INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,attempt_id,folder,scope_hash,state,created_at)
+           VALUES('g','t',1,'a','a','/tmp/task-permission-cursor','scope','active','now');",
+    )
+    .unwrap();
+    let advance = |statement: &str, steps: i64| {
+        let before = committed_state_revision(&tx);
+        assert_eq!(tx.execute(statement, []).unwrap(), 1, "{statement}");
+        let after = committed_state_revision(&tx);
+        assert_eq!(after, before + steps, "{statement}");
+    };
+    let refuse = |statement: &str, reason: &str| {
+        let records = || {
+            tx.query_row(RECORDS, [], |row| row.get::<_, String>(0))
+                .unwrap()
+        };
+        let before = (committed_state_revision(&tx), records());
+        let refused = tx.execute(statement, []).unwrap_err().to_string();
+        assert_eq!(refused, reason, "{statement}");
+        assert_eq!(
+            (committed_state_revision(&tx), records()),
+            before,
+            "{statement}"
+        );
+    };
+
+    let terms = "INSERT INTO task_access_terms(grant_id,terms_version,choices_json,request_hash)
+        VALUES('g',3,'{}',printf('%064d',0))";
+    advance(terms, 1);
+    refuse(terms, "Task permissions are already recorded.");
+    refuse(
+        "UPDATE task_access_terms SET choices_json='[]'",
+        "Task permissions are immutable.",
+    );
+
+    let reserve = "INSERT INTO task_local_acceptance(grant_id,task_id,reserved_attempt,task_version,disposition)
+        VALUES('g','t','a',2,'reserved')";
+    let retire = "UPDATE task_local_acceptance SET disposition='retired'";
+    advance(reserve, 1);
+    refuse(reserve, "The local decision is already recorded.");
+    for identity in ["grant_id", "task_id", "reserved_attempt"] {
+        refuse(
+            &format!("UPDATE task_local_acceptance SET {identity}='other'"),
+            UNAVAILABLE,
+        );
+    }
+    advance(retire, 1);
+    refuse(retire, UNAVAILABLE);
+    advance("DELETE FROM task_local_acceptance", 1);
+    advance("DELETE FROM task_access_terms", 1);
+
+    advance(terms, 1);
+    advance(reserve, 1);
+    // The task and the reservation that follows its version each advance the cursor.
+    advance("UPDATE tasks SET version=3", 2);
+    advance(
+        "UPDATE task_local_acceptance SET disposition='pending',task_version=4,
+             snapshot_id='s',candidate_hash='candidate',evidence_hash=printf('%064d',0)",
+        1,
+    );
+    let receipt = |evidence: &str| {
+        format!(
+            "INSERT INTO task_local_acceptance_receipts(operation_id,grant_id,task_id,attempt_id,snapshot_id,
+                 candidate_hash,evidence_hash,actor_kind,reviewed_version,accepted_version,created_at)
+             VALUES('operation','g','t','a','s','candidate',{evidence},'service',4,5,'now')"
+        )
+    };
+    let matching = receipt("printf('%064d',0)");
+    refuse(&matching, UNAVAILABLE);
+    // The review handoff also expires the execution grant.
+    advance(
+        "UPDATE tasks SET lifecycle='awaiting_review',attention='needs_human_review',version=4",
+        2,
+    );
+    refuse(&receipt("printf('%064d',1)"), UNAVAILABLE);
+    advance(&matching, 1);
+    refuse(&matching, UNAVAILABLE);
+    refuse(
+        "UPDATE task_local_acceptance_receipts SET created_at='later'",
+        IMMUTABLE,
+    );
+    refuse("DELETE FROM task_local_acceptance_receipts", IMMUTABLE);
+
+    tx.rollback().unwrap();
+    assert_eq!(committed_state_revision(connection), original);
+}
+
 #[test]
 fn state_revision_triggers_cover_exactly_the_projection_tables() {
     let fixture = Fixture::fresh("state-revision-coverage");
@@ -58124,6 +58410,15 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
         .chain(["recipe_schedule_stop_targets", "project_ledger"].iter())
         // The Chat draft contract checks the permitted writes to these retained records.
         .chain(["chat_plan_versions", "chat_plan_links"].iter())
+        // Their guards need related legal rows, checked by assert_task_permission_cursors.
+        .chain(
+            [
+                "task_access_terms",
+                "task_local_acceptance",
+                "task_local_acceptance_receipts",
+            ]
+            .iter(),
+        )
         .map(|table| table.to_string())
         .collect::<Vec<_>>();
     classified.sort();
@@ -58131,6 +58426,7 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
         tables, classified,
         "every table must be classified for the state cursor"
     );
+    assert_task_permission_cursors(&connection);
 
     let before = committed_state_revision(&connection);
     let insert_inherited = "INSERT INTO target_inherited_reviews(id) VALUES('sealed-review')";
@@ -80120,6 +80416,46 @@ fn task_access_command(fixture: &Fixture, task_id: &str, operation_id: &str) -> 
     }
 }
 
+fn task_choices_command(
+    app: &Application,
+    fixture: &Fixture,
+    task_id: &str,
+    operation_id: &str,
+    choices: agentpane::domain::TaskAccessChoices,
+) -> anyhow::Result<HumanCommand> {
+    app.execute_human_command(&HumanCommand::SetTaskAccessChoices {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        task_id: task_id.into(),
+        expected_version: fixture
+            .scalar(&format!("SELECT version FROM tasks WHERE id='{task_id}'")),
+        choices,
+    })?;
+    let task = workflow::state(&fixture.store)?
+        .tasks
+        .into_iter()
+        .find(|task| task.id == task_id)
+        .unwrap();
+    let consent = &task.task_access["consent"];
+    assert_eq!(consent["state"], "available", "{consent}");
+    assert_eq!(consent["choices"], serde_json::to_value(choices)?);
+    assert_eq!(
+        consent["workspace"]["folder"].as_str(),
+        task.task_access["folder"].as_str()
+    );
+    assert_ne!(consent["scope_hash"], task.task_access["scope_hash"]);
+    Ok(HumanCommand::AuthorizeTaskAccessChoices {
+        operation_id: operation_id.into(),
+        task_id: task.id,
+        expected_version: task.version,
+        scope_hash: consent["scope_hash"].as_str().unwrap().into(),
+        starting_commit: consent["workspace"]["starting_commit"]
+            .as_str()
+            .unwrap()
+            .into(),
+        choices,
+    })
+}
+
 #[test]
 fn run_controls_allow_offline_export_before_first_writable_open() -> anyhow::Result<()> {
     let (fixture, repository) = task_access_fixture("run-controls-export");
@@ -80929,8 +81265,61 @@ fn ideas_single_conversion_requires_exact_choices_and_an_explicit_start() -> any
     let state = workflow::state(&fixture.store)?;
     assert_eq!(state.ideas[0].acceptance_criteria, ["Review the change"]);
     assert!(workflow_command(&fixture, convert(2)).is_err());
+    let save_defaults = |permissions: serde_json::Value| {
+        let project = workflow::state(&fixture.store)?
+            .projects
+            .into_iter()
+            .find(|project| project.id == setup.project_id)
+            .unwrap();
+        let mut settings = project.settings;
+        settings["task_permissions"] = permissions;
+        workflow::execute(
+            &fixture.store,
+            &HumanCommand::UpdateProjectSettings {
+                operation_id: Uuid::new_v4().to_string(),
+                project_id: project.id,
+                expected_version: project.version,
+                settings,
+            },
+        )
+    };
+    let defaults = json!({"start":"when_eligible","commands":"ordinary","checks":"reviewed",
+        "progression":"manual","completion":"human"});
+    let mut conflicting = defaults.clone();
+    conflicting["completion"] = "local".into();
+    for refused in [
+        json!(null),
+        json!({ "single_agent": null }),
+        json!({"single_agent":conflicting}),
+        json!({"trip":{"start":"when_eligible","commands":"covered","checks":"reviewed",
+            "progression":"reviewed_trip","completion":"local_with_full_access"}}),
+        json!({"unknown":defaults}),
+    ] {
+        assert!(save_defaults(refused.clone()).is_err(), "{refused}");
+    }
+    let settings: String = fixture.scalar(&format!(
+        "SELECT settings_json FROM projects WHERE id='{}'",
+        setup.project_id
+    ));
+    save_defaults(json!({"single_agent":defaults}))?;
+    fixture.assert_scalar(
+        &format!(
+            "SELECT settings_json FROM projects WHERE id='{}'",
+            setup.project_id
+        ),
+        settings,
+    );
     let request = convert(3);
     let task = workflow_command(&fixture, request.clone())?;
+    let mut changed = defaults.clone();
+    changed["start"] = "follow_queue".into();
+    save_defaults(json!({"single_agent":changed}))?;
+    let copied = workflow::state(&fixture.store)?
+        .tasks
+        .into_iter()
+        .find(|saved| saved.id == task.entity_id)
+        .unwrap();
+    assert_eq!(copied.task_access["consent"]["choices"], defaults);
     assert_eq!(task.entity_kind, "task");
     assert_eq!(task.version, Some(2));
     assert_eq!(task.state, "converted");
@@ -81395,7 +81784,9 @@ fn workspace_setup_failure_does_not_block_another_project() -> anyhow::Result<()
 #[test]
 fn selected_start_claims_only_the_sixth_task_in_manual_and_automatic_queues() -> anyhow::Result<()>
 {
-    for paused in [true, false] {
+    for (paused, earlier_allow_parallel) in [(true, false), (false, true), (false, false)] {
+        // Manual holds earlier tasks. In Automatic, an eligible Run alone task keeps its turn.
+        let earlier_task_wins = !paused && !earlier_allow_parallel;
         let (fixture, repository) = task_access_fixture("selected-sixth");
         let private = paused && cfg!(target_os = "macos");
         if private {
@@ -81419,9 +81810,25 @@ fn selected_start_claims_only_the_sixth_task_in_manual_and_automatic_queues() ->
             },
             reset: false,
         })?;
+        let mut earlier = Vec::new();
         for _ in 0..5 {
-            let (task, version) = single_agent_task(&fixture, &setup);
+            let (task, mut version) = single_agent_task(&fixture, &setup);
+            if earlier_allow_parallel {
+                version = workflow_command(
+                    &fixture,
+                    serde_json::json!({
+                        "kind":"set_task_workflow","operation_id":uuid::Uuid::new_v4().to_string(),
+                        "task_id":task,"expected_version":version,
+                        "selection":{"family":"single_agent","workspace_mode":"isolated_worktree",
+                            "allow_parallel":true,"execution_config_revision_id":setup.config_id,
+                            "profile_revision_id":setup.profile_revision_id,"check_ids":[]}
+                    }),
+                )?
+                .version
+                .unwrap();
+            }
             make_ready(&fixture, &task, version)?;
+            earlier.push(task);
         }
         let (task, mut draft) = single_agent_task(&fixture, &setup);
         if private {
@@ -81451,6 +81858,38 @@ fn selected_start_claims_only_the_sixth_task_in_manual_and_automatic_queues() ->
         assert_eq!(pending[0].start_id, "sixth");
         assert_eq!(pending[0].version, version + 1);
         assert!(!pending[0].reason.trim().is_empty());
+        let assert_sixth_waits = |code: &str, reason: &str| -> anyhow::Result<()> {
+            let state = workflow::state(&fixture.store)?;
+            assert_eq!(state.start_requests.len(), 1);
+            let waiting = &state.start_requests[0];
+            assert_eq!(waiting.task_id, task);
+            assert_eq!(waiting.start_id, "sixth");
+            assert_eq!(waiting.version, version + 1);
+            assert!(waiting.reason.contains(reason), "{}", waiting.reason);
+            let decision = state
+                .decisions
+                .iter()
+                .find(|row| row.subject.task_id.as_ref() == Some(&task))
+                .unwrap();
+            assert_eq!(decision.reason_code, code);
+            let blocker = decision.primary_blocker.as_ref().unwrap();
+            assert_eq!(blocker.evidence["task_id"], earlier[0]);
+            Ok(())
+        };
+        if earlier_task_wins {
+            assert_sixth_waits(
+                "scheduler.run_alone_wait",
+                "An earlier task has Run alone turned on",
+            )?;
+        }
+        let queue_settings = || {
+            fixture.scalar::<String>(
+                "SELECT json_array(p.queue_paused,c.started_at,c.paused,c.start_limit,c.failure_limit,
+                    c.concurrency_limit,c.hold_checks,c.consecutive_failures)
+                 FROM projects p JOIN project_run_controls c ON c.project_id=p.id",
+            )
+        };
+        let saved_settings = queue_settings();
         let competing = app.scheduler.clone();
         let barrier = Barrier::new(2);
         let (first, second) = std::thread::scope(|scope| {
@@ -81466,6 +81905,35 @@ fn selected_start_claims_only_the_sixth_task_in_manual_and_automatic_queues() ->
         let mut claimed = plans.iter().flatten();
         let plan = claimed.next().expect("one slot is available");
         assert!(claimed.next().is_none());
+        if earlier_task_wins {
+            assert_eq!(plan.task_id, earlier[0]);
+            assert_eq!(plan.state, "ready");
+            assert!(app.scheduler.claim_next()?.is_none());
+            // The predecessor now holds the repository instead of only being next in line.
+            assert_sixth_waits(
+                "scheduler.repository_claim_active",
+                "Wait for the current work to finish",
+            )?;
+            fixture.assert_scalar(
+                "SELECT group_concat(attempt_id) FROM occupied_claims",
+                plan.attempt_id.clone(),
+            );
+            fixture.assert_scalar("SELECT count(*) FROM attempts", attempts + 1);
+            fixture.assert_scalar(
+                "SELECT count(*) FROM audit_events
+                 WHERE event_code='workspace.dispatch_intent' AND operation_id='sixth'",
+                0_i64,
+            );
+            fixture.assert_scalar("SELECT count(*) FROM tasks WHERE lifecycle='ready'", 5_i64);
+            // Only the predecessor's own automatic start uses the run allowance.
+            fixture.assert_scalar(
+                "SELECT group_concat(attempt_id) FROM automatic_task_starts",
+                plan.attempt_id.clone(),
+            );
+            fixture.assert_scalar("SELECT count(*) FROM task_access_grants", 0_i64);
+            assert_eq!(queue_settings(), saved_settings);
+            continue;
+        }
         assert_eq!(plan.task_id, task);
         assert_eq!(plan.state, "ready");
         assert!(!plan.single_step);
@@ -82039,12 +82507,161 @@ fn task_access_changed_scope_cannot_fall_back_to_project_automatic_start() -> an
         &format!("SELECT COUNT(*) FROM attempts WHERE task_id='{task}'"),
         0_i64,
     );
+
+    let (limited, _) = single_agent_task(&fixture, &setup);
+    let choices = agentpane::domain::TaskAccessChoices {
+        start: agentpane::domain::TaskAccessStart::WhenEligible,
+        checks: agentpane::domain::TaskAccessChecks::Reviewed,
+        ..Default::default()
+    };
+    let stale = task_choices_command(&app, &fixture, &limited, "stale-consent", choices)?;
+    fixture.execute(
+        "UPDATE tasks SET description='Changed before consent' WHERE id=?1",
+        params![limited],
+    );
+    assert!(app.execute_human_command(&stale).is_err());
+    let consent = task_choices_command(&app, &fixture, &limited, "consent", choices)?;
+    let saved: String = fixture.scalar(&format!(
+        "SELECT choices_json FROM task_access_choices WHERE task_id='{limited}'"
+    ));
+    let store_choices = |raw: &str| {
+        fixture.execute(
+            "UPDATE task_access_choices SET choices_json=?1 WHERE task_id=?2",
+            params![raw, limited],
+        )
+    };
+    store_choices(r#"{"start":"later"}"#);
+    let state = workflow::state(&fixture.store)?;
+    let unreadable = state.tasks.iter().find(|task| task.id == limited).unwrap();
+    assert_eq!(unreadable.task_access["consent"]["state"], "unavailable");
+    assert!(state.tasks.iter().any(|other| other.id == task));
+    assert!(app.execute_human_command(&consent).is_err());
+    store_choices(&saved);
+    let mut broader = consent.clone();
+    if let HumanCommand::AuthorizeTaskAccessChoices { choices, .. } = &mut broader {
+        choices.commands = agentpane::domain::TaskAccessCommands::Covered;
+    }
+    assert!(app.execute_human_command(&broader).is_err());
+    fixture.assert_scalar("SELECT count(*) FROM task_access_terms", 0_i64);
+    let queued = app.execute_human_command(&consent)?;
+    assert_eq!(app.execute_human_command(&consent)?.version, queued.version);
+    assert!(app.execute_human_command(&broader).is_err());
+    fixture.assert_scalar(
+        "SELECT count(*) FROM task_access_terms c JOIN task_access_grants g ON g.id=c.grant_id
+         JOIN operation_receipts r ON r.operation_id=g.id AND r.request_hash=c.request_hash
+         WHERE g.id='consent' AND g.state='queued'",
+        1_i64,
+    );
+
+    let version =
+        || fixture.scalar::<i64>(&format!("SELECT version FROM tasks WHERE id='{limited}'"));
+    let withdraw = |grant: &str| {
+        app.execute_human_command(&HumanCommand::RevokeTaskAccess {
+            operation_id: format!("withdraw-{grant}"),
+            task_id: limited.clone(),
+            expected_version: version(),
+            grant_id: grant.into(),
+        })
+    };
+    withdraw("consent")?;
+    approve_committed_start(&fixture, &limited, version());
+    let mut advanced = task_choices_command(&app, &fixture, &limited, "advanced", choices)?;
+    std::fs::write(repository.join("unrelated.txt"), "new tip")?;
+    commit_workspace_input(&repository, "unrelated.txt", "Advance the reviewed branch");
+    let refused = app.execute_human_command(&advanced).unwrap_err();
+    assert!(
+        refused.to_string().contains("starting branch moved"),
+        "{refused}"
+    );
+    // Only the displayed commit differs, so the scope hash alone cannot refuse the old review.
+    let tip = workspace::head(&repository)?;
+    if let HumanCommand::AuthorizeTaskAccessChoices {
+        starting_commit, ..
+    } = &mut advanced
+    {
+        assert_ne!(*starting_commit, tip);
+        starting_commit.clone_from(&tip);
+    }
+    app.execute_human_command(&advanced)?;
+
+    fixture.execute(
+        "INSERT INTO recovery_records(id,state,detail_json,created_at,updated_at)
+         VALUES('database-restore-hold','resolved_quiescent',?1,'now','now')",
+        params![r#"{"operation_id":"00000000-0000-4000-8000-000000000001"}"#],
+    );
+    assert!(app.scheduler.claim_next()?.is_none());
+    withdraw("advanced")?;
+    app.execute_human_command(&task_choices_command(
+        &app, &fixture, &limited, "restored", choices,
+    )?)?;
+    let plan = app
+        .scheduler
+        .claim_next()?
+        .expect("the task reviewed after the restore starts");
+    assert_eq!((plan.task_id, plan.base_revision), (limited, tip));
     Ok(())
 }
 
 #[test]
 fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Result<()> {
-    for revoke in [false, true] {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Access {
+        Full,
+        Reviewed,
+        Manual,
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Ending {
+        Proceed,
+        Revoke,
+        Waive,
+        AcceptLocally,
+        DriftAtReview,
+        UnprovenCheck,
+        NoSelectedCheck,
+        ReviveCheck,
+        RetryCheck,
+        StepCheck,
+        RetriedQuestion,
+        AnsweredQuestion,
+        RestoreCheck,
+    }
+    for (access, ending) in [
+        (Access::Full, Ending::Proceed),
+        (Access::Full, Ending::Revoke),
+        (Access::Reviewed, Ending::Proceed),
+        (Access::Reviewed, Ending::Revoke),
+        (Access::Reviewed, Ending::Waive),
+        (Access::Reviewed, Ending::AcceptLocally),
+        (Access::Reviewed, Ending::DriftAtReview),
+        (Access::Reviewed, Ending::UnprovenCheck),
+        (Access::Reviewed, Ending::NoSelectedCheck),
+        (Access::Reviewed, Ending::ReviveCheck),
+        (Access::Reviewed, Ending::RetryCheck),
+        (Access::Reviewed, Ending::StepCheck),
+        (Access::Reviewed, Ending::RetriedQuestion),
+        (Access::Reviewed, Ending::AnsweredQuestion),
+        (Access::Reviewed, Ending::RestoreCheck),
+        (Access::Manual, Ending::Proceed),
+    ] {
+        let runs_check = matches!(
+            ending,
+            Ending::AcceptLocally
+                | Ending::DriftAtReview
+                | Ending::ReviveCheck
+                | Ending::RetryCheck
+                | Ending::StepCheck
+                | Ending::RestoreCheck
+        );
+        // An isolated check can start only on macOS.
+        if runs_check && !cfg!(target_os = "macos") {
+            continue;
+        }
+        let revoke = ending == Ending::Revoke;
+        let no_selection = ending == Ending::NoSelectedCheck;
+        let questioned = matches!(ending, Ending::RetriedQuestion | Ending::AnsweredQuestion);
+        let local = runs_check || no_selection || questioned || ending == Ending::UnprovenCheck;
+        let human_review = access == Access::Reviewed && ending == Ending::Proceed;
         let (fixture, repository) = task_access_fixture("task-access-trip");
         let fixture = fixture.with_synthetic_claude();
         let project = add_project(&fixture, repository, "task-access-trip");
@@ -82075,7 +82692,53 @@ fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Resul
                 role_overrides: serde_json::Value::Null,
             })?
             .entity_id;
-        app.execute_human_command(&task_access_command(&fixture, &task, "trip-access"))?;
+        if access == Access::Full {
+            app.execute_human_command(&task_access_command(&fixture, &task, "trip-access"))?;
+        } else {
+            let choices = if access == Access::Reviewed {
+                r#"{"start":"follow_queue","commands":"ordinary","checks":"ask","progression":"reviewed_trip","completion":"human"}"#
+            } else {
+                r#"{"start":"follow_queue","commands":"covered","checks":"reviewed","progression":"manual","completion":"human"}"#
+            };
+            let mut choices = choices.replace("human", if local { "local" } else { "human" });
+            if ending == Ending::RestoreCheck {
+                choices = choices.replace("ask", "reviewed");
+            }
+            let command = task_choices_command(
+                &app,
+                &fixture,
+                &task,
+                "trip-access",
+                serde_json::from_str(&choices)?,
+            )?;
+            let saved = workflow::state(&fixture.store)?;
+            let saved = saved.tasks.iter().find(|row| row.id == task).unwrap();
+            let next = &saved.task_access["consent"]["terms"]["next_decision"];
+            let decision = next["decision"].as_str().unwrap();
+            assert_eq!(next["owner"], "person");
+            assert!(decision.contains("If the queue is in Manual mode"));
+            assert_eq!(
+                decision.contains("Approve the plan"),
+                access == Access::Manual
+            );
+            assert_eq!(
+                decision.contains("Approve any required check"),
+                access == Access::Reviewed && ending != Ending::RestoreCheck
+            );
+            assert_eq!(
+                decision.contains("AgentPane then accepts"),
+                access == Access::Reviewed && local
+            );
+            assert_eq!(
+                decision.contains("review the result"),
+                access == Access::Reviewed && !local
+            );
+            app.execute_human_command(&command)?;
+            fixture.execute(
+                "UPDATE projects SET queue_paused=0 WHERE id=(SELECT project_id FROM tasks WHERE id=?1)",
+                [&task],
+            );
+        }
 
         // Keep the actual coordinator, report and review transitions. Only
         // the CLI process and its exit are synthetic.
@@ -82096,12 +82759,26 @@ fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Resul
         let manager =
             app.synthetic_role_context_for_tests(dispatch["session_id"].as_str().unwrap())?;
         assert_eq!(manager.provider, Provider::Claude);
-        assert_eq!(
-            app.role_context_payload(&manager)?["task"]["task_access"]["mode"],
-            "unattended"
-        );
+        let context = app.role_context_payload(&manager)?;
+        if access == Access::Full {
+            assert_eq!(context["task"]["task_access"]["mode"], "unattended");
+        } else {
+            assert!(context["task"]["task_access"]["mode"].is_null());
+        }
         record_manager_hook(&fixture, &manager, &manager.session_id, "SessionStart");
-        let structured = mb10_plan(&fixture, &manager, "task access");
+        let mut structured = mb10_plan(&fixture, &manager, "task access");
+        let check: String = fixture.scalar(
+            "SELECT c.id FROM trip_verification_checks c JOIN trip_project_state s
+             ON s.active_config_revision_id=c.config_revision_id WHERE c.enabled=1",
+        );
+        if (local || human_review) && !no_selection {
+            agentpane::trip::select_checks(
+                &fixture.store,
+                &manager,
+                &serde_json::json!({"check_ids":[check]}),
+            )?;
+            structured["verification_matrix"] = serde_json::json!([{"check_id":check}]);
+        }
         manager_report(
             &fixture,
             &manager,
@@ -82132,29 +82809,32 @@ fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Resul
                 assert_eq!(activated.detail["unstarted_attempt_binding_updated"], true);
             }
         }
-        let review_plan = |verdict: &str, summary: &str| -> anyhow::Result<serde_json::Value> {
+        let review = |kind: &str,
+                      verdict: &str,
+                      summary: &str|
+         -> anyhow::Result<serde_json::Value> {
             let review = tick("review_dispatched");
-            assert_eq!(review["kind"], "plan");
+            assert_eq!(review["kind"], kind);
             let reviewer =
                 app.synthetic_role_context_for_tests(review["session_id"].as_str().unwrap())?;
             assert_eq!(reviewer.provider, Provider::Codex);
-            let hash: String = fixture.scalar(
-                "SELECT candidate_hash FROM review_requests WHERE review_kind='plan' AND delivery_state='delivered'",
-            );
+            let hash: String = fixture.scalar(&format!(
+                "SELECT candidate_hash FROM review_requests WHERE review_kind='{kind}' AND delivery_state='delivered'"
+            ));
             fixture.assert_scalar(
                 "SELECT COUNT(*) FROM audit_events WHERE event_code='task_access.decision'",
-                0_i64,
+                if kind == "plan" { 0_i64 } else { 2_i64 },
             );
             fixture.store.save_role_result(
                 &reviewer,
                 &RoleResultReport {
-                    operation_id: format!("plan-{verdict}"),
+                    operation_id: format!("{kind}-{verdict}"),
                     outcome: verdict.into(),
                     summary: summary.into(),
                     evidence: vec!["Checked the acceptance criteria.".into()],
                     metadata: serde_json::json!({
                         "review_request_id":review["request_id"],
-                        "review_kind":"plan",
+                        "review_kind":kind,
                         "candidate_hash":hash,
                     }),
                 },
@@ -82162,8 +82842,9 @@ fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Resul
             finish(&reviewer);
             Ok(tick("review_applied"))
         };
-        if !revoke {
-            let rejected = review_plan("needs_rework", "Include a failure case.")?;
+        let revises_plan = !revoke && access != Access::Manual;
+        if revises_plan {
+            let rejected = review("plan", "needs_rework", "Include a failure case.")?;
             assert_eq!(rejected["phase"], "planning");
             fixture.assert_scalar(
                 "SELECT json_extract(detail_json,'$.plan_revision_grant_id') FROM audit_events
@@ -82186,8 +82867,132 @@ fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Resul
             );
             finish(&resumed);
         }
-        let applied = review_plan("approved", "The plan covers the requested change.")?;
+        let applied = review("plan", "approved", "The plan covers the requested change.")?;
         assert_eq!(applied["phase"], "awaiting_plan_approval");
+        let attempt = manager.attempt_id.as_str();
+        let task_access = || -> anyhow::Result<serde_json::Value> {
+            Ok(workflow::state(&fixture.store)?
+                .tasks
+                .into_iter()
+                .find(|saved| saved.id == task)
+                .unwrap()
+                .task_access)
+        };
+        let assert_no_dispatch = || {
+            fixture.assert_scalar(
+                &format!(
+                    "SELECT count(*) FROM launch_permits
+                    WHERE attempt_id='{attempt}' AND role='implementer'"
+                ),
+                0_i64,
+            );
+            fixture.assert_scalar(
+                &format!(
+                    "SELECT count(*) FROM role_generations
+                    WHERE attempt_id='{attempt}' AND role='implementer'"
+                ),
+                0_i64,
+            );
+        };
+        let assert_writer_blocked = |expected: &str| {
+            let refusal = fixture
+                .store
+                .role_launch_context(attempt, RoleKind::Implementer)
+                .unwrap_err();
+            assert_eq!(refusal.to_string(), expected);
+            assert_no_dispatch();
+            fixture.assert_scalar(
+                &format!(
+                    "SELECT count(*) FROM trip_structured_plans
+                    WHERE attempt_id='{attempt}' AND implementation_authorized_at IS NOT NULL"
+                ),
+                0_i64,
+            );
+        };
+        // The full state, the compact desktop reply and its notification waits.
+        let review_prompts = |phase: &str| -> anyhow::Result<[bool; 3]> {
+            let prompt = format!("attempt:{attempt}:{phase}");
+            let desktop = workflow::desktop_workspace(&fixture.store, "fixture", "boot")?;
+            let waits = desktop["notification_waits"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{}", desktop["notification_delay"]));
+            let state = workflow::state(&fixture.store)?;
+            let saved = state.tasks.iter().find(|row| row.id == task).unwrap();
+            let progress = saved.progress.as_ref().unwrap();
+            let compact = desktop["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == task.as_str())
+                .unwrap();
+            assert_eq!(compact["waiting"], progress.waiting_reason);
+            assert_eq!(compact["next"], serde_json::json!(progress.next_operation));
+            if phase != "awaiting_human_review" {
+                assert!(!progress.waiting_reason.contains("accept this result"));
+            }
+            Ok([
+                state.attention.iter().any(|item| item.id == prompt),
+                desktop["attention"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["id"] == sha256(prompt.as_bytes())),
+                waits
+                    .iter()
+                    .any(|wait| wait["task_id"] == task.as_str() && wait["kind"] == "review"),
+            ])
+        };
+        let waiting = |gate: &str| -> anyhow::Result<()> {
+            let reason = format!("workflow.awaiting_human_{gate}");
+            assert!(
+                workflow::state(&fixture.store)?.decisions.iter().any(|d| {
+                    d.subject.attempt_id.as_deref() == Some(attempt) && d.reason_code == reason
+                }),
+                "{reason}"
+            );
+            assert_ne!(task_access()?["status"]["state"], "advancing");
+            assert_eq!(review_prompts(&format!("awaiting_{gate}"))?, [true; 3]);
+            let outcome = app.coordinator_tick()?;
+            assert_eq!(outcome["action"], "idle");
+            assert_eq!(outcome["decision"]["subject"]["attempt_id"], attempt);
+            assert_eq!(outcome["decision"]["reason_code"], reason);
+            assert_writer_blocked(&format!(
+                "role implementer cannot launch during attempt phase awaiting_{gate}"
+            ));
+            Ok(())
+        };
+        if access == Access::Manual {
+            waiting("plan_approval")?;
+            app.execute_human_command(&HumanCommand::ApprovePlan {
+                operation_id: "manual-plan".into(),
+                task_id: task.clone(),
+                attempt_id: manager.attempt_id.clone(),
+                expected_version: fixture
+                    .scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
+                plan_hash: fixture
+                    .scalar("SELECT plan_hash FROM attempts WHERE phase='awaiting_plan_approval'"),
+            })?;
+            waiting("implementation_authorization")?;
+            fixture.assert_scalar(
+                "SELECT count(*) FROM audit_events WHERE event_code='task_access.decision'",
+                0_i64,
+            );
+            continue;
+        }
+        if access == Access::Reviewed {
+            assert_eq!(task_access()?["status"]["state"], "advancing");
+            assert_eq!(review_prompts("awaiting_plan_approval")?, [false; 3]);
+            assert_eq!(tick("plan_approved")["authority"], "task_access");
+            fixture.execute(
+                "UPDATE attempts SET updated_at='2026-01-01T00:00:00Z' WHERE id=?1",
+                [attempt],
+            );
+            assert_eq!(task_access()?["status"]["state"], "advancing");
+            assert_eq!(
+                review_prompts("awaiting_implementation_authorization")?,
+                [false; 3]
+            );
+        }
         if !revoke {
             let control = |id: &str, action: &str| HumanCommand::Control {
                 operation_id: id.into(),
@@ -82198,7 +83003,12 @@ fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Resul
                 payload: serde_json::json!({}),
             };
             app.execute_human_command(&control("pause-reviewed", "pause_after_role"))?;
+            assert_ne!(task_access()?["status"]["state"], "advancing");
+            if access == Access::Reviewed {
+                assert!(review_prompts("awaiting_implementation_authorization")?[0]);
+            }
             tick("paused");
+            assert_writer_blocked("attempt is not dispatchable");
             let resume = control("continue-reviewed", "continue");
             app.execute_human_command(&resume)?;
             app.execute_human_command(&resume)?;
@@ -82209,7 +83019,29 @@ fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Resul
                 1_i64,
             );
         }
-        assert_eq!(tick("plan_approved")["authority"], "task_access");
+        if access == Access::Full {
+            assert_eq!(tick("plan_approved")["authority"], "task_access");
+        }
+        if access == Access::Reviewed && ending == Ending::Proceed {
+            for (change, restore) in [
+                ("UPDATE role_generations SET status='replaced' WHERE status='exited'
+                    AND id=(SELECT role_generation_id FROM review_requests WHERE review_kind='plan' AND verdict='approved')",
+                 "UPDATE role_generations SET status='exited' WHERE status='replaced'
+                    AND id=(SELECT role_generation_id FROM review_requests WHERE review_kind='plan' AND verdict='approved')"),
+                ("UPDATE attempts SET plan_hash='stale' WHERE phase='awaiting_implementation_authorization'",
+                 "UPDATE attempts SET plan_hash=(SELECT plan_hash FROM trip_structured_plans WHERE id=attempts.structured_plan_id) WHERE plan_hash='stale'"),
+                ("UPDATE attempts SET selected_checks_revision=selected_checks_revision+1 WHERE phase='awaiting_implementation_authorization'",
+                 "UPDATE attempts SET selected_checks_revision=selected_checks_revision-1 WHERE phase='awaiting_implementation_authorization'"),
+                ("UPDATE review_budgets SET initial_allowance=spent WHERE review_kind='plan'",
+                 "UPDATE review_budgets SET initial_allowance=5 WHERE review_kind='plan'"),
+                ("UPDATE review_requests SET ambiguity_state='interrupted' WHERE verdict='approved'",
+                 "UPDATE review_requests SET ambiguity_state='none' WHERE verdict='approved'"),
+            ] {
+                fixture.execute(change, []);
+                waiting("implementation_authorization")?;
+                fixture.execute(restore, []);
+            }
+        }
         if revoke {
             app.execute_human_command(&HumanCommand::RevokeTaskAccess {
                 operation_id: "stop-trip".into(),
@@ -82219,9 +83051,29 @@ fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Resul
                 grant_id: "trip-access".into(),
             })?;
             tick("pause_now");
+            assert_writer_blocked("attempt is not dispatchable");
             fixture.assert_scalar(
-                "SELECT COUNT(*) FROM attempts
-                 WHERE phase='awaiting_implementation_authorization' AND status='held'",
+                &format!(
+                    "SELECT COUNT(*) FROM attempts WHERE id='{attempt}'
+                    AND phase='awaiting_implementation_authorization' AND status='held'"
+                ),
+                1_i64,
+            );
+        } else if ending == Ending::Waive {
+            // Human decisions are immutable, so a waived plan ends its own case.
+            fixture.execute(
+                "INSERT INTO trip_progression_decisions(operation_id,task_id,attempt_id,action,gate,detail_json,created_at)
+                 SELECT 'waive',task_id,id,'waive','plan_review',json_object('plan_hash',plan_hash),'now'
+                 FROM attempts WHERE id=?1 AND phase='awaiting_implementation_authorization'",
+                params![attempt],
+            );
+            waiting("implementation_authorization")?;
+            fixture.assert_scalar(
+                &format!(
+                    "SELECT count(*) FROM trip_progression_decisions d JOIN attempts a ON a.id=d.attempt_id
+                     WHERE a.id='{attempt}' AND d.action='waive'
+                       AND json_extract(d.detail_json,'$.plan_hash')=a.plan_hash"
+                ),
                 1_i64,
             );
         } else {
@@ -82229,24 +83081,595 @@ fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Resul
                 tick("implementation_authorized")["authority"],
                 "task_access"
             );
+            assert_no_dispatch();
         }
+        let human_command = |operation: &str, action: Option<&str>| {
+            let expected_version =
+                fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'"));
+            app.execute_human_command(&match action {
+                Some(action) => HumanCommand::Control {
+                    operation_id: operation.into(),
+                    task_id: task.clone(),
+                    expected_version,
+                    action: action.into(),
+                    payload: serde_json::json!({}),
+                },
+                None => HumanCommand::RevokeTaskAccess {
+                    operation_id: operation.into(),
+                    expected_version,
+                    task_id: task.clone(),
+                    grant_id: "trip-access".into(),
+                },
+            })
+        };
+        if local || human_review {
+            let workspace: String = fixture.scalar(&format!(
+                "SELECT path FROM workspaces WHERE attempt_id='{attempt}'"
+            ));
+            let changed = PathBuf::from(workspace).join("candidate.txt");
+            std::fs::write(&changed, "Covered change")?;
+            seed_stopped_round(&fixture, attempt, &task);
+            if questioned {
+                // The synthetic writer asks first. Its later report is the only candidate.
+                fixture.execute(
+                    "UPDATE role_results SET outcome='needs_input' WHERE id='round-result'",
+                    [],
+                );
+                assert_eq!(tick("held")["reason"], "needs_input");
+                human_command("withdraw", None)?;
+                if ending == Ending::RetriedQuestion {
+                    human_command("retry-question", Some("retry"))?;
+                    tick("retry_enabled");
+                }
+                fixture.execute(
+                    "INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,
+                       summary,evidence_json,metadata_json,created_at)
+                     SELECT 'round-answer','round-answer',session_id,role_generation_id,'candidate_ready',
+                       'Review candidate','[]',metadata_json,?1
+                     FROM role_results WHERE id='round-result'",
+                    params![chrono::Utc::now().to_rfc3339()],
+                );
+                if ending == Ending::AnsweredQuestion {
+                    assert_eq!(tick("hold_superseded")["result_id"], "round-answer");
+                }
+            }
+            let frozen = app.reviews.freeze(attempt, "candidate")?;
+            let candidate = frozen["manifest_hash"].as_str().unwrap();
+            fixture.execute(
+                "UPDATE attempts SET phase='code_review' WHERE id=?1",
+                [attempt],
+            );
+            if questioned {
+                // A withdrawn task cannot start a reviewer, so a person waives this review.
+                let view = progression_view(&fixture.store, &task);
+                app.execute_human_command(&progression_command(
+                    &view,
+                    "waive-code",
+                    "waive",
+                    "code_review",
+                    0,
+                    None,
+                    false,
+                ))?;
+                fixture.assert_scalar(
+                    &format!("SELECT phase||'/'||status FROM attempts WHERE id='{attempt}'"),
+                    "checks/running".to_owned(),
+                );
+            } else {
+                assert_eq!(
+                    review("code", "approved", "The change is correct.")?["phase"],
+                    "checks"
+                );
+            }
+            if runs_check || no_selection || questioned {
+                let selected = || -> anyhow::Result<serde_json::Value> {
+                    Ok(workflow::state(&fixture.store)?
+                        .trip_task_verification
+                        .into_iter()
+                        .find(|row| row["attempt_id"] == attempt && row["check_id"] == check)
+                        .unwrap())
+                };
+                let approve = |operation: &str, lifetime: &str| -> anyhow::Result<_> {
+                    let selection = selected()?;
+                    execute_trip(
+                        &fixture,
+                        &instance_paths(&fixture),
+                        operation,
+                        &TripHumanAction::AuthorizeCheck {
+                            attempt_id: attempt.into(),
+                            check_id: check.clone(),
+                            selected_revision: 1,
+                            exact_command_hash: selection["exact_command_hash"]
+                                .as_str()
+                                .unwrap()
+                                .into(),
+                            scope_hash: selection["scope_hash"].as_str().unwrap().into(),
+                            decision: "approved".into(),
+                            lifetime: lifetime.into(),
+                        },
+                    )
+                };
+                let assert_runs = |expected: i64| {
+                    fixture.assert_scalar(
+                        &format!("SELECT count(*) FROM check_runs WHERE attempt_id='{attempt}'"),
+                        expected,
+                    );
+                };
+                let assert_held = |reason: &str| {
+                    assert_eq!(tick("held")["reason"], reason);
+                    fixture.assert_scalar(
+                        &format!("SELECT status FROM attempts WHERE id='{attempt}'"),
+                        "needs_input".to_owned(),
+                    );
+                    assert_runs(0);
+                };
+                const NEEDS_PERMISSION: &str = "selected_check_requires_service_permission";
+                match ending {
+                    Ending::NoSelectedCheck => {
+                        const NO_CHECKS: &str = "no_plan_selected_trip_checks";
+                        let assert_empty_holds = |expected: i64| {
+                            fixture.assert_scalar(
+                                &format!(
+                                    "SELECT count(*) FROM audit_events e JOIN attempts a ON a.id=e.entity_id
+                                     WHERE a.id='{attempt}' AND e.event_code='attempt.attention.changed'
+                                       AND json_extract(e.detail_json,'$.reason')='no_checks_selected'
+                                       AND json_extract(e.detail_json,'$.check_id') IS NULL
+                                       AND json_extract(e.detail_json,'$.check_run_id') IS NULL
+                                       AND json_extract(e.detail_json,'$.candidate')=a.candidate_hash"
+                                ),
+                                expected,
+                            );
+                        };
+                        fixture.assert_scalar(
+                            &format!(
+                                "SELECT count(*) FROM trip_selected_checks WHERE attempt_id='{attempt}'"
+                            ),
+                            0_i64,
+                        );
+                        assert_held(NO_CHECKS);
+                        assert_empty_holds(1);
+                        human_command("withdraw", None)?;
+                        human_command("retry-withdrawn", Some("retry"))?;
+                        tick("retry_enabled");
+                        assert_held(NO_CHECKS);
+                        assert_empty_holds(2);
+
+                        app.coordinator_tick()?;
+                        assert_empty_holds(2);
+                        assert_runs(0);
+                        fixture.assert_scalar(
+                            &format!(
+                                "SELECT a.status||'/'||t.attention FROM attempts a
+                                 JOIN tasks t ON t.id=a.task_id WHERE a.id='{attempt}'"
+                            ),
+                            "needs_input/needs_input".to_owned(),
+                        );
+                        fixture.assert_scalar(
+                            "SELECT state FROM task_access_grants WHERE id='trip-access'",
+                            "revoked".to_owned(),
+                        );
+                        fixture.assert_scalar(
+                            &format!(
+                                "SELECT count(*) FROM recovery_records WHERE attempt_id='{attempt}'"
+                            ),
+                            0_i64,
+                        );
+                        fixture
+                            .assert_scalar("SELECT count(*) FROM trip_check_authorizations", 0_i64);
+                        continue;
+                    }
+                    Ending::RestoreCheck => {
+                        std::fs::write(&changed, "Edited before the check")?;
+                        assert_held("check_files_unavailable");
+                        std::fs::write(&changed, "Covered change")?;
+                        tick("check_approval_hold_released");
+                        assert_runs(0);
+                    }
+                    Ending::ReviveCheck => {
+                        assert!(selected()?["authorization"]["family_preview"].is_object());
+                        approve("approve-before-withdrawal", "once")?;
+                        human_command("withdraw", None)?;
+                        tick("pause_now");
+                        assert!(approve("approve-while-paused", "once").is_err());
+                        human_command("continue-withdrawn", Some("continue"))?;
+                        tick("continued");
+                        assert_held(NEEDS_PERMISSION);
+                        assert_eq!(selected()?["authorization"]["authorized"], false);
+                        let authorization = selected()?["authorization"].clone();
+                        assert_eq!(authorization["action_state"], "actionable");
+                        assert!(authorization["family_preview"].is_null());
+                        assert_eq!(
+                            authorization["family_unavailable_reason"],
+                            "Task permission was withdrawn. Allow this exact check instead."
+                        );
+                        assert_eq!(authorization["family"], false);
+                        assert!(authorization["matching_rule"].is_null());
+                        assert!(approve("approve-family", "family").is_err());
+                        approve("approve-check", "once")?;
+                        tick("check_approval_hold_released");
+                    }
+                    Ending::RetryCheck
+                    | Ending::StepCheck
+                    | Ending::RetriedQuestion
+                    | Ending::AnsweredQuestion => {
+                        let retry = ending != Ending::StepCheck;
+                        if questioned {
+                            // Leaving the question is not a decision to resume this check.
+                            assert_eq!(selected()?["authorization"]["action_state"], "inactive");
+                            let premature = approve("approve-premature", "once").unwrap_err();
+                            assert!(
+                                format!("{premature:#}").contains("Task permission was withdrawn."),
+                                "{premature:#}"
+                            );
+                        }
+                        if retry {
+                            assert_held(NEEDS_PERMISSION);
+                        } else {
+                            approve("approve-before-withdrawal", "once")?;
+                        }
+                        if questioned {
+                            fixture.assert_scalar(
+                                &format!(
+                                    "SELECT json_extract(detail_json,'$.reason')||':'||json_extract(detail_json,'$.check_id')
+                                     FROM audit_events WHERE entity_id='{attempt}'
+                                       AND event_code='attempt.attention.changed' ORDER BY rowid DESC LIMIT 1"
+                                ),
+                                format!("check_needs_approval:{check}"),
+                            );
+                            fixture.assert_scalar(
+                                "SELECT count(*) FROM trip_check_authorizations",
+                                0_i64,
+                            );
+                            fixture.assert_scalar(
+                                &format!(
+                                    "SELECT count(*) FROM recovery_records WHERE attempt_id='{attempt}'"
+                                ),
+                                0_i64,
+                            );
+                        } else {
+                            human_command("withdraw", None)?;
+                        }
+                        if !retry {
+                            tick("pause_now");
+                        }
+                        let (guidance, control, applied) = if retry {
+                            (
+                                "Task permission was withdrawn. Choose Retry, then allow this exact check once.",
+                                "retry",
+                                "retry_enabled",
+                            )
+                        } else {
+                            (
+                                "Task permission was withdrawn. Choose Continue or Run one step, then allow this exact check once.",
+                                "run_next",
+                                "one_step_enabled",
+                            )
+                        };
+                        let stopped = selected()?["authorization"].clone();
+                        assert_eq!(stopped["action_state"], "inactive");
+                        assert_eq!(stopped["coverage_explanation"], guidance);
+                        let refused = approve("approve-too-soon", "once").unwrap_err();
+                        assert!(format!("{refused:#}").contains(guidance), "{refused:#}");
+
+                        human_command("resume-withdrawn", Some(control))?;
+                        tick(applied);
+                        let step_budget =
+                            format!("SELECT step_budget FROM attempts WHERE id='{attempt}'");
+                        if !retry {
+                            fixture.assert_scalar(&step_budget, 1_i64);
+                        }
+                        assert_held(NEEDS_PERMISSION);
+                        if !retry {
+                            fixture.assert_scalar(&step_budget, 0_i64);
+                        }
+                        let waiting = selected()?["authorization"].clone();
+                        assert_eq!(waiting["action_state"], "actionable");
+                        assert_eq!(waiting["authorized"], false);
+                        fixture.assert_scalar(
+                            "SELECT state FROM task_access_grants WHERE id='trip-access'",
+                            "revoked".to_owned(),
+                        );
+                        fixture.assert_scalar(
+                            "SELECT count(*) FROM recovery_records
+                             WHERE json_extract(detail_json,'$.kind')='coordinator_failure'",
+                            0_i64,
+                        );
+                        assert!(approve("approve-family", "family").is_err());
+                        app.coordinator_tick()?;
+                        assert_runs(0);
+                        if !cfg!(target_os = "macos") {
+                            continue;
+                        }
+                        approve("approve-check", "once")?;
+                        tick("check_approval_hold_released");
+                    }
+                    Ending::AcceptLocally => {
+                        assert_held(NEEDS_PERMISSION);
+                        assert_eq!(selected()?["authorization"]["action_state"], "actionable");
+                        approve("approve-check", "once")?;
+                        tick("check_approval_hold_released");
+                    }
+                    _ => {
+                        approve("approve-check", "once")?;
+                    }
+                }
+                assert_eq!(tick("check_finished")["result"]["passed"], true);
+                assert_runs(1);
+                if ending == Ending::RestoreCheck {
+                    fixture.assert_scalar("SELECT count(*) FROM trip_check_authorizations", 0_i64);
+                }
+                if matches!(
+                    ending,
+                    Ending::ReviveCheck
+                        | Ending::RetryCheck
+                        | Ending::StepCheck
+                        | Ending::RetriedQuestion
+                        | Ending::AnsweredQuestion
+                        | Ending::RestoreCheck
+                ) {
+                    continue;
+                }
+            } else {
+                // A passing row without its reservation never proves who allowed it.
+                fixture.execute(
+                    "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,
+                       launch_state,exit_code,created_at,finished_at,suite_name,check_id,selected_check_revision,
+                       inputs_hash,freshness_state)
+                     VALUES('passed',?1,?2,'/usr/bin/true','[]','.','finished','finished',0,'now','now',
+                       'setup-test',?3,1,'inputs','current')",
+                    params![attempt, candidate, check],
+                );
+            }
+            let resume_manager = || {
+                assert_eq!(tick("manager_resumed")["session_id"], manager.session_id);
+                app.synthetic_role_context_for_tests(&manager.session_id)
+            };
+            let checking = resume_manager()?;
+            agentpane::trip::submit_conformance(
+                &fixture.store,
+                &checking,
+                &serde_json::json!({
+                    "candidate_hash":candidate,
+                    "config_hash":fixture.scalar::<String>("SELECT r.configuration_hash FROM trip_config_revisions r
+                        JOIN trip_project_state s ON s.active_config_revision_id=r.id"),
+                    "acceptance":[{"criterion":"The test covers the change","evidence":["candidate.txt"]}],
+                    "ownership":{"checked":"candidate.txt"}, "documentation":{"checked":"none needed"},
+                    "test_policy":{"checked":"focused"}, "readability":{"checked":"one line"},
+                }),
+            )?;
+            fixture.execute(
+                "INSERT INTO trip_explorer_decisions(id,attempt_id,stage,census_json,trigger,activated,
+                   limits_json,candidate_hash,created_at)
+                 VALUES('final-explorer',?1,'final','{}','not_invoked',0,'{}',?2,'now')",
+                params![attempt, candidate],
+            );
+            finish(&checking);
+            tick("checks_approved");
+            let verified = review("final", "approved", "The result is ready.")?;
+            let handing_off = resume_manager()?;
+            manager_report(
+                &fixture,
+                &handing_off,
+                "handoff",
+                "handoff_ready",
+                serde_json::json!({
+                    "candidate_hash":candidate, "final_review_request_id":verified["request_id"],
+                }),
+            );
+            finish(&handing_off);
+            tick("human_review_ready");
+            let pending = "SELECT count(*) FROM task_local_acceptance l JOIN tasks t ON t.id=l.task_id
+                 JOIN task_access_grants g ON g.id=l.grant_id AND g.state='expired'
+                 WHERE l.disposition='pending' AND l.task_version=t.version AND t.attention='needs_human_review'";
+            let version: i64 =
+                fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'"));
+            let review_progress = |code: &str, responsible: &str| -> anyhow::Result<()> {
+                let state = workflow::state(&fixture.store)?;
+                let saved = state.tasks.iter().find(|row| row.id == task).unwrap();
+                let progress = saved.progress.as_ref().unwrap();
+                let decision = state
+                    .decisions
+                    .iter()
+                    .find(|d| {
+                        d.subject.task_id.as_deref() == Some(task.as_str())
+                            && d.subject.attempt_id.as_deref() == Some(attempt)
+                            && d.reason_code == progress.reason_code
+                    })
+                    .unwrap();
+                assert_eq!(progress.reason_code, code);
+                assert_eq!(progress.responsible, responsible);
+                assert_eq!(decision.observed_revision.task_version, Some(saved.version));
+                assert_eq!(
+                    decision.observed_revision.candidate_hash.as_deref(),
+                    Some(candidate)
+                );
+                let blocker = decision.primary_blocker.as_ref().unwrap();
+                assert_eq!(blocker.code, code);
+                assert_eq!(blocker.owner, decision.ownership.owner);
+                if code == "workflow.attempt_held" || code == "workflow.task_access_stale" {
+                    assert_eq!(decision.disposition, DecisionDisposition::Held);
+                } else {
+                    assert_eq!(decision.disposition, DecisionDisposition::Waiting);
+                    assert_eq!(blocker.message.as_ref(), Some(&progress.waiting_reason));
+                    assert!(!progress.waiting_reason.contains("revoke"));
+                    assert_eq!(progress.next_operation.is_some(), responsible == "you");
+                }
+                Ok(())
+            };
+            let refusal = match ending {
+                Ending::UnprovenCheck => Some(("handoff", "check_permission")),
+                Ending::DriftAtReview => Some(("decision", "files")),
+                _ => None,
+            };
+            let refusals = "SELECT coalesce(group_concat(json_extract(detail_json,'$.stage')||':'||
+                json_extract(detail_json,'$.reason')),'none') FROM audit_events
+                WHERE event_code='task_access.local_declined'";
+            if runs_check {
+                fixture.assert_scalar(refusals, "none".to_owned());
+                fixture.assert_scalar(pending, 1_i64);
+                let deciding = task_access()?;
+                assert_eq!(deciding["status"]["state"], "deciding");
+                assert_eq!(deciding["choices"]["completion"], "local");
+                assert_eq!(deciding["pending_decision"]["grant_id"], "trip-access");
+                assert_eq!(review_prompts("awaiting_human_review")?, [false; 3]);
+                review_progress("workflow.local_acceptance_pending", "agentpane")?;
+                assert!(workflow::state(&fixture.store)?.tasks.iter().any(|saved| {
+                    saved.id == task
+                        && saved
+                            .progress
+                            .as_ref()
+                            .is_some_and(|progress| progress.responsible == "agentpane")
+                }));
+            }
+            if human_review {
+                assert_eq!(task_access()?["status"]["state"], "expired");
+                review_progress("workflow.awaiting_human_review", "you")?;
+                fixture.execute("UPDATE tasks SET attention='none' WHERE id=?1", [&task]);
+                review_progress("workflow.awaiting_human_review", "you")?;
+                assert_eq!(review_prompts("awaiting_human_review")?, [true; 3]);
+                fixture.execute("UPDATE snapshots SET complete=0 WHERE kind='accepted'", []);
+                review_progress("workflow.task_access_stale", "you")?;
+                fixture.execute("UPDATE snapshots SET complete=1 WHERE kind='accepted'", []);
+                fixture.execute("UPDATE attempts SET status='held' WHERE id=?1", [attempt]);
+                review_progress("workflow.attempt_held", "you")?;
+            } else if let Some((stage, reason)) = refusal {
+                if runs_check {
+                    std::fs::write(&changed, "Edited after review")?;
+                    assert_eq!(tick("local_result_declined")["reason"], reason);
+                }
+                fixture.assert_scalar(refusals, format!("{stage}:{reason}"));
+                let declined = task_access()?;
+                assert_eq!(declined["status"]["state"], "declined");
+                assert_eq!(declined["status"]["reason"], reason);
+                review_progress("workflow.awaiting_human_review", "you")?;
+                assert_eq!(review_prompts("awaiting_human_review")?, [true; 3]);
+                fixture.assert_scalar(pending, 0_i64);
+                fixture.assert_scalar("SELECT count(*) FROM task_local_acceptance_receipts", 0_i64);
+                fixture.assert_scalar(
+                    &format!(
+                        "SELECT count(*) FROM tasks WHERE id='{task}' AND version={version}
+                        AND lifecycle='awaiting_review' AND attention='needs_human_review'"
+                    ),
+                    1_i64,
+                );
+            } else {
+                let accepted = tick("local_result_accepted");
+                assert_eq!(task_access()?["status"]["state"], "accepted_locally");
+                let decided = task_access()?["status"].clone();
+                assert_eq!(
+                    decided["decided_at"],
+                    fixture
+                        .scalar::<String>("SELECT created_at FROM task_local_acceptance_receipts")
+                );
+                let exact = format!(
+                    "SELECT count(*) FROM task_local_acceptance_receipts r
+                     JOIN attempts a ON a.id=r.attempt_id AND a.accepted_snapshot_id=r.snapshot_id
+                     JOIN tasks t ON t.id=r.task_id AND t.version=r.accepted_version
+                     JOIN audit_events e ON e.operation_id=r.operation_id AND e.actor_kind='service'
+                     JOIN locally_accepted_results v ON v.operation_id=r.operation_id AND v.attempt_id=a.id
+                     JOIN claims c ON c.attempt_id=a.id AND c.task_id=t.id AND c.state='running'
+                     JOIN task_branch_owners o ON o.attempt_id=a.id AND o.state='owned'
+                     WHERE r.operation_id={} AND r.grant_id='trip-access' AND r.candidate_hash='{candidate}'
+                       AND r.reviewed_version={version} AND a.status='done' AND a.human_acceptance_at IS NULL
+                       AND t.lifecycle='done' AND t.attention='none'",
+                    accepted["operation_id"].to_string().replace('"', "'")
+                );
+                fixture.assert_scalar(&exact, 1_i64);
+                let competing = app.execute_human_command(&HumanCommand::HumanReview {
+                    operation_id: "too-late".into(),
+                    task_id: task.clone(),
+                    attempt_id: attempt.into(),
+                    expected_version: version,
+                    decision: "accept".into(),
+                    feedback: String::new(),
+                    carry_plan_approval: false,
+                });
+                assert!(competing.is_err());
+                assert_ne!(app.coordinator_tick()?["action"], "local_result_accepted");
+                fixture.assert_scalar(&exact, 1_i64);
+                let mut db = fixture.connection();
+                for damage in [
+                    "UPDATE audit_events SET new_version=new_version+1 WHERE event_code='task_access.local_accepted'",
+                    "UPDATE attempts SET candidate_hash='other'",
+                    "UPDATE snapshots SET complete=0 WHERE kind='accepted'",
+                    "UPDATE task_access_grants SET state='revoked'",
+                ] {
+                    let tx = db.transaction()?;
+                    assert!(tx.execute(damage, [])? > 0);
+                    let accepted: i64 =
+                        tx.query_row("SELECT count(*) FROM locally_accepted_results", [], |row| {
+                            row.get(0)
+                        })?;
+                    assert_eq!(accepted, 0, "{damage}");
+                }
+                app.execute_human_command(&HumanCommand::Archive {
+                    operation_id: "archive-local".into(),
+                    task_id: task.clone(),
+                    expected_version: version + 1,
+                })?;
+                let archived = task_access()?;
+                assert_eq!(archived["status"], decided);
+                assert!(archived["pending_decision"].is_null());
+                fixture.execute(
+                    "UPDATE audit_events SET new_version=new_version+1 WHERE event_code='task_access.local_accepted'",
+                    [],
+                );
+                assert!(task_access()?["status"].is_null());
+            }
+            fixture.assert_scalar(
+                "SELECT count(*) FROM review_requests WHERE verdict='approved' AND delivery_state='finished'",
+                3_i64,
+            );
+        }
+        let authorized = ending == Ending::Proceed || local;
         fixture.assert_scalar(
-            "SELECT implementation_authorized_at IS NOT NULL FROM trip_structured_plans
-             WHERE reviewed_at IS NOT NULL AND approved_at IS NOT NULL",
-            !revoke,
+            &format!("SELECT p.implementation_authorized_at IS NOT NULL FROM trip_structured_plans p
+                JOIN attempts a ON a.structured_plan_id=p.id AND a.plan_hash=p.plan_hash
+                WHERE a.id='{attempt}' AND p.attempt_id=a.id AND p.reviewed_at IS NOT NULL AND p.approved_at IS NOT NULL"),
+            authorized,
         );
+        let decisions = if authorized { 2_i64 } else { 1_i64 };
         fixture.assert_scalar(
             &format!("SELECT COUNT(*) FROM audit_events WHERE event_code='task_access.decision'
                 AND actor_kind='service' AND entity_id='{task}' AND json_extract(detail_json,'$.grant_id')='trip-access'
-                AND json_extract(detail_json,'$.attempt_id')='{}'", manager.attempt_id),
-            if revoke { 1_i64 } else { 2_i64 },
+                AND json_extract(detail_json,'$.attempt_id')='{attempt}'"),
+            decisions,
         );
+        if access == Access::Reviewed {
+            fixture.assert_scalar(
+                "SELECT count(DISTINCT e.operation_id) FROM audit_events e
+                 JOIN trip_structured_plans p ON p.review_request_id=json_extract(e.detail_json,'$.reviewed_trip.request_id')
+                 WHERE e.event_code='task_access.decision' AND length(json_extract(e.detail_json,'$.reviewed_trip.review_hash'))=64
+                 GROUP BY json_extract(e.detail_json,'$.reviewed_trip.review_hash')
+                 HAVING count(DISTINCT json_extract(e.detail_json,'$.reviewed_trip.access_binding'))=count(*)",
+                decisions,
+            );
+            fixture.assert_scalar(
+                &format!("SELECT spent FROM review_budgets WHERE attempt_id='{attempt}' AND review_kind='plan'"),
+                if revises_plan { 2_i64 } else { 1_i64 },
+            );
+        }
     }
     Ok(())
 }
 
 #[test]
 fn task_access_restart_honors_preferences_scope_and_revocation() -> anyhow::Result<()> {
+    use agentpane::domain::TaskAccessCompletion::{Local, LocalWithFullAccess};
+    for completion in [None, Some(Local), Some(LocalWithFullAccess)] {
+        check_task_access_restart(completion)?;
+    }
+    Ok(())
+}
+
+fn check_task_access_restart(
+    completion: Option<agentpane::domain::TaskAccessCompletion>,
+) -> anyhow::Result<()> {
+    use agentpane::domain::{
+        TaskAccessChecks, TaskAccessChoices, TaskAccessCommands, TaskAccessCompletion,
+        TaskAccessProgression, TaskAccessStart,
+    };
+    let resumes_automatically = completion != Some(TaskAccessCompletion::Local);
     let (fixture, repository) = task_access_fixture("task-access-restart");
     let project = add_project(&fixture, repository, "task-access-restart");
     fixture.execute(
@@ -82294,9 +83717,34 @@ fn task_access_restart_honors_preferences_scope_and_revocation() -> anyhow::Resu
         "UPDATE role_settings SET config_json=?1 WHERE task_id=?2 AND role='plan_reviewer'",
         params![reviewer, task],
     );
-    app.execute_human_command(&task_access_command(&fixture, &task, "grant"))?;
+    let grant = match completion {
+        None => task_access_command(&fixture, &task, "grant"),
+        Some(completion) => task_choices_command(
+            &app,
+            &fixture,
+            &task,
+            "grant",
+            TaskAccessChoices {
+                start: TaskAccessStart::WhenEligible,
+                commands: TaskAccessCommands::Covered,
+                checks: TaskAccessChecks::Reviewed,
+                progression: TaskAccessProgression::ReviewedTrip,
+                completion,
+            },
+        )?,
+    };
+    app.execute_human_command(&grant)?;
+    fixture.assert_scalar(
+        "SELECT count(*) FROM task_local_acceptance WHERE disposition='reserved'",
+        i64::from(completion.is_some()),
+    );
     let dispatch = tick_until(&fixture, &app, "manager_dispatched");
     let session = dispatch["session_id"].as_str().unwrap().to_owned();
+    let context = app.role_context_payload(&app.synthetic_role_context_for_tests(&session)?)?;
+    assert_eq!(
+        context["task"]["task_access"]["mode"] == "unattended",
+        resumes_automatically
+    );
     fixture.execute(
         "UPDATE sessions SET native_session_id='synthetic-manager' WHERE id=?1",
         params![session],
@@ -82338,6 +83786,37 @@ fn task_access_restart_honors_preferences_scope_and_revocation() -> anyhow::Resu
         "UPDATE tasks SET description='Original scope' WHERE id=?1",
         params![task],
     );
+    if completion.is_some() {
+        fixture.execute(
+            "INSERT INTO recovery_records(id,state,detail_json,created_at,updated_at)
+             VALUES('database-restore-hold','resolved_quiescent',?1,'now','now')",
+            params![r#"{"operation_id":"00000000-0000-4000-8000-000000000001"}"#],
+        );
+        assert_ne!(app.coordinator_tick()?["action"], "auto_resume");
+        assert_eq!(
+            resume("restored")?["outcomes"][0]["reason_code"],
+            "restart.task_access_changed"
+        );
+        fixture.execute(
+            "DELETE FROM recovery_records WHERE id='database-restore-hold'",
+            [],
+        );
+    }
+    if !resumes_automatically {
+        assert_ne!(app.coordinator_tick()?["action"], "auto_resume");
+        let batch = app.resume_restart_sessions("limited-batch", None)?;
+        assert_eq!(
+            batch["outcomes"][0]["reason_code"], "restart.explicit_resume_required",
+            "{batch}"
+        );
+        fixture.assert_scalar("SELECT COUNT(*) FROM resume_invocations", 0_i64);
+        let individual = resume("limited-individual")?;
+        assert_eq!(
+            individual["outcomes"][0]["state"], "resumed",
+            "{individual}"
+        );
+        return Ok(());
+    }
     let resumed = tick_until(&fixture, &app, "auto_resume");
     assert_eq!(
         resumed["result"]["outcomes"][0]["state"], "resumed",

@@ -14,7 +14,7 @@ extension DesktopForm {
 }
 
 enum IdeaAction {
-    case save, convert, queue, reviewAccess, start
+    case save, convert, queue, reviewAccess, reviewFullAccess, start
 }
 
 extension J {
@@ -348,7 +348,7 @@ extension DesktopModel {
     }
 
     func saveIdeas(_ form: DesktopForm, action: IdeaAction, review: String, origin: DesktopBinding,
-                   plan: PlanIdeaCheck? = nil) {
+                   plan: PlanIdeaCheck? = nil, choices: TaskChoices? = nil) {
         let items = form.fields.selectedIdeas
         guard origin == binding, editingIdea == form, let first = items.first,
               items.allSatisfy({ $0.validIdea(input: true) && !$0["selection"].mainCheckout }),
@@ -382,7 +382,7 @@ extension DesktopModel {
         if action != .save, let saved = form.fields.unchangedIdea(in: state) {
             closeIdea(form.id, converting: true)
             guard editingIdeaID == nil else { return }
-            convertIdea(saved, action: action, review: review, pins: pins, branch: branch, conversion: conversion)
+            convertIdea(saved, action: action, review: review, pins: pins, branch: branch, conversion: conversion, choices: choices)
             return
         }
         let command: J = ["kind": "save_ideas", "ideas": .array(items)]
@@ -406,11 +406,12 @@ extension DesktopModel {
                 self.showError("Idea saved. Review the current project and Run with choices before creating a task.")
                 return
             }
-            self.convertIdea(saved, action: action, review: review, pins: pins, branch: branch, conversion: conversion)
+            self.convertIdea(saved, action: action, review: review, pins: pins, branch: branch, conversion: conversion, choices: choices)
         }
     }
 
-    private func convertIdea(_ saved: J, action: IdeaAction, review: String, pins: J, branch: J?, conversion: J) {
+    private func convertIdea(_ saved: J, action: IdeaAction, review: String, pins: J, branch: J?, conversion: J,
+                             choices: TaskChoices?) {
         let project = saved["project_id"].text
         let link = state.planOrigin(idea: saved.id)
         guard saved.ideaChoiceIssue(in: state) == nil, let branch, branch.validStartingBranch,
@@ -439,7 +440,7 @@ extension DesktopModel {
             }
             self.openOverview(link.isNull ? .inbox : .tickets, revision: self.state["revision"].text,
                               project: project, task: created.id)
-            guard link.isNull, conversion.isNull, action != .convert, !self.state.invalidPlanOrigins,
+            guard link.isNull, conversion.isNull, action != .convert || choices != nil, !self.state.invalidPlanOrigins,
                   self.state.planOrigin(task: created.id).isNull else { return }
             guard self.page == .inbox, self.task == created, self.projectID == project,
                   self.state.ideaProjectReview(project) == pins, self.quickAddBlock == nil else {
@@ -453,9 +454,14 @@ extension DesktopModel {
                 } else {
                     self.submitTaskStart(.start, detail: review + "\n" + self.state.workspacePlan(for: created).workspaceRunSummary)
                 }
-            case .queue, .reviewAccess:
-                self.beginTaskPreparation(fullAccess: action == .reviewAccess)
-            case .save, .convert: break
+            case .queue: self.beginTaskPreparation()
+            case .reviewFullAccess: self.beginTaskPreparation(fullAccess: true)
+            case .reviewAccess:
+                guard let choices else { self.showError(DesktopError.stale.localizedDescription); return }
+                self.beginTaskPreparation(choices: choices)
+            case .convert:
+                if let choices { self.saveTaskChoices(choices) }
+            case .save: break
             }
         }
         if !busy && pending == nil { keepConversionChoice(convert) }
@@ -781,6 +787,7 @@ struct IdeaEditor: View {
     @State private var branches = LocalBranches()
     @State private var expanded = false
     @State private var fullAccess = false
+    @State private var permissions: TaskChoices?
     @State private var inspected: J = .null
     @State private var issue: String?
     @State private var accessIssue: String?
@@ -795,6 +802,15 @@ struct IdeaEditor: View {
     private var owner: J { model.state.row("projects", first["project_id"].text) }
     private var execution: J { model.state.workflowForProject(owner.id) }
     private var single: Bool { selection["family"] == "single_agent" }
+    private var defaultChoices: TaskChoices { owner.defaultChoices(single: single) }
+    private var choices: TaskChoices { (permissions ?? defaultChoices).applicable(single: single) }
+    private var offersChoices: Bool {
+        !linked && !main && !fullAccess && !owner.isNull && !selection.isNull && accessIssue == nil &&
+            inspected == inspectionKey && issue == nil
+    }
+    private var reviewedChoices: TaskChoices? { offersChoices && choices.needsReview ? choices : nil }
+    private var choicesOverride: TaskChoices? { offersChoices && choices != defaultChoices ? choices : nil }
+    private var reviewsAccess: Bool { fullAccess || reviewedChoices != nil }
     private var main: Bool { selection.mainCheckout }
     private var workflow: TicketWorkflow { TicketWorkflow(task: ["workflow": selection], execution: execution) }
     private var locked: Bool {
@@ -1078,6 +1094,7 @@ struct IdeaEditor: View {
                 guard !linked, origin == model.binding, model.editingIdea == form, id != first["project_id"].text,
                       id.isEmpty || projects.contains(where: { $0.id == id }) else { return }
                 fullAccess = false
+                permissions = nil
                 branches = LocalBranches()
                 update(0) { row in
                     var fields = row.fields
@@ -1105,6 +1122,8 @@ struct IdeaEditor: View {
                     selected["allow_parallel"] = true
                 }
                 if !selected.isNull { model.newIdeaRowID = nil }
+                permissions = selected["workspace_mode"] == "isolated_worktree"
+                    ? permissions?.applicable(single: selected["family"] == "single_agent") : nil
                 update(0) { $0["selection"] = selected }
             }.disabled(main)
         }
@@ -1184,10 +1203,17 @@ struct IdeaEditor: View {
         if !main && !owner.isNull {
             Text("The worktree starts from the selected branch’s eligible local commit at reservation. Local edits stay in the original folder.")
             if !linked {
-                Toggle("Full access for this task", isOn: $fullAccess)
+                Toggle("Full access · You review the result", isOn: $fullAccess)
                     .disabled(!fullAccess && (accessIssue != nil || inspected != inspectionKey || issue != nil))
                 if fullAccess {
                     Text(taskAccessNotice(usesClaude: profiles.contains { $0.1["provider"] == "claude" }))
+                }
+                if offersChoices {
+                    Text("Task permissions").font(.headline)
+                    TaskPermissionPicker(choices: Binding(get: { choices }, set: { permissions = $0 }), single: single)
+                    if choices != defaultChoices {
+                        Button("Use project defaults") { permissions = nil }.desktopAction(.secondary)
+                    }
                 }
                 if let accessIssue, inspected == inspectionKey { Text(verbatim: accessIssue).foregroundColor(studio.muted) }
             }
@@ -1258,7 +1284,7 @@ struct IdeaEditor: View {
         inspected = key
     }
 
-    private var review: String {
+    private func review(access: Bool = false) -> String {
         let baseline = "Starting branch · " + first["startingBranch"].text +
             "\nArgus Prime checks its local commit at reservation. " + localReviewNotice
         if linked {
@@ -1267,7 +1293,8 @@ struct IdeaEditor: View {
         }
         var lines = [owner["display_name"].text, owner["repository_path"].text, baseline,
                      workflow.summary(execution), first.prioritySummary,
-                     fullAccess ? "Full access requires a separate approval." : "Usual prompts"]
+                     access ? (fullAccess ? "Full access requires a separate approval." :
+                        "Task permissions require a separate approval.") : "Usual prompts"]
         if !single {
             for (role, profile) in profiles { lines.append(role.roleTitle + " · " + TicketRole(profile).summary) }
             lines.append(tripReviewTerms)
@@ -1292,19 +1319,23 @@ struct IdeaEditor: View {
                 .keyboardShortcut("s").desktopAction(ready ? .secondary : .primary)
             if available {
                 Button("Create draft") {
-                    model.saveIdeas(form, action: .convert, review: review,
-                                    origin: origin, plan: linked ? planCheck : nil)
+                    model.saveIdeas(form, action: .convert, review: review(),
+                                    origin: origin, plan: linked ? planCheck : nil, choices: choicesOverride)
                 }
             }
         }
         let starting = HStack {
-            Button(fullAccess ? "Review full access…" : "Queue task…") {
-                model.saveIdeas(form, action: fullAccess ? .reviewAccess : .queue, review: review, origin: origin)
-            }.desktopAction(fullAccess ? .primary : .secondary)
-            if !fullAccess {
-                Button("Start") { model.saveIdeas(form, action: .start, review: review, origin: origin) }
-                    .desktopAction(.primary).accessibilityHint("Create a draft and request a start for only this task")
+            if reviewsAccess {
+                Button("Review and authorize…") {
+                    model.saveIdeas(form, action: fullAccess ? .reviewFullAccess : .reviewAccess,
+                                    review: review(access: true), origin: origin, choices: reviewedChoices)
+                }.desktopAction(.secondary)
             }
+            Button("Queue task…") {
+                model.saveIdeas(form, action: .queue, review: review(), origin: origin)
+            }.desktopAction(.secondary)
+            Button("Start") { model.saveIdeas(form, action: .start, review: review(), origin: origin) }
+                .desktopAction(.primary).accessibilityHint("Create a draft and request a start for only this task")
         }
         return VStack(alignment: .leading, spacing: studio.gap) {
             if !emptyTitle, let problem {
@@ -1318,7 +1349,7 @@ struct IdeaEditor: View {
                 }
                 if ready { Text(startEffect).font(studio.secondary).fixedSize(horizontal: false, vertical: true) }
             }
-            if narrow {
+            if narrow || reviewsAccess {
                 saving
                 if ready { starting }
             } else {
@@ -1332,12 +1363,13 @@ struct IdeaEditor: View {
     }
 
     private var startEffect: String {
-        if fullAccess {
-            return "Review Full access separately. Authorization can start this task and use credits even in Manual mode."
-        }
         let mode = owner["queue_paused"].flag
             ? "Manual · Queue task waits for you."
             : "Automatic · Queued work can start immediately."
-        return mode + " Start requests only this task and keeps the mode. Work needs room in the app and project, uses the usual prompts and can use credits."
+        let ordinary = mode + " Start requests only this task and keeps the mode. Both actions use the usual prompts and can use credits."
+        guard reviewsAccess else { return ordinary }
+        return ordinary + (fullAccess || reviewedChoices?.start == .eligible
+            ? " Authorizing can start work even in Manual mode."
+            : " Authorizing follows the project queue.")
     }
 }

@@ -7,9 +7,14 @@ use serde_json::{json, Value};
 pub(super) fn handle(call: &Call<'_>, request: Request) -> Result<Value> {
     match (call.target.task(), request) {
         (None, Request::Inspect {}) => call.read(|db, _, _| queue(db, call.project)),
-        (Some(task), Request::Inspect {}) => {
-            call.read(|db, _, _| task_state(db, call.project, task))
-        }
+        (Some(task), Request::Inspect {}) => call.read(|db, _, _| {
+            task_state(
+                db,
+                &call.app.store.compatibility_bundles,
+                call.project,
+                task,
+            )
+        }),
         (None, Request::SetQueue { paused, impact }) => {
             let intent = call.write()?;
             let command = HumanCommand::SetQueuePaused {
@@ -46,7 +51,12 @@ pub(super) fn handle(call: &Call<'_>, request: Request) -> Result<Value> {
             );
             let intent = call.write()?;
             let verify = |db: &Connection| -> Result<Marker> {
-                let current = task_state(db, call.project, task)?;
+                let current = task_state(
+                    db,
+                    &call.app.store.compatibility_bundles,
+                    call.project,
+                    task,
+                )?;
                 ensure!(
                     current["attempt"] == attempt
                         && current["recoveries"].as_array().is_some_and(|rows| rows
@@ -101,7 +111,12 @@ fn control(call: &Call<'_>, task: &str, attempt: String, pause: bool) -> Result<
         payload: json!({}),
     };
     call.command(command, |tx| {
-        let current = task_state(tx, call.project, task)?;
+        let current = task_state(
+            tx,
+            &call.app.store.compatibility_bundles,
+            call.project,
+            task,
+        )?;
         ensure!(
             current["attempt"] == attempt
                 && current[if pause { "canPause" } else { "canResume" }] == true,
@@ -177,7 +192,12 @@ fn recoveries(db: &Connection, attempt: &str) -> Result<Vec<Value>> {
     Ok(items)
 }
 
-fn task_state(db: &Connection, project: &str, task: &str) -> Result<Value> {
+fn task_state(
+    db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    project: &str,
+    task: &str,
+) -> Result<Value> {
     let mut query = db.prepare(&format!(
         "SELECT substr(t.title,1,513),t.lifecycle,t.attention,a.id,a.phase,a.status,ending.task_id IS NOT NULL,
           EXISTS(SELECT 1 FROM task_start_requests WHERE task_id=t.id),
@@ -219,7 +239,7 @@ fn task_state(db: &Connection, project: &str, task: &str) -> Result<Value> {
         if allowed && recovery && matches!(status.as_deref(), Some("needs_recovery" | "running")) {
             resolutions = recoveries(db, id)?;
         } else if allowed && !pending && !recovery {
-            let controls = workflow::ordinary_control_policy(db, task, Some(id))?;
+            let controls = workflow::ordinary_control_policy(db, bundles, task, Some(id))?;
             can_pause = status.as_deref() == Some("running")
                 && attention == "none"
                 && controls.iter().any(|action| action == "pause_after_role");

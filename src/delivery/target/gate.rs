@@ -12,13 +12,14 @@ use super::{
 use crate::{
     config::InstancePaths,
     delivery::{self, oid, regular},
+    provider_compatibility::BundleSet,
     store::json_hash,
     workflow::{progression, task_access},
     workspace::{branch, reservation},
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+use std::{fs, os::unix::fs::MetadataExt, path::Path, sync::Arc};
 
 pub(crate) mod inherited;
 pub(super) mod inspection;
@@ -577,6 +578,7 @@ fn matches_ready(ready: &Ready, point: &Checkpoint) -> Result<bool> {
 
 fn inspect_approval(
     db: &Connection,
+    bundles: &BundleSet,
     paths: &InstancePaths,
     local: &Local,
     step: Step,
@@ -620,7 +622,7 @@ fn inspect_approval(
         REFRESH
     );
     tx.commit()?;
-    let observed = evidence::observe(db, paths, &ready, point.target.remote.as_ref())?;
+    let observed = evidence::observe(db, bundles, paths, &ready, point.target.remote.as_ref())?;
     ensure!(
         observed.target == point.target && observed.git_hash == point.git_hash,
         REFRESH
@@ -642,6 +644,7 @@ pub(crate) struct Permit {
     attempt: String,
     step: Step,
     local: Option<Local>,
+    bundles: Arc<BundleSet>,
     binding: Option<Binding>,
     ready: Option<Ready>,
 }
@@ -719,7 +722,7 @@ impl Binding {
     }
 }
 
-fn binding(db: &Connection, attempt: &str, source: &Local) -> Result<Binding> {
+fn binding(db: &Connection, bundles: &BundleSet, attempt: &str, source: &Local) -> Result<Binding> {
     let facts: String = db.query_row(
         "SELECT json_array(t.lifecycle,t.attention,t.title,t.description,t.acceptance_criteria_json,
             a.phase,a.configuration_hash,a.configuration_revision,a.plan_hash,a.scope_hash,
@@ -747,18 +750,25 @@ fn binding(db: &Connection, attempt: &str, source: &Local) -> Result<Binding> {
            AND NOT EXISTS(SELECT 1 FROM delivery_blocked_attempts WHERE attempt_id=a.id)",
         [attempt], |r| r.get(0),
     )?;
+    let inherited = inherited::binding(db, attempt)?;
+    let access = if inherited.is_none() && task_access::LimitedAccess::linked(db, attempt)? {
+        task_access::LimitedAccess::target_binding(db, bundles, attempt).context(Held)?
+    } else {
+        access(db, attempt)?
+    };
     Ok(Binding {
         facts,
         workspace: reservation::check_binding(db, attempt)?.context(UNKNOWN)?,
-        access: access(db, attempt)?,
+        access,
         generation: delivery::generation(db, attempt, false)?,
         programs: programs(db, source)?,
-        inherited: inherited::binding(db, attempt)?,
+        inherited,
     })
 }
 
 pub(crate) fn inspect(
     db: &Connection,
+    bundles: &Arc<BundleSet>,
     paths: &InstancePaths,
     attempt: &str,
     step: Step,
@@ -772,15 +782,18 @@ pub(crate) fn inspect(
         attempt: attempt.into(),
         step,
         local,
+        bundles: Arc::clone(bundles),
         binding: None,
         ready: None,
     };
     if let Some(local) = &permit.local {
-        permit.binding = Some(binding(db, attempt, local)?);
+        permit.binding = Some(binding(db, bundles, attempt, local)?);
         inherited::inspect(db, attempt)?;
         match classify(db, local, step)? {
             Status::Ordinary | Status::FinishRound => inspection::verify(db, local)?,
-            Status::CheckApproval => permit.ready = Some(inspect_approval(db, paths, local, step)?),
+            Status::CheckApproval => {
+                permit.ready = Some(inspect_approval(db, bundles, paths, local, step)?)
+            }
             _ => anyhow::bail!(REFRESH),
         }
     }
@@ -791,7 +804,7 @@ impl Permit {
     pub(crate) fn materialize_reviewer(
         &mut self,
         tx: &rusqlite::Transaction<'_>,
-        bundles: &crate::provider_compatibility::BundleSet,
+        bundles: &BundleSet,
         inspected: Option<crate::trip::ReviewerInspection>,
         now: &str,
     ) -> Result<crate::trip::ReadOnlyProfileBoundary> {
@@ -845,7 +858,7 @@ impl Permit {
         );
         if let Some(local) = &self.local {
             ensure!(
-                self.binding.as_ref() == Some(&binding(db, attempt, local)?)
+                self.binding.as_ref() == Some(&binding(db, &self.bundles, attempt, local)?)
                     && progression::can_spend(db, attempt)?
                     && history::active(db, &local.scope)?.is_none(),
                 REFRESH
@@ -938,7 +951,7 @@ impl Reservation {
 
 // The launch owner carries only a digest. A target decision, profile change,
 // task edit or ref rewrite invalidates it even if the commit later returns.
-pub(crate) fn pin(db: &Connection, attempt: &str) -> Result<Option<String>> {
+pub(crate) fn pin(db: &Connection, bundles: &BundleSet, attempt: &str) -> Result<Option<String>> {
     let Some(source) = local(db, attempt)? else {
         return Ok(None);
     };
@@ -953,12 +966,17 @@ pub(crate) fn pin(db: &Connection, attempt: &str) -> Result<Option<String>> {
         (Some(id), true) => ensure!(inspected_base(db, &source, id)? == Status::Ordinary, Held),
         _ => {}
     }
-    let key = binding(db, attempt, &source)?.digest()?;
+    let key = binding(db, bundles, attempt, &source)?.digest()?;
     Ok(Some(json_hash(&(&source, key))?))
 }
 
-pub(crate) fn review_pin(db: &Connection, attempt: &str, request: &str) -> Result<Option<String>> {
-    let Some(pin) = pin(db, attempt)? else {
+pub(crate) fn review_pin(
+    db: &Connection,
+    bundles: &BundleSet,
+    attempt: &str,
+    request: &str,
+) -> Result<Option<String>> {
+    let Some(pin) = pin(db, bundles, attempt)? else {
         return Ok(None);
     };
     ensure!(progression::has_capacity(db, attempt, 0)?, Held);
@@ -1015,7 +1033,9 @@ pub(crate) fn prepare(
         .and_then(Path::parent)
         .context(Held)?;
     let paths = InstancePaths::for_workspace_review(root)?;
-    inspect(&db, &paths, attempt, step).map(Some).context(Held)
+    inspect(&db, &store.compatibility_bundles, &paths, attempt, step)
+        .map(Some)
+        .context(Held)
 }
 
 pub(crate) fn ordinary(db: &Connection, attempt: &str, step: Step) -> Result<()> {

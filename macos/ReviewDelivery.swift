@@ -326,7 +326,9 @@ struct ReviewDelivery: View {
                     Text(verbatim: advisory + ". Open Review target changes on the task before delivery.")
                         .foregroundColor(studio.colors.warning)
                 }
-                Text(comparison.target.single ? "Single agent · Human acceptance and recorded checks" : "TRIP · Acceptance alone does not authorize publication.")
+                Text(comparison.target.single ? "Single agent · Human acceptance and recorded checks" : model.task.acceptedByService
+                     ? "TRIP · Accepted by Argus Prime on this Mac. You decide whether to publish."
+                     : "TRIP · Acceptance alone does not authorize publication.")
                 Text("Review uses your GitHub CLI sign-in. Pushing shares every listed commit, including earlier versions and deleted files. Public repositories are visible to everyone. CI may run. Merge needs separate approval.")
                 Text("Large transfers can take several minutes. An interruption after you send a request can leave the outcome unconfirmed. Checking the outcome won’t resend the request.")
                 TaskPlaces(state: model.state, task: model.task)

@@ -1,6 +1,6 @@
 use super::{
     ensure_preset_definition, execution_configuration_hash, insert_task_rows, project_setup,
-    require_task_state, result, selection_hash, start, validate_preset_profiles,
+    require_task_state, result, selection_hash, start, task_access, validate_preset_profiles,
     writer_profile_revision, TaskDraft, MAX_EXECUTION_CHECKS,
 };
 use crate::domain::OperationResult;
@@ -75,6 +75,7 @@ pub(super) fn create_task_draft(
         1
     };
     crate::workspace::branch::bind(tx, &id, draft.starting_branch, choice)?;
+    task_access::copy_defaults(tx, draft.project_id, &id)?;
     let mut created = result(operation_id, "task", id, Some(version), "created");
     created.detail = serde_json::json!({"family": family});
     if let Some(branch) = draft.starting_branch {
@@ -277,6 +278,7 @@ pub(crate) fn set_task_workflow(
     }
     transaction.execute("UPDATE task_workflow_selections SET preset=?1,reviewer_profile_revision_id=?2 WHERE task_id=?3",
         params![selection.preset.as_str(),selection.reviewer_profile_revision_id,task_id])?;
+    task_access::clear_inapplicable(transaction, task_id)?;
     crate::workspace::reservation::invalidate_default(transaction, task_id)?;
     let changed = transaction.execute(
         "UPDATE tasks SET version=version+1,updated_at=?1,

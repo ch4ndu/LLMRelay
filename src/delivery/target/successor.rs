@@ -258,8 +258,10 @@ pub(super) fn prepare(
             && *quote_version == Some(command.target.task_version),
         STALE
     );
+    let bundles = &app.store.compatibility_bundles;
     let observed = evidence::prepare(
         db,
+        bundles,
         &app.paths,
         ready,
         command,
@@ -284,7 +286,7 @@ pub(super) fn prepare(
     ensure!(quote.version == command.target.task_version, STALE);
     let draft = draft::prepare(app, db, &ready.project, point)?;
     verify_pending_seal(app, db, ready)?;
-    evidence::recheck(db, &app.paths, ready, &observed, remote)?;
+    evidence::recheck(db, bundles, &app.paths, ready, &observed, remote)?;
     Ok(Prepared {
         request: command.request_hash()?,
         evidence: json_hash(saved)?,

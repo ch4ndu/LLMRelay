@@ -1309,7 +1309,7 @@ private struct RestartPanel: View {
             } else if row.resumable {
                 Text("Eligible for another check. Resume continues this session with its original provider.")
             } else if row.exactResume && row.candidate["state"] == "queued_capacity" {
-                Text("Full access was revoked. To resume this session with prompts, choose Open Decisions, then Resume after restart.")
+                Text("This session needs an individual resume. Choose Open Decisions, then Resume after restart.")
             } else if row.decision["reason_code"] == "restart.complete" || row.candidate["state"].oneOf("resumed", "released_fresh_dispatch", "cancelled") {
                 Text("The restart request is closed. Check Sessions for current progress and Decisions for any remaining steps.")
             } else if row.candidate["state"] == "skipped" {

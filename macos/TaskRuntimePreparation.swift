@@ -27,7 +27,7 @@ func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) asyn
         let local = try await RuntimeInspection.inspect(profiles, model: model)
         for (row, profile) in zip(pending, profiles) {
             let role = TaskRuntimeRole(row: row)
-            if let reason = local.issue(profile, role: role.role, expectedVersion: role.version.text, fullAccess: scope.fullAccess) {
+            if let reason = local.issue(profile, role: role.role, expectedVersion: role.version.text, fullAccess: scope.needsGrant) {
                 return .blocked(role.name + " · " + reason)
             }
             if local.installation(profile).mapsFirstUse("trip:" + role.role) {
@@ -44,14 +44,14 @@ func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) asyn
     let admission = setup.row("runtime_admissions", command.body["admission_id"].text)
     let issue: String?
     if command.body["action"] == "authorize_runtime_admission" {
-        issue = try await RuntimeInspection.authorizationIssue(admission, model: model, fullAccess: scope.fullAccess)
+        issue = try await RuntimeInspection.authorizationIssue(admission, model: model, fullAccess: scope.needsGrant)
     } else if command.body["kind"] == "runtime_probe_launch" {
         guard let probe = admission["probes"].items.first(where: { $0["role"] == command.body["role"] })
         else { throw DesktopError.stale }
         let profile = probe["profile"], role = probe["role"].text
         let local = try await RuntimeInspection.inspect([profile], model: model)
         issue = local.issue(profile, role: role, expectedVersion: probe["executable_version"].text,
-                            fullAccess: scope.fullAccess).map { role.roleTitle + " · " + $0 }
+                            fullAccess: scope.needsGrant).map { role.roleTitle + " · " + $0 }
     } else {
         issue = nil
     }
@@ -285,7 +285,7 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
         lines.append("Each tested role can make several requests. Your provider determines the cost. We’ll save each successful result.")
         lines.append(paid.contains { $0.role == "implementer" }
                      ? "Only the Implementer can edit the separate copy." : "These roles can only read the separate copy.")
-        if scope.fullAccess { lines.append(taskAccessNotice(usesClaude: scope.usesClaude)) }
+        if scope.needsGrant { lines.append(scope.accessNotice) }
     }
     if !activations.isEmpty {
         lines.append("Apply these exact choices to this task only. This does not start the task.")

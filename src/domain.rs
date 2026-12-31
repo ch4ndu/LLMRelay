@@ -4092,6 +4092,65 @@ pub enum ReviewFailure {
     DeliveryFailed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAccessStart {
+    FollowQueue,
+    WhenEligible,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAccessCommands {
+    Ordinary,
+    Covered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAccessChecks {
+    Ask,
+    Reviewed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAccessProgression {
+    Manual,
+    ReviewedTrip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAccessCompletion {
+    Human,
+    Local,
+    LocalWithFullAccess,
+}
+
+/// Saved choices authorize nothing. Every field is required so that an incomplete choice is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAccessChoices {
+    pub start: TaskAccessStart,
+    pub commands: TaskAccessCommands,
+    pub checks: TaskAccessChecks,
+    pub progression: TaskAccessProgression,
+    pub completion: TaskAccessCompletion,
+}
+
+impl Default for TaskAccessChoices {
+    fn default() -> Self {
+        Self {
+            start: TaskAccessStart::FollowQueue,
+            commands: TaskAccessCommands::Ordinary,
+            checks: TaskAccessChecks::Ask,
+            progression: TaskAccessProgression::Manual,
+            completion: TaskAccessCompletion::Human,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HumanCommand {
@@ -4319,6 +4378,20 @@ pub enum HumanCommand {
         task_id: String,
         expected_version: i64,
         scope_hash: String,
+    },
+    SetTaskAccessChoices {
+        operation_id: String,
+        task_id: String,
+        expected_version: i64,
+        choices: TaskAccessChoices,
+    },
+    AuthorizeTaskAccessChoices {
+        operation_id: String,
+        task_id: String,
+        expected_version: i64,
+        scope_hash: String,
+        starting_commit: String,
+        choices: TaskAccessChoices,
     },
     RevokeTaskAccess {
         operation_id: String,
@@ -4721,6 +4794,8 @@ impl HumanCommand {
             | Self::UpdateTask { operation_id, .. }
             | Self::DeleteDraftTask { operation_id, .. }
             | Self::AuthorizeTaskAccess { operation_id, .. }
+            | Self::SetTaskAccessChoices { operation_id, .. }
+            | Self::AuthorizeTaskAccessChoices { operation_id, .. }
             | Self::RevokeTaskAccess { operation_id, .. }
             | Self::EndTask { operation_id, .. }
             | Self::RetryEndTask { operation_id, .. }

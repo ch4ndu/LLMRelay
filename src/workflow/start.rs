@@ -108,7 +108,11 @@ pub(crate) fn invalidate_restored(tx: &Transaction<'_>, now: &str) -> Result<()>
     Ok(())
 }
 
-pub(super) fn require_available(db: &Connection, task: &str) -> Result<()> {
+pub(super) fn require_available(
+    db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    task: &str,
+) -> Result<()> {
     if restore_held(db)? {
         bail!("Start is disabled by the database restore hold.")
     }
@@ -117,8 +121,8 @@ pub(super) fn require_available(db: &Connection, task: &str) -> Result<()> {
             "Start is already pending for this task. Withdraw it before requesting another start."
         )
     }
-    if task_access::has_grant(db, task)? {
-        bail!("This task already has a Full access authorization. Revoke it before using Start.")
+    if task_access::requires_grant(db, task)? {
+        task_access::require_explicit_start(db, bundles, task)?;
     }
     if let Some(reason) = task_execution_retirement_problem(db, task)? {
         bail!("{reason}")
@@ -166,13 +170,22 @@ pub(crate) fn reviewed_branch(
 
 pub(super) fn record(
     tx: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     reviewed: task_access::Scope,
     task: &str,
     version: i64,
     operation_id: &str,
     branch: Option<&str>,
 ) -> Result<()> {
-    let scope = task_access::reviewed_start_hash(tx, task, &reviewed)?;
+    let scope = task_access::start_request_hash(
+        tx,
+        bundles,
+        task,
+        version,
+        operation_id,
+        branch,
+        &reviewed,
+    )?;
     tx.execute(
         "INSERT INTO task_start_requests(task_id,start_id,version,scope_hash,branch) VALUES(?1,?2,?3,?4,?5)",
         params![task, operation_id, version, scope, branch],
@@ -225,7 +238,7 @@ pub(super) fn withdraw(
     Ok(withdrawn)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Request {
     pub id: String,
     pub version: i64,
@@ -234,6 +247,23 @@ pub(crate) struct Request {
 }
 
 impl Request {
+    pub(crate) fn read(db: &Connection, task: &str) -> Result<Option<Self>> {
+        Ok(db
+            .query_row(
+                "SELECT start_id,version,scope_hash,branch FROM task_start_requests WHERE task_id=?1",
+                [task],
+                |row| {
+                    Ok(Self {
+                        id: row.get(0)?,
+                        version: row.get(1)?,
+                        scope_hash: row.get(2)?,
+                        branch: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     pub(crate) fn current(&self, db: &Connection, task: &str, version: i64) -> Result<bool> {
         if self.version != version || super::uses_original_folder(db, task)? {
             return Ok(false);

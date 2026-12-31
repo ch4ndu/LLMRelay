@@ -137,7 +137,7 @@ pub(in crate::mobile) fn queue(app: &Application, scope: &Scope, query: Queue) -
     let mut tasks = Vec::new();
     for summary in ranked.into_values().skip(skip).take(query.limit as usize) {
         check_deadline(start)?;
-        tasks.push(summary.task(&db)?);
+        tasks.push(summary.task(app, &db)?);
     }
     let features = serde_json::from_value(serde_json::to_value(&scope.config.features)?)?;
     let page = serde_json::to_value(Page {

@@ -127,9 +127,13 @@ pub struct ReviewDispatch {
 }
 
 impl ReviewDispatch {
-    pub(crate) fn require_reserved(&self, db: &Connection) -> Result<()> {
-        target_admission::review(db, &self.attempt_id, &self.request_id)?;
-        if gate::pin(db, &self.attempt_id)?.is_some() {
+    pub(crate) fn require_reserved(
+        &self,
+        db: &Connection,
+        bundles: &crate::provider_compatibility::BundleSet,
+    ) -> Result<()> {
+        target_admission::review(db, bundles, &self.attempt_id, &self.request_id)?;
+        if gate::pin(db, bundles, &self.attempt_id)?.is_some() {
             anyhow::ensure!(
                 db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM review_requests WHERE id=?1 AND attempt_id=?2

@@ -39,7 +39,7 @@ struct QueuePreview {
             if readiness == .requested { return "Start requested" }
             if prepareOnly { return agentCheck ? "Agent check · Prepare only" : "Prepare only" }
             if agentCheck { return "Agent check" }
-            if task["task_access"]["state"] == "active" { return "Full access" }
+            if task["task_access"]["state"] == "active" { return task["task_access"].accessTitle }
             return nil
         }
     }
@@ -99,7 +99,8 @@ struct QueuePreview {
                 readiness = .waiting
                 reason = wait
             } else if readiness == .manual {
-                reason = "Open the task to choose Start or Prepare only."
+                reason = task["task_access"].waitsForStart ? "Authorized. Open the task to choose Start."
+                    : "Open the task to choose Start or Prepare only."
             } else if readiness == .unknown {
                 reason = "Refresh the board to check this task."
             } else if blocker["code"] == decision["reason_code"],
@@ -257,7 +258,7 @@ private struct QueueSheet: View {
                         let detail = """
                         \(project["display_name"].text)
                         \(draft.effect(previous: preview.limits, reset: reset))
-                        \(project["queue_paused"].flag ? "Manual" : "Automatic") starts stay in place. Full access counts toward automatic starts. Running work continues.
+                        \(project["queue_paused"].flag ? "Manual" : "Automatic") starts stay in place. Tasks authorized to start in Manual mode count toward automatic starts. Running work continues.
 
                         Current queue
                         \(preview.summary)
@@ -305,7 +306,7 @@ private struct QueueSheet: View {
                             } else if limits == nil {
                                 Text("Refresh or check for a service update to manage run limits.").foregroundColor(studio.colors.warning)
                             }
-                            Text("Start requests, approved agent checks and tasks with Full access can use credits even in Manual mode. Start needs app and project places and does not count toward automatic starts. Prepare only pauses before agent work.")
+                            Text("Start requests, approved agent checks and tasks authorized to start when eligible can use credits even in Manual mode. Start needs app and project places and does not count toward automatic starts. Prepare only pauses before agent work.")
                                 .font(.callout).foregroundColor(studio.muted)
                             Text(providerPromptNotice).font(.callout).foregroundColor(studio.muted)
                         }.studioCard()

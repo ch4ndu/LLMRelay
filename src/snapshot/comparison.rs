@@ -41,7 +41,7 @@ pub(crate) struct Request {
 
 // Single agent keeps its candidate on acceptance. TRIP freezes a separate
 // accepted snapshot and older TRIP attempts have no workflow_run_bindings row.
-// ?5 requires the additional acceptance and isolation checks for both exports.
+// ?5 adds the isolation checks for both exports. accepted_sql adds the decision.
 macro_rules! inventory_sql {
     (bound) => {
         "
@@ -76,7 +76,7 @@ macro_rules! inventory_sql {
                            OR json_extract(entry.value,'$.hash')=json_extract(f.value,'$.digest'))))))
       AND (?6 IS NULL OR p.id=?6)
       AND (?5=0 OR (
-          t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+          t.lifecycle='done' AND a.status='done'
           AND a.accepted_snapshot_id=s.id AND w.base_revision=a.base_revision
           AND COALESCE(sel.workspace_mode,'isolated_worktree')='isolated_worktree'
           AND (sel.family IS NULL OR sel.family=COALESCE(run.family,'trip'))
@@ -114,10 +114,15 @@ macro_rules! inventory_sql {
 
 const CURRENT: &str = concat!(inventory_sql!(), " AND s.manifest_hash=a.candidate_hash");
 
+fn accepted_sql(db: &Connection) -> Result<String> {
+    let accepted = crate::workflow::task_access::accepted_result(db)?.accepted;
+    Ok(format!("{CURRENT} AND {accepted}"))
+}
+
 pub(crate) fn accepted_manifest(db: &Connection, target: &Request) -> Result<SnapshotManifest> {
     let (raw, repository): (String, String) = db
         .query_row(
-            CURRENT,
+            &accepted_sql(db)?,
             params![
                 target.task_id,
                 target.attempt_id,
@@ -516,7 +521,9 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
     ];
     let historical = matches!(view, View::Comparison | View::SinceReview(_))
         && crate::workspace::branch::managed(&*store.lock()?, &request.attempt_id)?;
-    let comparison = if historical {
+    let comparison = if export {
+        Some(accepted_sql(&*store.lock()?)?)
+    } else if historical {
         Some(format!("{CURRENT} UNION ALL {LOCAL_ROUND}"))
     } else {
         (view == View::Comparison).then(comparison_sql)

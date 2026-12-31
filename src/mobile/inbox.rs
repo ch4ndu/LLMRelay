@@ -4,6 +4,7 @@ use super::summary::{self, Current, Reason as Wait, EFFECTIVE, TASKS};
 use super::transport::Failure;
 use crate::operations::Application;
 use crate::store::json_hash;
+use crate::workflow::task_access::records_local_decisions;
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -288,6 +289,19 @@ struct Event {
     outcome: &'static str,
 }
 
+// These rows join the journal's visible runs, so they add no task or detail of their own.
+const LOCAL_DECISIONS: &str = "
+            UNION ALL SELECT x.task_id,r.created_at,'local:accepted','local:'||r.operation_id
+                FROM runs x JOIN task_local_acceptance_receipts r ON r.attempt_id=x.id AND r.task_id=x.task_id
+            UNION ALL SELECT x.task_id,e.created_at,'local:declined','local:'||e.id
+                FROM runs x JOIN task_local_acceptance l ON l.reserved_attempt=x.id AND l.task_id=x.task_id
+                  AND l.disposition='retired'
+                JOIN audit_events e ON e.entity_kind='task' AND e.entity_id=x.task_id
+                WHERE e.event_code='task_access.local_declined' AND e.actor_kind='service'
+                  AND CASE WHEN json_valid(e.detail_json)
+                    THEN json_extract(e.detail_json,'$.grant_id')=l.grant_id
+                      AND json_extract(e.detail_json,'$.attempt_id')=x.id ELSE 0 END";
+
 fn journal(
     db: &Connection,
     project: &str,
@@ -297,6 +311,11 @@ fn journal(
 ) -> Result<Value> {
     // Match task_activity ownership without materializing its free-form detail.
     // Include both ends of a wait, even after the observation was resolved.
+    let local_decisions = if records_local_decisions(db)? {
+        LOCAL_DECISIONS
+    } else {
+        ""
+    };
     let mut statement = db.prepare(&format!(
         "WITH visible AS (
             SELECT t.id,t.title,t.project_id {TASKS}
@@ -344,7 +363,7 @@ fn journal(
                 WHERE resolved_at IS NOT NULL
             UNION ALL SELECT task_id,created_at,'permission','request:'||id FROM permissions
             UNION ALL SELECT task_id,decided_at,'decision:'||COALESCE(decision_kind,''),'decision:'||id
-                FROM permissions WHERE decided_at IS NOT NULL
+                FROM permissions WHERE decided_at IS NOT NULL{local_decisions}
         )
         SELECT e.task,v.title,e.at,substr(e.code,1,96) FROM events e LEFT JOIN visible v ON v.id=e.task
         ORDER BY julianday(e.at) DESC,e.sort_id DESC LIMIT {}",
@@ -378,6 +397,8 @@ fn outcome(code: &str) -> &'static str {
         "end:failed" => "Attempt failed",
         "end:cancelled" => "Attempt cancelled",
         "human:accepted" => "Result accepted",
+        "local:accepted" => "Accepted locally",
+        "local:declined" => "Local acceptance declined",
         "human:plan_approved" => "Plan approved",
         "human:plan_changes_requested" => "Plan changes requested",
         "human:implementation_authorized" => "File changes authorized",

@@ -4221,6 +4221,7 @@ impl Store {
             .to_owned();
         let mut reader = Self::open_current_readonly(Path::new(&path))?;
         reader.cleanup = Arc::clone(&self.cleanup);
+        reader.compatibility_bundles = Arc::clone(&self.compatibility_bundles);
         reader.readers = self.readers.clone();
         Ok(reader)
     }
@@ -6252,6 +6253,7 @@ impl Store {
         let inherited = if inspected.is_none() {
             Some(gate::inherited::Inspection::session(
                 &connection,
+                &self.compatibility_bundles,
                 session_id,
             )?)
         } else {
@@ -6276,7 +6278,7 @@ impl Store {
                 .optional()?
             {
                 require_session_worktree(&transaction, session_id)?;
-                inherited.recheck(&transaction, &attempt)?;
+                inherited.recheck(&transaction, &self.compatibility_bundles, &attempt)?;
                 gate::ordinary(&transaction, &attempt, TargetStep::InitialWork)?;
             }
         }
@@ -6697,7 +6699,11 @@ impl Store {
         }
         if let Some(session) = &checked {
             gate::inherited::inspect(&read, &session.attempt).context(gate::Held)?;
-            if !crate::workflow::task_access::can_advance_in(&read, &session.attempt)? {
+            if !crate::workflow::task_access::can_advance_in(
+                &read,
+                &self.compatibility_bundles,
+                &session.attempt,
+            )? {
                 bail!("The task's access changed before launch. Refresh the task and review its permissions.")
             }
             crate::workspace::setup::require_ready(&read, &session.attempt)?;
@@ -6733,7 +6739,12 @@ impl Store {
                 session_id,
                 &self.compatibility_bundles,
             )?;
-            target_admission::spawn(&connection, session_id, transcript_epoch)?;
+            target_admission::spawn(
+                &connection,
+                &self.compatibility_bundles,
+                session_id,
+                transcript_epoch,
+            )?;
             require_session_worktree(&connection, session_id)?;
             if reviewer.is_some() {
                 crate::delivery::round::require(&connection, &attempt)?;
@@ -6742,9 +6753,17 @@ impl Store {
                 bail!("Finish the local review commit before launching another role.")
             }
             if prepared {
-                crate::workflow::task_access::recheck_prepared_access(&connection, &attempt)?;
+                crate::workflow::task_access::recheck_prepared_access(
+                    &connection,
+                    &self.compatibility_bundles,
+                    &attempt,
+                )?;
             } else {
-                if !crate::workflow::task_access::can_advance_in(&connection, &attempt)? {
+                if !crate::workflow::task_access::can_advance_in(
+                    &connection,
+                    &self.compatibility_bundles,
+                    &attempt,
+                )? {
                     bail!("The task's access changed before launch. Refresh the task and review its permissions.")
                 }
                 crate::workspace::setup::require_ready(&connection, &attempt)?;
@@ -9294,7 +9313,13 @@ impl Store {
         let target_pin = if dry_run {
             None
         } else {
-            target_admission::launch(&transaction, attempt_id, role, target.as_ref())?
+            target_admission::launch(
+                &transaction,
+                &self.compatibility_bundles,
+                attempt_id,
+                role,
+                target.as_ref(),
+            )?
         };
         if !dry_run {
             transaction.execute("INSERT INTO launch_permits(id,attempt_id,role,settings_revision,state,created_at,validation_dispatch,setup_permit_id,lane_id) VALUES(?1,?2,?3,?4,'issued',?5,?6,?7,?8)",params![permit_id,attempt_id,role.to_string(),revision,Utc::now().to_rfc3339(),validation_dispatch,setup_permit_id,lane_id])?;
@@ -9346,7 +9371,7 @@ impl Store {
                 [intent_id],
                 |r| r.get(0),
             )?;
-            gate::inherited::Inspection::read(&reader, &attempt)?
+            gate::inherited::Inspection::read(&reader, &self.compatibility_bundles, &attempt)?
         };
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -9466,8 +9491,9 @@ impl Store {
         }
         let permit_id = uuid::Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        inherited.recheck(&transaction, &attempt_id)?;
-        let target_pin = target_admission::launch(&transaction, &attempt_id, role, None)?;
+        let bundles = &self.compatibility_bundles;
+        inherited.recheck(&transaction, bundles, &attempt_id)?;
+        let target_pin = target_admission::launch(&transaction, bundles, &attempt_id, role, None)?;
         transaction.execute("INSERT INTO launch_permits(id,attempt_id,role,settings_revision,switch_intent_id,state,created_at,validation_dispatch,setup_permit_id,lane_id) VALUES(?1,?2,?3,?4,?5,'issued',?6,?7,?8,?9)",params![permit_id,attempt_id,role_text,revision,intent_id,now,validation_dispatch,setup_permit_id,old_lane])?;
         if validation_dispatch {
             let changed = transaction.execute(
@@ -9794,7 +9820,9 @@ impl Store {
         )?;
         Self::require_consistent_resume_history(&transaction, &attempt_id)?;
         anyhow::ensure!(
-            gate::pin(&transaction, &attempt_id).context(gate::Held)? == context.target_pin,
+            gate::pin(&transaction, &self.compatibility_bundles, &attempt_id)
+                .context(gate::Held)?
+                == context.target_pin,
             gate::Held
         );
         let main = config.security_policy.get("checkout_scope").is_some();
@@ -10159,11 +10187,14 @@ impl Store {
         }
         target_admission::bind_session(
             &transaction,
+            &self.compatibility_bundles,
             &context.session_id,
             &context.transcript_epoch,
         )?;
         anyhow::ensure!(
-            gate::pin(&transaction, &attempt_id).context(gate::Held)? == context.target_pin,
+            gate::pin(&transaction, &self.compatibility_bundles, &attempt_id)
+                .context(gate::Held)?
+                == context.target_pin,
             gate::Held
         );
         transaction.commit()?;
@@ -13953,8 +13984,11 @@ impl Store {
         prompt_hash: Option<&str>,
     ) -> Result<BrowserLaunchReservation> {
         self.require_execution_unheld("session resume reservations")?;
-        let inherited =
-            gate::inherited::Inspection::session(&self.admission_connection()?, session_id);
+        let inherited = gate::inherited::Inspection::session(
+            &self.admission_connection()?,
+            &self.compatibility_bundles,
+            session_id,
+        );
         self.check_checkout_preparation(launch.security_policy.get("checkout_scope"))?;
         {
             let connection = self.lock()?;
@@ -13982,7 +14016,11 @@ impl Store {
             params![session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
         )?;
         Self::require_consistent_resume_history(&transaction, &admission_attempt)?;
-        inherited?.recheck(&transaction, &admission_attempt)?;
+        inherited?.recheck(
+            &transaction,
+            &self.compatibility_bundles,
+            &admission_attempt,
+        )?;
         gate::ordinary(&transaction, &admission_attempt, TargetStep::FreshWork)?;
         let main = launch.security_policy.get("checkout_scope").is_some();
         let task: String = transaction.query_row(
@@ -14424,7 +14462,12 @@ impl Store {
             crate::review::reserve_review_resume(&transaction, session_id, epoch, false)?;
         }
         transaction.execute("UPDATE review_requests SET resume_count=resume_count+1,updated_at=?1 WHERE session_id=?2 AND delivery_state='delivered'",params![now,session_id])?;
-        target_admission::bind_session(&transaction, session_id, epoch)?;
+        target_admission::bind_session(
+            &transaction,
+            &self.compatibility_bundles,
+            session_id,
+            epoch,
+        )?;
         gate::ordinary(&transaction, &admission_attempt, TargetStep::FreshWork)?;
         transaction.commit()?;
         Ok(BrowserLaunchReservation::Reserved)
@@ -14598,7 +14641,12 @@ impl Store {
         let read = connection.transaction()?;
         let check_reservation = |tx: &Transaction<'_>| -> Result<Option<BrowserLaunchReservation>> {
             if let Some(admission) = restart_admission {
-                require_current_restart_admission(tx, session_id, admission)?;
+                require_current_restart_admission(
+                    tx,
+                    &self.compatibility_bundles,
+                    session_id,
+                    admission,
+                )?;
             }
             let attempt: String = tx.query_row(
                 "SELECT g.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
@@ -14619,7 +14667,11 @@ impl Store {
             return Ok(existing);
         }
         let inherited = if launch.role.is_reviewer() {
-            Some(gate::inherited::Inspection::session(&read, session_id)?)
+            Some(gate::inherited::Inspection::session(
+                &read,
+                &self.compatibility_bundles,
+                session_id,
+            )?)
         } else {
             None
         };
@@ -14708,7 +14760,7 @@ impl Store {
             params![session_id], |row| Ok((row.get(0)?,row.get(1)?))
         )?;
         if let Some(inherited) = inherited {
-            inherited.recheck(&tx, &admission_attempt)?;
+            inherited.recheck(&tx, &self.compatibility_bundles, &admission_attempt)?;
         }
         let main = launch.security_policy.get("checkout_scope").is_some();
         let task: String = tx.query_row(
@@ -14952,9 +15004,9 @@ impl Store {
             crate::review::reserve_review_resume(&tx, session_id, epoch, retained.is_some())?;
         }
         tx.execute("UPDATE review_requests SET resume_count=resume_count+1,updated_at=?1 WHERE session_id=?2 AND delivery_state='delivered'",params![now,session_id])?;
-        target_admission::bind_session(&tx, session_id, epoch)?;
+        target_admission::bind_session(&tx, &self.compatibility_bundles, session_id, epoch)?;
         if let Some(turn) = retained {
-            target_admission::review(&tx, &attempt, &turn.request)?;
+            target_admission::review(&tx, &self.compatibility_bundles, &attempt, &turn.request)?;
         } else if let Some(permit) = &target {
             permit
                 .recheck_binding(&tx, &attempt, TargetStep::FreshWork)
@@ -17118,6 +17170,7 @@ impl Store {
             }
             crate::workflow::task_access::add_task_guidance(
                 &connection,
+                &self.compatibility_bundles,
                 &context.attempt_id,
                 &mut value["task"],
             )?;
@@ -17747,6 +17800,7 @@ impl Store {
         let admission = admission?;
         target_admission::single(
             &transaction,
+            &self.compatibility_bundles,
             &context.attempt_id,
             TargetStep::FreshWork,
             admission.as_ref(),
@@ -17982,6 +18036,7 @@ impl Store {
         }
         target_admission::bind_session(
             &transaction,
+            &self.compatibility_bundles,
             &context.session_id,
             &context.transcript_epoch,
         )?;
@@ -18025,6 +18080,7 @@ impl Store {
         let admission = admission?;
         target_admission::single(
             &transaction,
+            &self.compatibility_bundles,
             &context.attempt_id,
             TargetStep::InitialWork,
             admission.as_ref(),
@@ -18164,6 +18220,7 @@ impl Store {
         bind_codex_proof(&transaction, &context.session_id, &now)?;
         target_admission::bind_session(
             &transaction,
+            &self.compatibility_bundles,
             &context.session_id,
             &context.transcript_epoch,
         )?;
@@ -18444,6 +18501,7 @@ fn install_current_extensions(tx: &Transaction<'_>) -> Result<()> {
         tx.execute_batch(CHAT_PLAN_SCHEMA)?;
     }
     tx.execute_batch(include_str!("workflow/progression.sql"))?;
+    tx.execute_batch(include_str!("workflow/task_access/terms.sql"))?;
     tx.execute_batch(task_reports::SCHEMA)?;
     tx.execute_batch(include_str!("scheduler/run_controls.sql"))?;
     Ok(())

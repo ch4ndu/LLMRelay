@@ -118,7 +118,7 @@ struct SessionProgress: View {
         if !task.isolatedTask || session["lane_id"] != "default" {
             Text("Provider changes here require a single Implementer in a separate workspace.")
         } else if task["task_access"]["state"].oneOf("active", "blocked") {
-            Text("Full access belongs to the original team. Revoke it in the task Overview before changing providers.")
+            Text("This task’s permission belongs to the original team. Revoke it in the task Overview before changing providers.")
         } else if scope.taskID == task.id && scope.projectID == agent.project.id && scope.sessionID == agent.id {
             HandoffEditor(scope: scope, agent: agent, checkpoint: checkpoint)
                 .id([checkpoint.id, session["transcript_epoch"].text])
@@ -413,7 +413,7 @@ private struct HandoffEditor: View {
                        "snapshot_id": checkpoint["id"], "handoff": handoff, "expected_task_version": task["version"]]
         let detail = """
         Replace \(agent.providerName) with \(choice.summary) for this task. Revoke the old Implementer’s access and retire its provider holds. Any queued guidance can follow the replacement.
-        The new agent can edit \(session["launch"]["cwd"].text) and use credits when work resumes. Full access does not transfer.
+        The new agent can edit \(session["launch"]["cwd"].text) and use credits when work resumes. Task permissions do not transfer.
         \(agent.details)
         Checkpoint \(checkpoint.id) · \(checkpoint["manifest_hash"].text)
 

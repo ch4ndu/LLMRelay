@@ -455,6 +455,7 @@ struct ComparisonRun {
     id: String,
     created_at: String,
     status: String,
+    accepted: bool,
     accepted_at: Option<String>,
     workflow: Option<String>,
     preset: Option<String>,
@@ -628,12 +629,13 @@ fn read_tasks(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut tasks = Vec::with_capacity(rows.len());
-    let mut attempts = connection.prepare(
+    let accepted = crate::workflow::task_access::accepted_result(connection)?.accepted;
+    let mut attempts = connection.prepare(&format!(
         "SELECT a.id,a.created_at,a.status,a.human_acceptance_at,b.family,b.definition_id,
-                a.candidate_hash,a.selected_checks_revision,a.workflow_version
+                a.candidate_hash,a.selected_checks_revision,a.workflow_version,{accepted}
          FROM attempts a LEFT JOIN workflow_run_bindings b ON b.attempt_id=a.id
          WHERE a.task_id=?1 ORDER BY a.created_at,a.id",
-    )?;
+    ))?;
     for (mut task, has_attempts, has_recipe) in rows {
         if has_recipe {
             task.recipe_attribution = read_recipe_attribution(connection, &task.id, None)?;
@@ -648,6 +650,7 @@ fn read_tasks(
                     id: row.get(0)?,
                     created_at: row.get(1)?,
                     status: row.get(2)?,
+                    accepted: row.get(9)?,
                     accepted_at: row.get(3)?,
                     workflow: {
                         let family = crate::workflow::usage_workflow_family(
@@ -1123,7 +1126,7 @@ fn evidence_row(
 }
 
 fn unit_outcome(unit: &ComparisonUnit<'_>, cohort: ComparisonCohort) -> &'static str {
-    let accepted = unit.runs.iter().any(|run| run.accepted_at.is_some());
+    let accepted = unit.runs.iter().any(|run| run.accepted);
     if accepted {
         return "accepted";
     }
@@ -1652,7 +1655,7 @@ fn check_facts(
     let selected = statement
         .query_map(params![run.id, revision], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let accepted = run.accepted_at.is_some();
+    let accepted = run.accepted;
     let accepted_checks = result
         .as_ref()
         .filter(|r| accepted && r.state == "accepted")

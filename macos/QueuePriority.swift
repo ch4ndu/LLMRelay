@@ -153,6 +153,9 @@ struct QueueProgress {
            recorded.map({ accepted >= $0 }) ?? true {
             change = "Result accepted"
             date = accepted
+        } else if let accepted = task.serviceAcceptanceDate, recorded.map({ accepted >= $0 }) ?? true {
+            change = "Argus Prime accepted the result on this Mac"
+            date = accepted
         } else {
             change = recorded == nil ? "Last step unavailable" : Self.event(progress["last_meaningful_event"].text)
             date = recorded

@@ -971,6 +971,11 @@ private struct RepositorySettings: View {
             if context.execution.singleAgentReady && context.execution.tripReady {
                 WorkflowDefault(context: context, execution: context.execution).studioCard()
             }
+            ForEach(["trip", "single_agent"], id: \.self) { family in
+                TaskPermissionDefault(context: context, family: family, blocked: changed || !validSettings) { reply in
+                    original["version"] = reply["result"]["version"]
+                }.studioCard()
+            }
             VStack(alignment: .leading, spacing: studio.gap) {
                 Label("Report reminders", systemImage: "bell").font(.title3.bold())
                 Toggle("Remind agents to submit reports", isOn: $reminders)
@@ -1130,6 +1135,50 @@ private struct WorkflowDefault: View {
             return receipt["entity_kind"] == "project_workflow_default" && receipt["entity_id"] == command["project_id"] &&
                 receipt["state"] == command["family"] && receipt["version"].follows(command["expected_version"])
         })
+    }
+}
+
+@MainActor
+private struct TaskPermissionDefault: View {
+    @Environment(\.studio) private var studio
+    let context: ProjectContext
+    let family: String
+    let blocked: Bool
+    let saved: (J) -> Void
+    @State private var edited: TaskChoices?
+
+    private var single: Bool { family == "single_agent" }
+    private var workflow: String { single ? "Single agent" : "TRIP" }
+
+    var body: some View {
+        let current = context.project.defaultChoices(single: single)
+        let choices = edited ?? current
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Label("\(workflow) permissions for new tasks", systemImage: "lock.shield").font(.title3.bold())
+            TaskPermissionPicker(choices: Binding(get: { choices }, set: { edited = $0 }), single: single, allowsFullAccess: false)
+            Text("New drafts in a separate workspace copy these choices. Existing tasks stay unchanged. You review and authorize each task separately.")
+                .font(studio.secondary).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Save \(workflow) permissions") { save(choices) }
+                    .desktopAction(.secondary).disabled(blocked || choices == current || context.mutationIssue != nil)
+                if choices != current { Button("Discard changes") { edited = nil }.desktopAction(.secondary) }
+            }
+        }
+        .protectEdits(context.model, name: "\(workflow) task permissions", when: choices != current)
+    }
+
+    private func save(_ choices: TaskChoices) {
+        guard choices.allowed(single: single), !choices.includesFullAccess else {
+            context.model.showError("Choose Full access with a separate local decision on each task.")
+            return
+        }
+        var settings = context.project["settings"]
+        settings["task_permissions"] = [family: choices.value]
+        context.configure(["kind": "update_project_settings", "settings": settings], "Save \(workflow) permissions",
+                          choices.summary(single: single) + "\n\nNew drafts copy these choices. Saving authorizes nothing and starts no work.") { reply in
+            edited = nil
+            saved(reply)
+        }
     }
 }
 
