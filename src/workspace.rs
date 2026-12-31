@@ -5,6 +5,7 @@ use std::process::Command;
 
 pub(crate) mod admission;
 pub(crate) mod branch;
+pub(crate) mod chat;
 pub mod cleanup;
 pub(crate) mod overlay;
 pub(crate) mod reservation;

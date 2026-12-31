@@ -15,7 +15,11 @@ private actor BoardService {
     private var heldRoute: String?
     private var held: CheckedContinuation<Void, Error>?
     private(set) var fullReads = 0
+    private var chat = J.null, chatReview = J.null
+    private(set) var chatReviewReads = 0
     var holding: Bool { held != nil }
+
+    func offer(chat: J, review: J) { (self.chat, chatReview) = (chat, review) }
 
     // Holds only the next reply on the route, with the state it read before waiting.
     func advance(to revision: Int, taskVersion: Int = 1, attempt: J = .null, stamp: String? = BoardService.stamp,
@@ -39,6 +43,9 @@ private actor BoardService {
         } else if route == "/api/desktop-target" {
             body = ["outcome": "current", "attention_id": "setup", "target": Self.alert,
                     "incarnation": .string(identity.incarnation), "revision": .string(String(revision))]
+        } else if route == DesktopRequest.chatReviewPath {
+            chatReviewReads += 1
+            for (key, value) in chatReview.fields { body[key] = value }
         } else {
             precondition(route == BoardBaseline.path, "A stale action reached the service")
             body["revision"] = .string(String(revision))
@@ -80,6 +87,7 @@ private actor BoardService {
         state["tasks"] = .array(cards.map { ["id": .string($0.0), "project_id": .string($0.1), "title": "Title", "priority": 0,
                                              "lifecycle": "backlog", "attention": "none", "version": .int(Int64(taskVersion)),
                                              "archived": false, "can_archive": false, "active_attempt": attempt] })
+        if !chat.isNull { state["chat"] = chat }
         return state
     }
 }
@@ -89,10 +97,182 @@ struct BackgroundFixture {
         alarm(30)
         try await Task.detached { try exercise() }.value
         try await verifyBoardSwitches()
+        verifyChatReviewMatching()
+        verifyChatCloseOutcome()
         verifyReleaseHold()
         try verifyPermissionRecovery()
         try await verifyBackgroundInstallation()
         print("Background control, attention and installation checks passed")
+    }
+
+    private static let chatCheckout: J = [
+        "id": .string(desktopDigest("checkout")), "path": "/work", "current": true, "branch": "main",
+        "head": .string(String(repeating: "a", count: 40)), "managed": .null,
+    ]
+    private static let chatReview: J = [
+        "checkouts": [chatCheckout], "branches": [["name": "main", "head": .string(String(repeating: "a", count: 40))]],
+        "default_branch": "main", "checkout_issue": .null, "branch_issue": .null, "chat_hold": .null, "task_hold": false,
+    ]
+
+    private static func chatProjection(available: Bool, rows: [J]) -> J {
+        ["available": .bool(available), "reason": "", "full": false, "provider": "claude", "model": "claude-opus-5-6",
+         "effort": "high", "open_limit": 2, "per_chat_bytes": .int(J.chatMiB), "total_bytes": .int(J.chatMiB),
+         "version": 1, "used_bytes": 0, "rows": .array(rows)]
+    }
+
+    private static func chatRow(_ state: String, version: Int64) -> J {
+        ["id": "chat", "epoch": "epoch", "project_id": "a", "version": .int(version), "state": .string(state), "reason": "",
+         "title": "Title", "folder": "/work", "keyboard_available": false, "keyboard_reason": "", "paused": false,
+         "limited": false, "used_bytes": 0, "dropped_bytes": 0, "gaps": 0, "attachment_revision": 0]
+    }
+
+    private static func verifyChatReviewMatching() {
+        let project: J = ["id": "a", "version": 1]
+        func reply(_ checkout: J = .null, _ changes: [String: J] = [:]) -> Bool {
+            let query = J.chatReviewQuery(project: project, checkout: checkout)
+            var body = query
+            for (key, value) in chatReview.fields.merging(changes, uniquingKeysWith: { $1 }) { body[key] = value }
+            return body.matchesChatReview(query)
+        }
+        let head = chatCheckout["head"], missing: J = ["id": .string(desktopDigest("missing"))]
+        precondition(reply() && reply(chatCheckout))
+        precondition(!reply(missing) && reply(missing, ["checkout_issue": "changed"]))
+        precondition(!reply(.null, ["project_version": 2]) && !reply(.null, ["detail": "extra"]))
+        precondition(!reply(.null, ["checkout_id": chatCheckout["id"]]) && !reply(.null, ["chat_hold": "unknown"]))
+
+        // Git treats these canonically equal names as two branches.
+        let composed: J = "caf\u{e9}", decomposed: J = "cafe\u{301}"
+        let both: J = [["name": composed, "head": head], ["name": decomposed, "head": head]]
+        precondition(reply(.null, ["branches": both, "default_branch": decomposed]))
+        precondition(!reply(.null, ["branches": [["name": composed, "head": head]], "default_branch": decomposed]))
+        precondition(ChatWorkspaceReview.Selection(branch: both.items[0]) != ChatWorkspaceReview.Selection(branch: both.items[1]))
+
+        var moved = chatCheckout
+        moved["head"] = .string(String(repeating: "b", count: 40))
+        precondition(ChatWorkspaceReview.hold(chatCheckout, key: "id", in: [chatCheckout], issue: .null) == nil)
+        precondition(ChatWorkspaceReview.hold(chatCheckout, key: "id", in: [moved], issue: .null) != nil)
+        precondition(ChatWorkspaceReview.hold(chatCheckout, key: "id", in: [], issue: "limited") != nil)
+    }
+
+    // Uses the caller's connected model, and returns the scope whose note must survive its disconnect.
+    @MainActor private static func verifyChatReviewScope(_ service: BoardService, _ model: DesktopModel)
+        async throws -> ChatWorkspaceReview.Scope {
+        let review = model.chatWorkspace
+        let chat = chatProjection(available: false, rows: []), ready = chatProjection(available: true, rows: [])
+        func current() -> J? { review.reply(for: review.context(in: model))?.value }
+        func refresh(to revision: Int, taskVersion: Int = 1) async throws {
+            await service.advance(to: revision, taskVersion: taskVersion)
+            model.refresh()
+            try await settle { !model.refreshing && model.state["revision"].text == String(revision) }
+        }
+
+        model.showChats(project: "a")
+        precondition(model.page != .chat, "Chat opened without a projection")
+        await service.offer(chat: chat, review: chatReview)
+        try await refresh(to: 110)
+        model.showChats(project: "a")
+        guard model.page == .chat, let scope = review.scope(in: model) else { preconditionFailure() }
+        review.setNote("Keep this", for: scope)
+        await review.check(model)
+        precondition(current() != nil)
+
+        let open = DesktopRequest(path: "/api/chat/command", body: [
+            "kind": "open", "operation_id": .string(UUID().uuidString), "expected_version": 1, "title": "Title",
+            "project_id": .null, "path": .null, "project_review": .null, "text_only": true, "allow_limited": true,
+        ])
+        precondition(open.chatReview(in: ["incarnation": "service", "chat": ready]) != nil)
+        precondition(open.chatReview(in: model.state) == nil && !model.chatContextMatches(open))
+
+        // The panel starts a read only when the origin changes. A task update must hide the reply instead.
+        let origin = review.origin(in: model), reads = await service.chatReviewReads
+        try await refresh(to: 111, taskVersion: 2)
+        precondition(current() == nil && !review.checking && review.origin(in: model) == origin)
+        model.showChats(project: "")
+        await review.check(model)
+        guard model.page == .chat, let scratch = review.scope(in: model) else { preconditionFailure() }
+        precondition(review.context(in: model) == nil && review.note(for: scratch).isEmpty)
+        let unread = await service.chatReviewReads
+        precondition(unread == reads, "Scratch or a task update reached the service")
+        model.showChats(project: "a")
+        precondition(review.note(for: scope) == "Keep this")
+        await review.check(model)
+        precondition(current() != nil)
+
+        review.select(checkout: chatCheckout, for: scope)
+        precondition(current() == nil, "A new selection kept the old status")
+        var changed = chatReview
+        changed["checkouts"] = []
+        changed["checkout_issue"] = "changed"
+        await service.offer(chat: chat, review: changed)
+        await review.check(model)
+        precondition(current()?["checkout_issue"] == "changed" && review.selection(for: scope).checkout == chatCheckout)
+
+        await service.advance(to: 111, taskVersion: 2, holding: DesktopRequest.chatReviewPath)
+        let late = Task { await review.check(model) }
+        try await settle { await service.holding }
+        model.showChats(project: "b")
+        await service.release(.success(()))
+        await late.value
+        guard let other = review.scope(in: model), other != scope else { preconditionFailure() }
+        precondition(current() == nil && review.note(for: other).isEmpty && review.selection(for: other).checkout.isNull)
+
+        changed["detail"] = "extra"
+        await service.offer(chat: chat, review: changed)
+        model.showChats(project: "a")
+        await review.check(model)
+        precondition(current() == nil && review.failure != nil && !review.checking)
+        await service.offer(chat: .null, review: .null)
+        return scope
+    }
+
+    private static func verifyChatCloseOutcome() {
+        let operation = J.string(UUID().uuidString)
+        let request = DesktopRequest(path: "/api/chat/command", body: [
+            "kind": "close", "operation_id": operation, "expected_version": 1, "chat_id": "chat", "epoch": "epoch",
+        ])
+        let receipt: J = ["operation_id": operation, "entity_kind": "chat", "entity_id": "chat", "version": 2,
+                          "state": "closing", "detail": [:]]
+        func snapshot(_ state: String, _ version: Int64) -> J {
+            ["incarnation": "service", "chat": chatProjection(available: true, rows: [chatRow(state, version: version)])]
+        }
+        precondition(request.matchesChatCloseLookup(["result": .null]) && request.matchesChatCloseLookup(["result": receipt]))
+        let before = snapshot("open", 1)
+        precondition(request.chatOutcome(receipt, before: before, after: snapshot("closing", 2)) ==
+            "Close request recorded. Current status · Closing.")
+        precondition(request.chatOutcome(receipt, before: before, after: before) == nil)
+
+        func history(_ rows: [J], service: J = "service") -> J {
+            ["incarnation": service, "chat": chatProjection(available: true, rows: rows)]
+        }
+        func changing(_ value: J, _ key: String, _ replacement: J) -> J {
+            var copy = value
+            copy[key] = replacement
+            return copy
+        }
+        let empty = history([]), unlisted = "Close request recorded. This chat is no longer listed. Claude’s process exit is unconfirmed."
+        // A direct close still has the row it closed. A saved close may start from empty history.
+        for prior in [before, snapshot("closing", 2), empty] {
+            precondition(request.chatOutcome(receipt, before: prior, after: empty) == unlisted)
+        }
+        let otherEpoch = changing(chatRow("closing", version: 2), "epoch", "other")
+        for prior in [history([otherEpoch]), snapshot("open", 2), snapshot("open", 0), ["incarnation": "service"]] {
+            precondition(request.chatOutcome(receipt, before: prior, after: empty) == nil)
+        }
+        for latest in [history([otherEpoch]), history([], service: "other"), ["incarnation": "service"]] {
+            precondition(request.chatOutcome(receipt, before: empty, after: latest) == nil)
+        }
+        let unnamed = history([], service: "")
+        precondition(request.chatOutcome(receipt, before: unnamed, after: unnamed) == nil)
+        let inexact = [J.null, changing(receipt, "extra", true), changing(receipt, "detail", ["exited": true]),
+                       changing(receipt, "operation_id", .string(UUID().uuidString)), changing(receipt, "entity_id", "other"),
+                       changing(receipt, "version", 3), changing(receipt, "state", "closed")]
+        for result in inexact { precondition(request.chatOutcome(result, before: empty, after: empty) == nil) }
+
+        guard let body = request.body else { preconditionFailure() }
+        let later = DesktopRequest(path: request.path, body: changing(body, "expected_version", 2))
+        precondition(later.chatOutcome(changing(receipt, "version", 3), before: before, after: empty) == nil)
+        let pause = DesktopRequest(path: request.path, body: changing(body, "kind", "pause"))
+        precondition(pause.chatOutcome(changing(receipt, "state", "paused"), before: before, after: empty) == nil)
     }
 
     @MainActor private static func settle(_ ready: () async -> Bool) async throws {
@@ -235,7 +415,10 @@ struct BackgroundFixture {
             precondition(model.page == (opens ? .inbox : .board) && model.taskID == (opens ? "task-a" : ""))
             precondition(model.message.isEmpty == (opens || filters))
         }
+        let scope = try await verifyChatReviewScope(service, model), review = model.chatWorkspace
         model.disconnect()
+        precondition(review.context(in: model) == nil && review.note(for: scope) == "Keep this")
+        precondition(review.selection(for: scope).checkout == chatCheckout)
     }
 
     @MainActor private static func verifyBoardSwitches() async throws {

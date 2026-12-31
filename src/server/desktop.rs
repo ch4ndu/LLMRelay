@@ -230,6 +230,7 @@ pub(crate) fn authenticated(
             request.path.as_str(),
             "/api/workspace/preview"
                 | "/api/workspace/branches"
+                | "/api/workspace/chat-review"
                 | "/api/workspace/rounds"
                 | "/api/workspace/cleanup-preview"
         ) || (request.path == "/api/command"
@@ -297,6 +298,18 @@ pub(crate) fn authenticated(
                 crate::workspace::branch::list(&app.store, input),
                 StatusCode::CONFLICT,
             );
+        }
+        if request.path == "/api/workspace/chat-review" {
+            let Some(input) = crate::workspace::chat::Request::parse(request.body) else {
+                return invalid_request();
+            };
+            return match crate::workspace::chat::review(&app.store, input) {
+                Ok(review) => Json(review).into_response(),
+                Err(_) => error(
+                    StatusCode::CONFLICT,
+                    "The project changed or is unavailable. Refresh and review the selection.",
+                ),
+            };
         }
         if request.path == "/api/workspace/preview" {
             let input = match typed(request.body) {

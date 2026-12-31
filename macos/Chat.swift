@@ -94,6 +94,7 @@ struct ChatView: View {
     @ObservedObject var workspace: WorkspaceModel
     @Environment(\.studio) private var studio
     @State private var search = ""
+    @State private var inspecting = false
 
     private var chat: J { model.state["chat"] }
     private var rows: [J] {
@@ -106,13 +107,22 @@ struct ChatView: View {
     var body: some View {
         let blocked = workspace.busy || workspace.shutdown != nil || workspace.folderReview != nil ||
             workspace.pendingDeletionReview != nil || model.confirmation != nil
+        let covered = inspecting && model.terminalOwner.isEmpty
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: studio.gap) {
                 if chat["available"].flag {
-                    Button { model.showChats(project: model.projectID) } label: {
+                    Button {
+                        inspecting = false
+                        model.showChats(project: model.projectID)
+                    } label: {
                         Label("New chat", systemImage: "plus")
                     }.desktopAction(.primary).disabled(!model.terminalOwner.isEmpty || model.pending != nil)
                 }
+                Button { inspecting.toggle() } label: {
+                    Label(covered ? "Close inspection" : "Inspect workspace", systemImage: "folder.badge.questionmark")
+                }.desktopAction(.secondary).disabled(!model.terminalOwner.isEmpty)
+                    .help(model.terminalOwner.isEmpty ? "Review this project’s checkouts without opening a chat" :
+                        "Disconnect the terminal first")
                 TextField("Find a chat", text: $search).desktopFind()
                 Text("\(chat.chatActiveCount) of \(chat["open_limit"].number ?? 0) open across all folders")
                     .font(studio.secondary).foregroundColor(studio.muted)
@@ -128,7 +138,10 @@ struct ChatView: View {
                             let target = ChatTarget(row)
                             let selected = model.chatTarget == target
                             let project = model.state.row("projects", row["project_id"].text)
-                            Button { model.showChats(project: model.projectID, target: target) } label: {
+                            Button {
+                                inspecting = false
+                                model.showChats(project: model.projectID, target: target)
+                            } label: {
                                 VStack(alignment: .leading, spacing: studio.rowGap) {
                                     Text(verbatim: row["title"].text).fontWeight(.semibold).lineLimit(2)
                                     Text(verbatim: (project["display_name"].present ? project["display_name"].text : row["folder"].text))
@@ -159,9 +172,225 @@ struct ChatView: View {
                     Button("Refresh") { model.refresh() }
                 }
             }.padding(studio.inset).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .disabled(covered).accessibilityHidden(covered)
+                // Cover the open chat instead of resizing it. A resize would reach its live terminal.
+                .overlay(alignment: .topTrailing) {
+                    if covered {
+                        WorkspaceInspection(model: model, review: model.chatWorkspace) { inspecting = false }
+                            .frame(maxWidth: 520, maxHeight: .infinity).background(studio.colors.paper)
+                            .overlay(alignment: .leading) { Divider() }
+                    }
+                }
         }.disabled(blocked)
+            .onChange(of: model.terminalOwner.isEmpty) { if !$0 { inspecting = false } }
             .onChange(of: blocked) { if $0 { model.chatKeyboard?.handBack() } }
             .onDisappear { model.chatKeyboard?.handBack() }
+    }
+}
+
+@MainActor
+private struct WorkspaceInspection: View {
+    private struct Check: Equatable {
+        let origin: ChatWorkspaceReview.Origin
+        let request: UUID
+    }
+
+    @ObservedObject var model: DesktopModel
+    @ObservedObject var review: ChatWorkspaceReview
+    let close: () -> Void
+    @Environment(\.studio) private var studio
+    @State private var request = UUID()
+
+    private var chat: J { model.state["chat"] }
+
+    var body: some View {
+        let context = review.context(in: model)
+        ScrollView {
+            VStack(alignment: .leading, spacing: studio.gap) {
+                HStack {
+                    Text("Inspect workspace").font(studio.title).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button("Close", action: close)
+                }
+                Text("This review stays on this Mac. It doesn’t open a chat, send a message or change files.")
+                    .font(studio.secondary).foregroundColor(studio.muted)
+                pendingRequest
+                provider
+                if model.projectID.isEmpty {
+                    Text("No project selected").font(.headline)
+                    Text("There’s no checkout to check, so this review covers scratch work only and creates nothing. New chat can still use a folder you choose.")
+                } else if let context, let scope = context.origin.scope {
+                    status(context, scope: scope)
+                } else {
+                    ChatWarning(model.chatClient == nil ? "Reconnect to check this workspace." :
+                        "The selected project is unavailable. Choose an active project.")
+                }
+                note
+            }.padding(studio.inset).frame(maxWidth: .infinity, alignment: .leading)
+        }.task(id: Check(origin: review.origin(in: model), request: request)) { await review.check(model) }
+            .onDisappear { review.clearStatus() }
+    }
+
+    @ViewBuilder private var pendingRequest: some View {
+        if let pending = model.pending {
+            let closing = pending.request?.closesChat == true
+            Text(verbatim: "Request unconfirmed · " + pending.title).font(.headline)
+            Text(closing ? "A recorded close request doesn’t confirm that Claude exited." :
+                "This check reads the latest workspace. It may not confirm the saved request.")
+            Button(closing ? "Check request status" : "Check latest workspace") {
+                guard model.pending == pending else { return }
+                model.checkRequestStatus()
+            }.disabled(model.chatClient == nil || !model.storageAvailable)
+                .accessibilityHint(closing ? "Looks up this close request without sending it again" :
+                    "Reads the latest workspace without sending the saved request again")
+        }
+    }
+
+    @ViewBuilder private var provider: some View {
+        Text("Claude Code").font(.headline)
+        Text(verbatim: chat["available"].flag ?
+            "Text-only Chat is available. That doesn’t approve this workspace or show that it’s ready." : chat.chatUnavailableReason)
+        Text("You manage the Claude CLI and its sign-in. This review doesn’t check your account.")
+            .font(studio.secondary).foregroundColor(studio.muted)
+    }
+
+    @ViewBuilder private func status(_ context: ChatWorkspaceReview.Context, scope: ChatWorkspaceReview.Scope) -> some View {
+        let selection = context.origin.selection
+        HStack {
+            Text(verbatim: model.project["display_name"].text).font(.headline)
+            Spacer()
+            Button("Check again") { request = UUID() }.disabled(review.checking)
+        }
+        if let (reply, date) = review.reply(for: context) {
+            Text("Checked at \(date.formatted(date: .omitted, time: .standard)). Later changes in Git appear only after another check.")
+                .font(studio.secondary).foregroundColor(studio.muted)
+            Text("Changes not checked").fontWeight(.semibold)
+            Text(holdLabel(reply["chat_hold"], "Chat hold"))
+            Text(holdLabel(reply["task_hold"], "Active task claim"))
+            Text("Delivery and configuration weren’t checked. These results don’t clear the workspace for use.")
+                .font(studio.secondary).foregroundColor(studio.muted)
+            checkouts(reply, selected: selection.checkout, scope: scope)
+            proposal(reply, selected: selection.branch, scope: scope)
+        } else {
+            if review.checking {
+                Text("Checking workspace…")
+            } else {
+                ChatWarning(review.failure ?? "No current check. The workspace may have changed. Choose Check again.")
+            }
+            if !selection.checkout.isNull { unverified("Checkout", selection.checkout["path"].text) }
+            if !selection.branch.isNull { unverified("Starting branch", selection.branch["name"].text) }
+            if selection != ChatWorkspaceReview.Selection() {
+                Button("Clear selections") {
+                    review.select(checkout: .null, for: scope)
+                    review.select(branch: .null, for: scope)
+                }
+            }
+        }
+    }
+
+    private func unverified(_ kind: String, _ name: String) -> some View {
+        Text(verbatim: "\(kind) · \(name) · Unverified").foregroundColor(studio.colors.warning)
+    }
+
+    private func holdLabel(_ hold: J, _ kind: String) -> String {
+        switch hold {
+        case .bool(true): return kind + " · Found for this project or repository"
+        case .bool(false): return kind + " · None found for this project or repository"
+        default: return kind + " · Unknown for this project or repository"
+        }
+    }
+
+    @ViewBuilder private func incomplete(_ issue: J, _ name: String) -> some View {
+        switch issue.text {
+        case "limited": ChatWarning("The \(name) list is incomplete because it reached a limit.")
+        case "changed": ChatWarning("The \(name) list changed during the check. Check again.")
+        case "unavailable": ChatWarning("The \(name) list couldn’t be fully read.")
+        default: EmptyView()
+        }
+    }
+
+    @ViewBuilder private func checkouts(_ reply: J, selected: J, scope: ChatWorkspaceReview.Scope) -> some View {
+        let rows = reply["checkouts"].items
+        Text("Existing checkouts").font(.headline)
+        incomplete(reply["checkout_issue"], "checkout")
+        if rows.isEmpty { Text("No checkouts were returned.") }
+        ForEach(rows, id: \.id) { row in
+            let chosen = row.sameChatRow(selected)
+            Button { review.select(checkout: row, for: scope) } label: {
+                VStack(alignment: .leading, spacing: studio.rowGap) {
+                    Text(verbatim: row["path"].text).fontWeight(.semibold)
+                    Text(verbatim: (row["branch"].isNull ? "Detached" : row["branch"].text) + " · " + row["head"].text)
+                    Text(provenance(row)).foregroundColor(studio.muted)
+                }.font(studio.secondary).padding(studio.gap).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(chosen ? studio.colors.soft : Color.clear, in: RoundedRectangle(cornerRadius: studio.radius))
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityAddTraits(chosen ? .isSelected : [])
+        }
+        if selected.isNull {
+            Text("Choose a checkout to review it.").foregroundColor(studio.muted)
+        } else {
+            Text(verbatim: "Selected checkout · " + selected["path"].text)
+            if let reason = ChatWorkspaceReview.hold(selected, key: "id", in: rows, issue: reply["checkout_issue"]) {
+                ChatWarning(reason)
+            }
+            Button("Clear checkout") { review.select(checkout: .null, for: scope) }
+        }
+    }
+
+    private func provenance(_ row: J) -> String {
+        let place = row["current"].flag ? "Registered project folder" : "Other checkout of this repository"
+        switch row["managed"] {
+        case .bool(true): return place + " · Recorded as an Argus Prime workspace"
+        case .bool(false): return place + " · Not recorded as an Argus Prime workspace"
+        default: return place + " · Origin unknown"
+        }
+    }
+
+    @ViewBuilder private func proposal(_ reply: J, selected: J, scope: ChatWorkspaceReview.Scope) -> some View {
+        let rows = reply["branches"].items, base = reply["default_branch"]
+        Text("Proposed new checkout").font(.headline)
+        Text("This is a description only. The destination and preparation are pending. Nothing is created.")
+        incomplete(reply["branch_issue"], "branch")
+        Text(verbatim: "Default branch · " + (base.isNull ? "Unknown" : base.text))
+        if rows.isEmpty {
+            Text("No local branches were returned.")
+        } else {
+            Picker("Starting branch", selection: Binding(
+                get: { rows.firstIndex { $0.sameChatRow(selected) } ?? -1 },
+                set: { review.select(branch: rows.indices.contains($0) ? rows[$0] : .null, for: scope) }
+            )) {
+                Text("No current selection").tag(-1)
+                ForEach(rows.indices, id: \.self) { Text(verbatim: rows[$0]["name"].text).tag($0) }
+            }
+        }
+        if !selected.isNull {
+            let matches = reply["checkouts"].items.filter { $0["branch"].sameChatBytes(selected["name"]) }
+            Text(verbatim: "Selected branch · " + selected["name"].text)
+            Text(verbatim: "Selected commit · " + selected["head"].text)
+            if let reason = ChatWorkspaceReview.hold(selected, key: "name", in: rows, issue: reply["branch_issue"]) {
+                ChatWarning(reason)
+                Button("Clear branch") { review.select(branch: .null, for: scope) }
+            }
+            ForEach(matches, id: \.id) { Text(verbatim: "Already checked out · " + $0["path"].text) }
+            if matches.isEmpty {
+                Text(reply["checkout_issue"].isNull ? "This branch isn’t checked out in a listed checkout." :
+                    "Unknown whether this branch is checked out. The checkout list is incomplete.")
+            }
+        }
+        Text("A new checkout would start from the commit only. It would leave out uncommitted, untracked and ignored files, and any local setup.")
+            .font(studio.secondary).foregroundColor(studio.muted)
+    }
+
+    @ViewBuilder private var note: some View {
+        Text("Unsent note").font(.headline)
+        if let scope = review.scope(in: model) {
+            TextEditor(text: Binding(get: { review.note(for: scope) }, set: { review.setNote($0, for: scope) }))
+                .frame(minHeight: 88, maxHeight: 160).accessibilityLabel("Unsent workspace note")
+            Text("Kept in memory for this project selection until Argus Prime quits. It’s never sent or copied to a chat.")
+                .font(studio.secondary).foregroundColor(studio.muted)
+        } else {
+            Text("Reconnect to edit this project’s note. Its text is kept until Argus Prime quits.")
+        }
     }
 }
 

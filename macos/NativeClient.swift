@@ -557,6 +557,7 @@ struct DesktopRequest: Codable, Equatable {
         if path == "/api/workspace/preview" { return body.validWorkspaceQuery }
         if path == "/api/workspace/rounds" { return body.validRoundsQuery }
         if path == "/api/workspace/branches" { return body.fields.count == 1 && body["project_id"].boundedIdentifier }
+        if path == Self.chatReviewPath { return body.validChatReviewQuery }
         if path == "/api/chat/limits" {
             return body.fields.count == 4 && body.chatLimitsValid && (body["expected_version"].number ?? -1) >= 0
         }
@@ -1527,7 +1528,8 @@ struct NativeClient: Sendable {
             }
             throw DesktopError.refused(terminal: terminal)
         }
-        if request.path == "/api/delivery/target" || request.path == BoardBaseline.path || request.isTargetReview {
+        if request.path == "/api/delivery/target" || request.path == BoardBaseline.path || request.isTargetReview ||
+            request.path == DesktopRequest.chatReviewPath {
             guard envelope.fields.count == 4, DesktopRequest.targetReviewIntegers(data) else {
                 throw request.isRead ? DesktopError.invalid : DesktopError.uncertain
             }
@@ -1781,6 +1783,7 @@ private extension DesktopRequest {
         }
         if path == BoardBaseline.path, let body { return isRead && value.matchesBoardPage(body) }
         if path == "/api/workspace/branches", let body { return isRead && value.matchesBranches(body) }
+        if path == Self.chatReviewPath, let body { return isRead && value.matchesChatReview(body) }
         if path == "/api/workspace/rounds", let body { return isRead && value.matchesRounds(body) }
         if path == "/api/workspace/cleanup-preview", let body { return isRead && value.matchesCleanupPreview(body) }
         if path == "/api/workspace/preview", let body { return value.matchesWorkspacePreview(body) }
@@ -5167,6 +5170,7 @@ final class DesktopModel: ObservableObject {
     // Keep acknowledged turns pending across view switches, without retaining the message.
     var chatReplyCursors: [ChatTarget: Int64] = [:]
     var chatPlanEdits: [String: J] = [:]
+    let chatWorkspace = ChatWorkspaceReview()
     var planClient: NativeClient? { state.planSupported && !reconnecting && !readOnly ? client : nil }
     @Published var chatTarget: ChatTarget? {
         willSet { if newValue != chatTarget { chatKeyboard?.handBack() } }

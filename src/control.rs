@@ -4336,6 +4336,72 @@ mod tests {
     }
 
     #[test]
+    fn desktop_chat_workspace_review_requires_negotiated_features() -> Result<()> {
+        use crate::server::web_operation_tests::{server_test_application, server_test_repository};
+        use futures_util::FutureExt;
+        use serde_json::{json, Value};
+
+        let (root, app, _, _) = server_test_application();
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        let repo = server_test_repository(&root.canonicalize()?, 1);
+        app.store.lock()?.execute(
+            "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at,version)
+             VALUES('review','Review',?1,?2,?3,'now','now',3)",
+            params![repo.root.to_str().unwrap(), repo.identity, repo.head],
+        )?;
+        let peer = PeerProcessIdentity::new(1, "fixture".into()).unwrap();
+        let send = |features: &[&str],
+                    version: i64,
+                    project_version: i64|
+         -> Result<(u16, Value)> {
+            let features: Vec<String> = features.iter().map(|&feature| feature.into()).collect();
+            let request = DesktopRequest {
+                incarnation: app.service_boot_id().into(),
+                method: "POST".into(),
+                path: "/api/workspace/chat-review".into(),
+                body: json!({"version": version, "project_id": "review",
+                    "project_version": project_version, "checkout_id": null}),
+            };
+            let peer = DesktopPeer(&peer);
+            let response = crate::server::desktop::authenticated(&app, &features, request, peer);
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), 65536)
+                .now_or_never()
+                .unwrap()?;
+            Ok((status, serde_json::from_slice(&body)?))
+        };
+        let desktop = protocol::DESKTOP_FEATURE;
+        let workspace = protocol::WORKSPACE_SETUP_FEATURE;
+        for present in [desktop, workspace] {
+            let (status, refused) = send(&[present], 1, 3)?;
+            assert_eq!(status, 409, "only {present}");
+            let reason = &refused["protocol_error"]["reason"];
+            assert_eq!(reason, "missing_required_feature", "only {present}");
+        }
+        let (status, review) = send(&[desktop, workspace], 1, 3)?;
+        assert_eq!(status, 200);
+        assert_eq!(review["version"], 1);
+        assert_eq!(review["project_id"], "review");
+        assert_eq!(review["project_version"], 3);
+        assert_eq!(review.get("checkout_id"), Some(&Value::Null));
+        let current = &review["checkouts"][0];
+        assert_eq!(current["current"], true);
+        assert_eq!(current["path"], repo.root.to_str().unwrap());
+        assert_eq!(current["head"], repo.head);
+        let id = current["id"].as_str().unwrap();
+        assert!(id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        let (status, stale) = send(&[desktop, workspace], 1, 2)?;
+        assert_eq!(status, 409);
+        assert_eq!(
+            stale["error"],
+            "The project changed or is unavailable. Refresh and review the selection."
+        );
+        assert_eq!(send(&[desktop, workspace], 2, 3)?.0, 400);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn desktop_body_retains_its_permit_only_when_already_buffered() {
         use axum::body::{Body, Bytes};
         use futures_util::{stream, FutureExt};

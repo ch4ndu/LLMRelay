@@ -57,6 +57,11 @@ fn folded_name(name: &str) -> String {
 }
 
 pub(super) fn local(repo: &RepositoryInfo) -> Result<BTreeMap<String, String>> {
+    Ok(local_inventory(repo)?.0)
+}
+
+/// Also reports whether any local branch, including an app task branch, was left out.
+pub(super) fn local_inventory(repo: &RepositoryInfo) -> Result<(BTreeMap<String, String>, bool)> {
     let bytes = reservation::bounded_output(
         read_only_git_command(&repo.root)?.args([
             "for-each-ref",
@@ -71,6 +76,7 @@ pub(super) fn local(repo: &RepositoryInfo) -> Result<BTreeMap<String, String>> {
     let mut seen = BTreeSet::new();
     let mut choices = BTreeMap::new();
     let mut ambiguous = BTreeSet::new();
+    let mut omitted = false;
     for (index, row) in refs.lines().enumerate() {
         ensure!(
             index < 4096,
@@ -94,10 +100,12 @@ pub(super) fn local(repo: &RepositoryInfo) -> Result<BTreeMap<String, String>> {
             && fields.next().is_none()
         {
             choices.insert(name.to_owned(), oid.to_owned());
+        } else {
+            omitted = true;
         }
     }
     choices.retain(|key, _| !ambiguous.contains(&folded_name(key)));
-    Ok(choices)
+    Ok((choices, omitted || !ambiguous.is_empty()))
 }
 
 fn exact_head(root: &Path, name: &str, reason: &'static str) -> Result<Option<String>> {
@@ -377,14 +385,20 @@ fn registration(
 fn verified(path: &str, identity: &str, checkout: Option<&str>) -> Result<RepositoryInfo> {
     let repo = inspect_for_registration(Path::new(path))?;
     ensure!(
-        repo.root == Path::new(path)
-            && repo.identity == identity
-            && checkout.is_none_or(
-                |expected| checkout_identity(&repo).is_ok_and(|v| v.to_string() == expected)
-            ),
+        matches_registration(&repo, path, identity, checkout),
         "The registered folder changed. Review Project settings."
     );
     Ok(repo)
+}
+
+pub(super) fn matches_registration(
+    repo: &RepositoryInfo,
+    path: &str,
+    identity: &str,
+    checkout: Option<&str>,
+) -> bool {
+    let pinned = |expected: &str| checkout_identity(repo).is_ok_and(|v| v.to_string() == expected);
+    repo.root == Path::new(path) && repo.identity == identity && checkout.is_none_or(pinned)
 }
 
 pub(crate) fn list(store: &crate::store::Store, query: Query) -> Result<Value> {
@@ -877,6 +891,32 @@ pub(crate) fn unregistered(repo: &RepositoryInfo, destination: &Path) -> Result<
 }
 
 fn inspect_owners(root: &Path, common: &Path, name: &str, exclude: Option<&Path>) -> Result<usize> {
+    let registered = registrations(root, common)?;
+    if let Some(exclude) = exclude {
+        let excluded = folded_name(exclude.to_str().context(CHANGED)?);
+        ensure!(
+            registered
+                .iter()
+                .all(|entry| folded_name(&entry.path) != excluded),
+            CHANGED
+        );
+    }
+    Ok(registered
+        .iter()
+        .filter_map(|entry| entry.branch.as_deref())
+        .filter(|branch| folded_name(branch) == name)
+        .count())
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Registration {
+    pub(super) path: String,
+    /// None only for a bare repository, which has no checkout.
+    pub(super) head: Option<String>,
+    pub(super) branch: Option<String>,
+}
+
+pub(super) fn registrations(root: &Path, common: &Path) -> Result<Vec<Registration>> {
     let bytes = reservation::bounded_output(
         read_only_git_command(root)?.args(["worktree", "list", "--porcelain"]),
         1024 * 1024,
@@ -887,7 +927,7 @@ fn inspect_owners(root: &Path, common: &Path, name: &str, exclude: Option<&Path>
     let mut seen = BTreeSet::new();
     let mut linked = BTreeSet::new();
     let mut found = false;
-    let mut count = 0;
+    let mut registered = Vec::new();
     for (index, record) in entries.split("\n\n").enumerate() {
         let mut lines = record.split('\n');
         let path = lines
@@ -904,12 +944,6 @@ fn inspect_owners(root: &Path, common: &Path, name: &str, exclude: Option<&Path>
                 && seen.insert(folded_name(path)),
             CHANGED
         );
-        if let Some(exclude) = exclude {
-            ensure!(
-                folded_name(exclude.to_str().context(CHANGED)?) != folded_name(path),
-                CHANGED
-            );
-        }
         found |= root.as_os_str() == path;
         if index != 0 {
             linked.insert(path);
@@ -917,6 +951,11 @@ fn inspect_owners(root: &Path, common: &Path, name: &str, exclude: Option<&Path>
         let head = lines.next().context(CHANGED)?;
         if index == 0 && head == "bare" {
             ensure!(lines.next().is_none(), CHANGED);
+            registered.push(Registration {
+                path: path.to_owned(),
+                head: None,
+                branch: None,
+            });
             continue;
         }
         let oid = head.strip_prefix("HEAD ").context(CHANGED)?;
@@ -925,14 +964,20 @@ fn inspect_owners(root: &Path, common: &Path, name: &str, exclude: Option<&Path>
             CHANGED
         );
         let state = lines.next().context(CHANGED)?;
+        let mut attached = None;
         if state != "detached" {
             let branch = state.strip_prefix("branch refs/heads/").context(CHANGED)?;
             ensure!(
                 !branch.is_empty() && !branch.chars().any(char::is_control),
                 CHANGED
             );
-            count += usize::from(folded_name(branch) == name);
+            attached = Some(branch.to_owned());
         }
+        registered.push(Registration {
+            path: path.to_owned(),
+            head: Some(oid.to_owned()),
+            branch: attached,
+        });
         for line in lines {
             ensure!(
                 matches!(line.split(' ').next(), Some("locked" | "prunable"))
@@ -958,7 +1003,7 @@ fn inspect_owners(root: &Path, common: &Path, name: &str, exclude: Option<&Path>
         }
     }
     ensure!(linked.is_empty(), CHANGED);
-    Ok(count)
+    Ok(registered)
 }
 
 #[cfg(test)]

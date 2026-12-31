@@ -1064,6 +1064,186 @@ fn chat_original_claim_and_delivery_exclusions_work_in_both_directions() -> Resu
     Ok(())
 }
 
+fn insert_checkout_chat(
+    db: &rusqlite::Connection,
+    id: &str,
+    checkout: &crate::workspace::RepositoryInfo,
+) -> Result<()> {
+    insert_chat(db, id, checkout.root.to_str().unwrap())?;
+    db.execute(
+        "UPDATE chats SET folder_key=?2,repository_identity=?3 WHERE id=?1",
+        params![
+            id,
+            protection::folder_key(&checkout.root)?,
+            checkout.identity
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn chat_linked_checkouts_preserve_identity_and_admit_only_separate_claims() -> Result<()> {
+    use crate::workspace::{self, checkout_identity, inspect_for_registration};
+
+    let root = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("agentpane-chat-checkouts-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let project = crate::server::web_operation_tests::server_test_repository(&root, 1);
+    let task_path = root.join("task-checkout");
+    workspace::create_detached_worktree(&project, &task_path, &project.head)?;
+    let sibling_path = root.join("sibling-checkout");
+    let added = workspace::workspace_git_command(&project.root)?
+        .args(["worktree", "add", "-q", "--detach"])
+        .arg(&sibling_path)
+        .arg(&project.head)
+        .output()?;
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let task = inspect_for_registration(&task_path)?;
+    let sibling = inspect_for_registration(&sibling_path)?;
+    workspace::require_isolated_worktree(&project.root, &task.root)?;
+
+    let checkouts = [&project, &task, &sibling];
+    let mut physical_keys = std::collections::HashSet::new();
+    for (index, checkout) in checkouts.into_iter().enumerate() {
+        assert_eq!(checkout.head, project.head);
+        assert_eq!(checkout.common_directory, project.common_directory);
+        assert_eq!(checkout.identity, project.identity);
+        assert!(physical_keys.insert(protection::folder_key(&checkout.root)?));
+        std::fs::write(checkout.root.join("file-0"), format!("Checkout {index}"))?;
+    }
+    for (index, checkout) in checkouts.into_iter().enumerate() {
+        assert_eq!(
+            std::fs::read_to_string(checkout.root.join("file-0"))?,
+            format!("Checkout {index}")
+        );
+    }
+
+    let alias = root.join("task-alias");
+    std::os::unix::fs::symlink(&task.root, &alias)?;
+    let aliased = inspect_for_registration(&alias)?;
+    assert_eq!(aliased.root, task.root);
+    assert_eq!(checkout_identity(&aliased)?, checkout_identity(&task)?);
+    assert!(protection::folder_key(&alias)
+        .unwrap_err()
+        .to_string()
+        .contains("without links or aliases"));
+
+    let store = Store::open(Path::new(":memory:"))?;
+    let mut db = store.lock()?;
+    db.execute(
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+        VALUES('p','Project',?1,?2,?3,'now','now')",
+        params![project.root.to_str().unwrap(), project.identity, project.head],
+    )?;
+    db.execute_batch("INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at) VALUES('t','p','Task','ready','now','now');
+        INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+        SELECT 'a','t','context','ready',base_revision,1,'running','now','now' FROM projects WHERE id='p';")?;
+    let reserve_workspace = |db: &rusqlite::Connection| {
+        db.execute(
+            "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+            VALUES('w','a',?1,?2,?3,?3,?4,'reserved','now','now')",
+            params![
+                task.identity,
+                task.root.to_str().unwrap(),
+                task.head,
+                json!({
+                    "workspace_mode": "isolated_worktree",
+                    "workspace_ownership": "owned_worktree"
+                })
+                .to_string()
+            ],
+        )
+    };
+    let claim_run_alone = |db: &rusqlite::Connection| {
+        db.execute(
+            "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at,separate_workspace)
+            VALUES('claim','t','a',?1,'reserved','now','now',NULL)",
+            [&task.identity],
+        )
+    };
+    let assert_lease_refused = |db: &rusqlite::Connection, id: &str| {
+        let refusal = protection::check_lease(db, id).unwrap_err();
+        assert!(
+            refusal.to_string().contains("This folder conflicts"),
+            "{refusal:#}"
+        );
+    };
+
+    // Each case rolls back when its transaction drops.
+    {
+        let chat_first = db.transaction()?;
+        insert_checkout_chat(&chat_first, "original", &project)?;
+        protection::check_lease(&chat_first, "original")?;
+        reserve_workspace(&chat_first)?;
+        claim_run_alone(&chat_first)?;
+        protection::check_lease(&chat_first, "original")?;
+    }
+    {
+        let task_first = db.transaction()?;
+        reserve_workspace(&task_first)?;
+        claim_run_alone(&task_first)?;
+        insert_checkout_chat(&task_first, "original", &project)?;
+        protection::check_lease(&task_first, "original")?;
+        task_first.execute("UPDATE chats SET state='closed' WHERE id='original'", [])?;
+        insert_checkout_chat(&task_first, "same", &task)?;
+        assert_lease_refused(&task_first, "same");
+    }
+    {
+        let same_checkout = db.transaction()?;
+        insert_checkout_chat(&same_checkout, "same", &task)?;
+        protection::check_lease(&same_checkout, "same")?;
+        for state in ["open", "held"] {
+            same_checkout.execute("UPDATE chats SET state=?1", [state])?;
+            assert!(reserve_workspace(&same_checkout)
+                .unwrap_err()
+                .to_string()
+                .contains("Close the chat in this workspace first."));
+        }
+        same_checkout.execute("UPDATE chats SET state='closed'", [])?;
+        reserve_workspace(&same_checkout)?;
+        claim_run_alone(&same_checkout)?;
+    }
+    {
+        let two_chats = db.transaction()?;
+        insert_checkout_chat(&two_chats, "first", &project)?;
+        insert_checkout_chat(&two_chats, "second", &sibling)?;
+        assert_lease_refused(&two_chats, "second");
+        two_chats.execute("UPDATE chats SET state='held' WHERE id='first'", [])?;
+        assert_lease_refused(&two_chats, "second");
+        two_chats.execute("UPDATE chats SET state='closed' WHERE id='first'", [])?;
+        protection::check_lease(&two_chats, "second")?;
+    }
+
+    insert_checkout_chat(&db, "sibling", &sibling)?;
+    drop(db);
+    protection::check_folders(&store)?;
+    let recorded_key = protection::folder_key(&sibling.root)?;
+    let recorded_identity = checkout_identity(&sibling)?;
+    // The retired folder stays alive so its inode cannot be reused.
+    let retired = root.join("retired-checkout");
+    std::fs::rename(&sibling.root, &retired)?;
+    std::fs::create_dir(&sibling.root)?;
+    std::fs::copy(retired.join(".git"), sibling.root.join(".git"))?;
+    let replacement = inspect_for_registration(&sibling.root)?;
+    assert_eq!(replacement.root, sibling.root);
+    assert_eq!(replacement.identity, sibling.identity);
+    assert_eq!(replacement.head, sibling.head);
+    assert_ne!(checkout_identity(&replacement)?, recorded_identity);
+    assert_ne!(protection::folder_key(&replacement.root)?, recorded_key);
+    assert_eq!(protection::folder_key(&retired)?, recorded_key);
+    assert!(protection::check_folders(&store)
+        .unwrap_err()
+        .to_string()
+        .contains("moved or changed identity"));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn chat_interrupted_owner_holds_until_verified_reboot() -> Result<()> {
     let store = Store::open(Path::new(":memory:"))?;
