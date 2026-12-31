@@ -3,28 +3,28 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn installed(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT COUNT(*)=8 FROM sqlite_schema WHERE name IN
+    Ok(db
+        .prepare_cached(
+            "SELECT COUNT(*)=8 FROM sqlite_schema WHERE name IN
            ('trip_progression_decisions','trip_review_limits','trip_review_usage','trip_review_resumes',
             'target_links','target_frozen_attempts','trip_review_balances','trip_final_recheck_receipts')",
-        [],
-        |r| r.get(0),
-    )?)
+        )?
+        .query_row([], |r| r.get(0))?)
 }
 
 pub(crate) fn can_spend(db: &Connection, attempt: &str) -> Result<bool> {
     if !installed(db)? {
         return Ok(false);
     }
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM attempts a WHERE a.id=?1
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM attempts a WHERE a.id=?1
          AND NOT EXISTS(SELECT 1 FROM target_frozen_attempts WHERE id=a.id)
          AND NOT EXISTS(SELECT 1 FROM target_links l JOIN attempts newer
            ON newer.task_id=l.successor_task_id AND newer.rowid>a.rowid
            WHERE l.successor_task_id=a.task_id))",
-        [attempt],
-        |r| r.get(0),
-    )?)
+        )?
+        .query_row([attempt], |r| r.get(0))?)
 }
 
 // Copy the residual base and extension separately so revoking a grant still
@@ -180,13 +180,13 @@ pub(crate) fn has_capacity(db: &Connection, attempt: &str, count: i64) -> Result
 }
 
 pub(crate) fn used_repairs(db: &Connection, task: &str) -> Result<i64> {
-    Ok(db.query_row(
-        "SELECT (SELECT COUNT(*) FROM trip_counted_repairs WHERE task_id=?1)
+    Ok(db
+        .prepare_cached(
+            "SELECT (SELECT COUNT(*) FROM trip_counted_repairs WHERE task_id=?1)
            + COALESCE((SELECT used_repairs FROM target_links
                        WHERE successor_task_id=?1 AND disposition='consumed'),0)",
-        [task],
-        |r| r.get(0),
-    )?)
+        )?
+        .query_row([task], |r| r.get(0))?)
 }
 
 pub(crate) fn repair_available(db: &Connection, attempt: &str) -> Result<bool> {
@@ -206,7 +206,7 @@ pub(crate) fn cycles(db: &Connection, task: &str) -> Result<Vec<Value>> {
     if !installed(db)? {
         return Ok(Vec::new());
     }
-    json_rows(db,
+    json_rows_cached(db,
         "SELECT json_object('attempt_id',attempt_id,'cycle',cycle,'state',state,
             'review_request_id',review_request_id,'spent_at',spent_at,'verdict',verdict,
             'candidate_hash',candidate_hash,'candidate_snapshot_id',candidate_snapshot_id,
@@ -219,7 +219,7 @@ pub(crate) fn cycles(db: &Connection, task: &str) -> Result<Vec<Value>> {
 // A delivered request may be retired only after its exact session has
 // demonstrably stopped. An uncertain launch still belongs to recovery.
 fn unanswered(db: &Connection, attempt: &str) -> Result<Option<String>> {
-    Ok(db.query_row(
+    Ok(db.prepare_cached(
         "SELECT r.id FROM review_requests r JOIN sessions s ON s.id=r.session_id
            AND s.role_generation_id=r.role_generation_id
          JOIN role_generations g ON g.id=r.role_generation_id AND g.attempt_id=r.attempt_id
@@ -236,8 +236,7 @@ fn unanswered(db: &Connection, attempt: &str) -> Result<Option<String>> {
              AND NOT (state IN ('delivery_unknown','proven_nondelivery_cleanup_unknown')
                AND EXISTS(SELECT 1 FROM recovery_records rc WHERE rc.session_id=s.id
                    AND rc.state='resolved_quiescent' AND rc.resolved_at>=resume_invocations.updated_at)))",
-        [attempt], |r| r.get(0),
-    ).optional()?)
+    )?.query_row([attempt], |r| r.get(0)).optional()?)
 }
 
 fn blocker(db: &Connection, attempt: &str, unanswered: bool) -> Result<Option<String>> {
@@ -311,7 +310,7 @@ pub(crate) const PROJECTED_CANDIDATE: &str = "
 
 // A session's mutable epoch belongs to the original request only until its first resume.
 fn review_history(db: &Connection, task: &str) -> Result<Vec<Value>> {
-    json_rows(
+    json_rows_cached(
         db,
         "SELECT json_object('id',r.id,'attempt_id',r.attempt_id,'kind',r.review_kind,
             'candidate_hash',r.candidate_hash,'delivery_state',r.delivery_state,'verdict',r.verdict,
@@ -344,7 +343,7 @@ pub(crate) fn projection(
     if !installed(db)? {
         return Ok(Value::Null);
     }
-    let raw: Option<String> = db.query_row(
+    let raw: Option<String> = db.prepare_cached(
         &format!("SELECT json_object('task_id',t.id,'attempt_id',a.id,'expected_version',t.version,
            'phase',a.phase,'status',a.status,'attention',t.attention,'base_revision',a.base_revision,
            'workflow_version',a.workflow_version,'workflow_hash',a.workflow_hash,
@@ -384,8 +383,7 @@ pub(crate) fn projection(
          LEFT JOIN trip_review_limits l ON l.task_id=t.id LEFT JOIN workspaces w ON w.attempt_id=a.id
          WHERE a.id=?1 AND NOT EXISTS(SELECT 1 FROM workflow_run_bindings
            WHERE attempt_id=a.id AND family='single_agent')"),
-        params![attempt, gate::latest_relevant(db, attempt, None)?], |r| r.get(0),
-    ).optional()?;
+    )?.query_row(params![attempt, gate::latest_relevant(db, attempt, None)?], |r| r.get(0)).optional()?;
     let Some(raw) = raw else {
         return Ok(Value::Null);
     };
@@ -413,7 +411,7 @@ pub(crate) fn projection(
     if !can_spend(db, attempt)? {
         view["live"] = json!(0);
     }
-    view["budgets"] = json!(json_rows(db,
+    view["budgets"] = json!(json_rows_cached(db,
         "SELECT json_object('kind',review_kind,'initial',initial_allowance,'extension',extension_allowance,
            'spent',spent,'remaining',initial_left+extension_left+followup,'version',version)
          FROM trip_review_balances WHERE attempt_id=?1 ORDER BY review_kind", attempt)?);
@@ -435,7 +433,7 @@ pub(crate) fn projection(
         "SELECT json_array(role,settings_revision,project_config_revision_id,profile_hash,capability_id)
          FROM trip_task_profile_activations WHERE task_id=?1 ORDER BY rowid",&task)?);
     view["review_history"] = json!(review_history(db, &task)?);
-    view["review_resumes"] = json!(json_rows(db,
+    view["review_resumes"] = json!(json_rows_cached(db,
         "SELECT json_object('invocation_id',i.id,'request_id',r.id,'attempt_id',r.attempt_id,
             'epoch',i.transcript_epoch,'state',i.state,
             'dedicated',json(CASE WHEN m.dedicated THEN 'true' ELSE 'false' END),
@@ -456,15 +454,14 @@ pub(crate) fn projection(
     view["same_identity"] = json!(same_identity);
     view["current_policy"] = json!(same_identity && view["legacy"] == 0);
     let missing = unanswered(db, attempt)?;
-    let unlaunched: Option<String> = db.query_row(
+    let unlaunched: Option<String> = db.prepare_cached(
         "SELECT r.id FROM review_requests r WHERE r.attempt_id=?1 AND r.delivery_state='reserved'
            AND r.session_id IS NULL AND r.role_generation_id IS NULL AND r.budget_spent_at IS NULL
            AND r.rowid=(SELECT MAX(rowid) FROM review_requests WHERE attempt_id=?1)
            AND NOT EXISTS(SELECT 1 FROM trip_repair_cycles f WHERE f.review_request_id=r.id)
            AND NOT EXISTS(SELECT 1 FROM review_requests other WHERE other.attempt_id=?1 AND other.id!=r.id
              AND other.delivery_state IN ('reserved','launching','delivered','ambiguous'))",
-        [attempt],|r|r.get(0),
-    ).optional()?;
+    )?.query_row([attempt], |r| r.get(0)).optional()?;
     view["unlaunched_request"] = json!(unlaunched);
     view["repair_remaining"] = json!((view["repair_allowance"].as_i64().unwrap_or_default()
         - used_repairs(db, &task)?)

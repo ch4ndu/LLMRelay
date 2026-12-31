@@ -135,6 +135,10 @@ struct ProjectBoard: View {
         let reviews = tickets.filter { $0.column == .review }
         return VStack(alignment: .leading, spacing: studio.gap) {
             header(queue, canAddTask: canAddTask)
+            if let board = model.boardConfirmation, !board.baseline.rows.isEmpty, let loaded = model.fullLoad?.time {
+                Text("Visible tasks checked at \(board.time.formatted(date: .omitted, time: .standard)). Other details are from \(loaded.formatted(date: .omitted, time: .standard)).")
+                    .font(studio.secondary).foregroundColor(studio.muted)
+            }
             if activeProject && !canAddTask && !all.isEmpty {
                 ProjectSetupPrompt(model: model, compact: true)
             }
@@ -383,7 +387,10 @@ struct ProjectBoard: View {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(ticket.id, forType: .string)
                                 }
-                            }.id(ticket.id)
+                            }
+                            .onAppear { model.boardCardAppeared(ticket.id) }
+                            .onDisappear { model.boardCardDisappeared(ticket.id) }
+                            .id(ticket.id)
                         }
                     }.padding(.horizontal, studio.gap).padding(.top, 2).padding(.bottom, studio.inset)
                 }

@@ -6,14 +6,300 @@ private final class PendingRead {
     var reply: BackgroundControl.Reply?
 }
 
+private actor BoardService {
+    static let stamp = "v1:" + desktopDigest("board")
+    let identity = DesktopIdentity(instanceKey: desktopDigest(UUID().uuidString), incarnation: UUID().uuidString)
+    static let alert: J = ["kind": "project_setup", "project_id": "a", "setup_operation_id": .null]
+    private var revision = 83, taskVersion = 1, attempt = J.null, displayStamp = J.null
+    private var draft = false
+    private var heldRoute: String?
+    private var held: CheckedContinuation<Void, Error>?
+    private(set) var fullReads = 0
+    var holding: Bool { held != nil }
+
+    // Holds only the next reply on the route, with the state it read before waiting.
+    func advance(to revision: Int, taskVersion: Int = 1, attempt: J = .null, stamp: String? = BoardService.stamp,
+                 draft: Bool = false, holding route: String? = nil) {
+        (self.revision, self.taskVersion, self.attempt, self.draft, heldRoute) = (revision, taskVersion, attempt, draft, route)
+        displayStamp = stamp.map { .string($0) } ?? .null
+    }
+
+    func release(_ result: Result<Void, Error>) {
+        held?.resume(with: result)
+        held = nil
+    }
+
+    func reply(_ data: Data) async throws -> Data {
+        let request = try JSONDecoder().decode(J.self, from: data)
+        let route = String(request["path"].text.prefix { $0 != "?" })
+        var body = request["body"]
+        if route == "/api/state" {
+            fullReads += 1
+            body = state
+        } else if route == "/api/desktop-target" {
+            body = ["outcome": "current", "attention_id": "setup", "target": Self.alert,
+                    "incarnation": .string(identity.incarnation), "revision": .string(String(revision))]
+        } else {
+            precondition(route == BoardBaseline.path, "A stale action reached the service")
+            body["revision"] = .string(String(revision))
+            body["task_count"] = 1
+            body["ready_count"] = 0
+            body["rows"] = .array(body["task_ids"].items.map {
+                ["id": $0, "version": .int(Int64(taskVersion)), "title": "Title", "priority": 0, "lifecycle": "backlog",
+                 "attention": "none", "attempt": .null]
+            })
+        }
+        if heldRoute == route {
+            heldRoute = nil
+            try await withCheckedThrowingContinuation { held = $0 }
+        }
+        return try JSONEncoder().encode(["status": 200, "instance_key": .string(identity.instanceKey),
+                                         "incarnation": .string(identity.incarnation), "body": body] as J)
+    }
+
+    private var state: J {
+        let empty = ["ideas", "start_requests", "active_sessions", "attention", "task_actions", "permission_requests",
+                     "permission_rules", "trip_setups", "trip_explorer", "trip_lanes", "trip_checks", "trip_task_verification",
+                     "decisions", "continuation_actions", "recovery", "profile_sets", "task_recipes", "recipe_schedules",
+                     "production_role_restrictions", "capabilities", "controls", "guidance", "check_suites", "checks",
+                     "switches", "history", "restart_candidates", "workflow_execution", "workspace_cleanup"]
+        var state = J.object(Dictionary(uniqueKeysWithValues: empty.map { ($0, J.array([])) }))
+        let ids = ["a", "b"].map { J.string($0) }
+        state["schema"] = 8
+        state["incarnation"] = .string(identity.incarnation)
+        state["revision"] = .string(String(revision))
+        state["display_stamp"] = displayStamp
+        state["attention"] = [["id": "setup", "title": "Setup", "category": "setup", "reason": "", "held_tasks": [],
+                               "target": Self.alert, "action": ["kind": "open_setup", "label": "Open"]]]
+        state["provider_validation"] = ["batches": [], "proofs": []]
+        state["capacity"] = ["maximum": 4, "global_limit": 1, "version": 0, "active": 0, "parked": [], "providers": [],
+                             "projects": .array(ids.map { ["project_id": $0, "limit": 1, "active": 0] })]
+        state["projects"] = .array(ids.map { ["id": $0, "display_name": $0, "repository_path": "/work", "repository_identity": $0,
+                                              "version": 1, "queue_paused": true, "archived": false] })
+        let cards = [("task-a", "a"), ("task-b", "b")] + (draft ? [("draft", "a")] : [])
+        state["tasks"] = .array(cards.map { ["id": .string($0.0), "project_id": .string($0.1), "title": "Title", "priority": 0,
+                                             "lifecycle": "backlog", "attention": "none", "version": .int(Int64(taskVersion)),
+                                             "archived": false, "can_archive": false, "active_attempt": attempt] })
+        return state
+    }
+}
+
 struct BackgroundFixture {
     @MainActor static func run() async throws {
         alarm(30)
         try await Task.detached { try exercise() }.value
+        try await verifyBoardSwitches()
         verifyReleaseHold()
         try verifyPermissionRecovery()
         try await verifyBackgroundInstallation()
         print("Background control, attention and installation checks passed")
+    }
+
+    @MainActor private static func settle(_ ready: () async -> Bool) async throws {
+        while !(await ready()) { try await Task.sleep(nanoseconds: 1_000_000) }
+    }
+
+    @MainActor private static func verifyFullReads(_ service: BoardService, _ client: NativeClient, _ root: URL) async throws {
+        let model = DesktopModel(journal: DesktopJournal(root: root))
+        let changed = "v1:" + desktopDigest("changed"), replaced: J = ["id": "new", "status": "running", "phase": "planning"]
+        func poll(_ revision: String, _ stamp: String?) {
+            model.connect(client, revision: revision, targetObservation: TargetObservation(digest: nil), displayStamp: stamp)
+        }
+        func supersede(by revision: Int, holding route: String? = nil, releasing outcome: Result<Void, Error> = .success(())) async {
+            await service.advance(to: revision, attempt: replaced, stamp: changed, holding: route)
+            poll(String(revision), changed)
+            await service.release(outcome)
+        }
+        func loaded(_ revision: String) -> Bool { !model.refreshing && model.state["revision"].text == revision }
+        await service.advance(to: 84)
+        poll("84", BoardService.stamp)
+        try await settle { loaded("84") }
+        model.filterWorkspace("a")
+
+        guard let ticket = model.workspaceTickets.first else { preconditionFailure() }
+        await service.advance(to: 85, holding: "/api/state")
+        model.openBoardTicket(ticket, revision: "84")
+        try await settle { await service.holding }
+        await supersede(by: 86)
+        try await settle { loaded("86") }
+        precondition(model.page == .board && !model.message.isEmpty)
+
+        // The card never changes here. Only the second supersession refuses it, whether or not either read failed.
+        let failed = Result<Void, Error>.failure(DesktopError.unavailable), read = Result<Void, Error>.success(())
+        for (shown, first, second) in [(86, failed, read), (89, read, failed), (92, read, read)] {
+            model.showError("")
+            guard let current = model.workspaceTickets.first else { preconditionFailure() }
+            await service.advance(to: shown + 1, attempt: replaced, stamp: changed, holding: "/api/state")
+            model.openBoardTicket(current, revision: String(shown))
+            try await settle { await service.holding }
+            await supersede(by: shown + 2, holding: "/api/state", releasing: first)
+            try await settle { await service.holding }
+            precondition(model.state["revision"].text == String(shown) && model.page == .board && model.message.isEmpty)
+            await supersede(by: shown + 3, releasing: second)
+            try await settle { loaded(String(shown + 3)) }
+            precondition(model.page == .board && !model.message.isEmpty && model.problem == nil)
+        }
+
+        // Readiness can keep changing without a new revision while the service withholds its stamp.
+        let reads = await service.fullReads
+        await service.advance(to: 95, taskVersion: 2, attempt: replaced, stamp: nil, holding: "/api/state")
+        poll("95", nil)
+        try await settle { await service.holding }
+        poll("95", nil)
+        await service.release(.success(()))
+        try await settle { loaded("95") }
+        let coalescedReads = await service.fullReads
+        precondition(coalescedReads == reads + 1 && model.workspaceTickets.first?.task["version"] == 2)
+        await service.advance(to: 95, taskVersion: 3, attempt: replaced, stamp: nil)
+        poll("95", nil)
+        try await settle { loaded("95") }
+        let repeatedReads = await service.fullReads
+        precondition(repeatedReads == reads + 2 && model.workspaceTickets.first?.task["version"] == 3)
+
+        guard let hash = DesktopActivation.fingerprint(BoardService.alert) else { preconditionFailure() }
+        let alert = DesktopActivation(identity: service.identity, attentionID: "setup", episode: "v1:" + hash, targetHash: hash)
+        let moves: [(project: String, opens: Bool, move: @MainActor () -> Void)] = [
+            ("a", true, {}),
+            ("b", false, { model.filterWorkspace("b") }),
+            ("a", false, { model.filterWorkspace("b"); model.filterWorkspace("a") }),
+            ("a", false, { model.ticketFilters.highPriority = true }),
+            ("a", false, { model.ticketFilters.highPriority = true; model.ticketFilters.highPriority = false }),
+            ("a", false, { model.dismissWorkspace() })
+        ]
+        for route in ["/api/state", "/api/desktop-target"] {
+            for (project, opens, move) in moves {
+                model.filterWorkspace("a")
+                model.ticketFilters.highPriority = false
+                var tapped = alert
+                tapped.navigation = model.navigationID
+                await service.advance(to: 95, holding: route)
+                model.activate(tapped)
+                try await settle { await service.holding }
+                move()
+                await service.release(.success(()))
+                try await settle { loaded("95") }
+                precondition(model.page == (opens ? .projects : .board) && model.workspaceProjectID == project)
+                if opens { continue }
+                // The same tap may still be queued behind a poll.
+                model.activate(tapped)
+                precondition(!model.refreshing)
+            }
+        }
+
+        // The failed read started before the click, and the alert before both.
+        model.filterWorkspace("a")
+        model.ticketFilters.highPriority = false
+        guard let clicked = model.workspaceTickets.first else { preconditionFailure() }
+        var outranked = alert
+        outranked.navigation = model.navigationID
+        await service.advance(to: 95, holding: "/api/state")
+        model.refresh()
+        try await settle { await service.holding }
+        model.openBoardTicket(clicked, revision: "95")
+        model.activate(outranked)
+        await service.release(.failure(DesktopError.unavailable))
+        try await settle { loaded("95") }
+        precondition(model.page == .inbox && model.taskID == clicked.id)
+
+        // Back leaves the draft selected, and the read that removes it overlaps the next click.
+        func click(_ id: String) {
+            guard let ticket = model.workspaceTickets.first(where: { $0.id == id }) else { preconditionFailure() }
+            model.openBoardTicket(ticket, revision: model.state["revision"].text)
+        }
+        let clicks: [(shown: Int, first: String, next: String?, filters: Bool, opens: Bool)] = [
+            (96, "task-a", nil, false, true), (98, "draft", "task-a", false, true),
+            (100, "draft", nil, false, false), (102, "task-a", nil, true, false)
+        ]
+        for (shown, first, next, filters, opens) in clicks {
+            model.filterWorkspace("a")
+            model.ticketFilters.highPriority = false
+            await service.advance(to: shown, draft: true)
+            model.refresh()
+            try await settle { loaded(String(shown)) }
+            click("draft")
+            try await settle { loaded(String(shown)) }
+            model.goBack()
+            model.showError("")
+            await service.advance(to: shown + 1, holding: "/api/state")
+            model.refresh()
+            try await settle { await service.holding }
+            click(first)
+            await service.advance(to: shown + 1, holding: "/api/state")
+            await service.release(.success(()))
+            try await settle { await service.holding }
+            precondition(model.page == .board && model.taskID == "draft" && model.message.isEmpty)
+            if let next { click(next) }
+            if filters { model.ticketFilters.highPriority = true }
+            await service.release(.success(()))
+            try await settle { loaded(String(shown + 1)) }
+            precondition(model.page == (opens ? .inbox : .board) && model.taskID == (opens ? "task-a" : ""))
+            precondition(model.message.isEmpty == (opens || filters))
+        }
+        model.disconnect()
+    }
+
+    @MainActor private static func verifyBoardSwitches() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("agentpane-board-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = BoardService()
+        let client = NativeClient(identity: service.identity) { data, _ in try await service.reply(data) }
+        defer { UserDefaults.standard.removeObject(forKey: "workspaceProject." + service.identity.instanceKey) }
+        try await verifyFullReads(service, client, root)
+        let cases: [(home: String, away: String, late: Result<Void, Error>, changes: Bool)] =
+            [("a", "b", .success(()), true), ("b", "a", .failure(DesktopError.unavailable), false)]
+        for (home, away, late, changes) in cases {
+            await service.advance(to: 82)
+            let model = DesktopModel(journal: DesktopJournal(root: root))
+            func loaded(_ revision: String) -> Bool { !model.refreshing && model.state["revision"].text == revision }
+            model.connect(client, revision: "82", displayStamp: BoardService.stamp)
+            try await settle { loaded("82") }
+            model.filterWorkspace(home)
+            model.boardCardAppeared("task-" + home)
+
+            guard let unpolled = model.workspaceTickets.first else { preconditionFailure() }
+            await service.advance(to: 83, taskVersion: 2)
+            model.openBoardTicket(unpolled, revision: "82")
+            try await settle { loaded("83") }
+            precondition(model.page == .board && !model.message.isEmpty)
+            model.showError("")
+
+            await service.advance(to: 84, holding: BoardBaseline.path)
+            model.connect(client, revision: "84", displayStamp: BoardService.stamp)
+            try await settle { await service.holding }
+            model.filterWorkspace(away)
+            model.filterWorkspace(home)
+            await service.release(late)
+            try await settle { loaded("84") }
+            precondition(model.problem == nil && model.boardConfirmation == nil && model.workspaceProjectID == home)
+
+            await service.advance(to: 86)
+            model.connect(client, revision: "85", displayStamp: BoardService.stamp)
+            try await settle { model.boardConfirmation?.revision == 86 }
+            precondition(model.state["revision"] == "84")
+            model.submit("/api/command", body: ["kind": "stale"], confirm: "Stale", detail: "", onSuccess: { _ in preconditionFailure() })
+            precondition(model.confirmation == nil && model.pending == nil && !model.message.isEmpty)
+            try await settle { loaded("86") }
+
+            await service.advance(to: 87)
+            model.connect(client, revision: "87", displayStamp: BoardService.stamp)
+            try await settle { model.boardConfirmation?.revision == 87 }
+            let epoch = model.selectionEpoch
+            model.dismissWorkspace()
+            precondition(model.boardConfirmation == nil && !model.refreshing && model.selectionEpoch != epoch)
+            model.connect(client, revision: "87", displayStamp: BoardService.stamp)
+            try await settle { model.boardConfirmation?.revision == 87 }
+            model.boardCardAppeared("unchecked")
+            precondition(model.boardConfirmation == nil)
+            guard let ticket = model.workspaceTickets.first else { preconditionFailure() }
+            await service.advance(to: 88, taskVersion: changes ? 2 : 1)
+            model.openBoardTicket(ticket, revision: "87")
+            precondition(model.page == .board)
+            model.openBoardTicket(ticket, revision: "86")
+            try await settle { loaded("88") }
+            precondition(model.page == (changes ? .board : .inbox) && (changes || model.taskID == ticket.id))
+            model.disconnect()
+        }
     }
 
     private static func exercise() throws {

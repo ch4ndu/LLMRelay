@@ -90,7 +90,7 @@ pub(super) fn invalidate_queue(tx: &Transaction<'_>, task: &str, now: &str) -> R
 }
 
 fn dependents(db: &Connection, task: &str) -> Result<Vec<EndDependent>> {
-    let mut statement = db.prepare(
+    let mut statement = db.prepare_cached(
         "WITH RECURSIVE affected(id) AS (
             SELECT task_id FROM task_dependencies WHERE depends_on_task_id=?1
             UNION SELECT d.task_id FROM task_dependencies d JOIN affected a ON a.id=d.depends_on_task_id
@@ -113,7 +113,7 @@ fn scope(db: &Connection, task: &str, affected: &[EndDependent]) -> Result<Strin
     if crate::workspace::cleanup::replacement_protected(db, task)? {
         bail!("Review the linked replacement before ending this task.");
     }
-    let binding: String = db.query_row(
+    let binding: String = db.prepare_cached(
         "SELECT json_array(t.id,t.version,t.lifecycle,t.archived_at,t.project_id,t.title,t.description,
             t.acceptance_criteria_json,t.role_overrides_json,p.repository_identity,p.repository_path,
             p.base_revision,s.workspace_mode,s.selection_hash,s.selection_revision,e.end_id,e.choice,
@@ -137,12 +137,12 @@ fn scope(db: &Connection, task: &str, affected: &[EndDependent]) -> Result<Strin
                 FROM task_dependencies WHERE task_id=t.id))
          FROM tasks t JOIN projects p ON p.id=t.project_id
          LEFT JOIN task_workflow_selections s ON s.task_id=t.id
-         LEFT JOIN task_ends e ON e.task_id=t.id WHERE t.id=?1", [task], |r| r.get(0))?;
+         LEFT JOIN task_ends e ON e.task_id=t.id WHERE t.id=?1")?.query_row([task], |r| r.get(0))?;
     json_hash(&(binding, affected))
 }
 
 fn resume_conflicts(db: &Connection, task: &str, fenced: bool) -> Result<Vec<ResumeConflict>> {
-    let mut attempts = db.prepare(
+    let mut attempts = db.prepare_cached(
         "SELECT id FROM attempts WHERE task_id=?1 AND (NOT ?2 OR id IN
            (SELECT attempt_id FROM task_end_attempts WHERE task_id=?1))",
     )?;
@@ -155,7 +155,7 @@ fn resume_conflicts(db: &Connection, task: &str, fenced: bool) -> Result<Vec<Res
 
 pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
     let original = super::uses_original_folder(db, task)?;
-    let mut record = db.query_row(
+    let mut record = db.prepare_cached(
         "WITH RECURSIVE accepted_branch AS (
             SELECT o.task_id FROM task_branch_owners o JOIN claims c ON c.attempt_id=o.attempt_id
             JOIN attempts a ON a.id=o.attempt_id AND a.task_id=o.task_id AND a.status='done'
@@ -241,7 +241,7 @@ pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
                            ELSE 'Finish database recovery before ending tasks.' END END,
             EXISTS(SELECT 1 FROM accepted_branch)
          FROM tasks t JOIN projects p ON p.id=t.project_id LEFT JOIN task_ends e ON e.task_id=t.id
-         WHERE t.id=?1", [task], |r| {
+         WHERE t.id=?1")?.query_row([task], |r| {
             let stored = r.get::<_,Option<String>>(1)?;
             let unavailable = r.get::<_,Option<String>>(8)?;
             let phase = match stored.as_deref() {

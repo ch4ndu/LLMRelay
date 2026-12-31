@@ -26,6 +26,7 @@ final class BackgroundControl {
         let state: String
         let entries: [Entry]
         var target_observation: String? = nil
+        var display_stamp: String? = nil
 
         fileprivate func validate() throws {
             guard entries.count <= 100, count >= entries.count,
@@ -107,7 +108,7 @@ final class BackgroundControl {
 
 extension BackgroundControl.Attention: Decodable {
     private enum Field: String, CodingKey {
-        case instance_key, incarnation, revision, count, state, entries, target_observation
+        case instance_key, incarnation, revision, count, state, entries, target_observation, display_stamp
     }
 
     init(from decoder: Decoder) throws {
@@ -123,6 +124,10 @@ extension BackgroundControl.Attention: Decodable {
             let digest = try fields.decode(String.self, forKey: .target_observation)
             guard J.string(digest).validWorkspaceKey else { throw BackgroundControl.Failure.invalid }
             target_observation = digest
+        }
+        // An unusable stamp only costs a full read. It must not hide the alerts beside it.
+        if let stamp = try? fields.decode(String.self, forKey: .display_stamp), J.string(stamp).validBoardStamp {
+            display_stamp = stamp
         }
     }
 }

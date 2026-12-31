@@ -839,15 +839,18 @@ impl Application {
     ) -> Result<crate::domain::DesktopSnapshot> {
         use crate::delivery::target::notice;
         use crate::domain::{DesktopSnapshot, DesktopSnapshotState};
-        let projected = crate::workflow::desktop_attention(store, &instance_key);
-        let (target_observation, revision, mut entries, state) = match projected {
-            Ok((snapshot, entries)) => (
+        let projected =
+            crate::workflow::stamped_desktop_attention(store, &instance_key, Some(boot));
+        let (mut stamp, target_observation, revision, mut entries, state) = match projected {
+            Ok((snapshot, entries, stamp)) => (
+                stamp,
                 notice::observe_targets(&snapshot).digest(),
                 snapshot.revision,
                 entries,
                 DesktopSnapshotState::Complete,
             ),
             Err(_) => (
+                None,
                 None,
                 "0".into(),
                 Vec::new(),
@@ -860,6 +863,7 @@ impl Application {
             if serde_json::to_vec(&entry.target)?.len() > 4096 {
                 entry.target = None;
                 entry.episode_key = None;
+                stamp = None;
             }
         }
         entries.truncate(100);
@@ -868,6 +872,7 @@ impl Application {
             incarnation: boot.into(),
             revision,
             target_observation,
+            display_stamp: stamp.filter(|_| count == entries.len()),
             count,
             state: if count > entries.len() {
                 DesktopSnapshotState::Truncated
@@ -878,6 +883,10 @@ impl Application {
         };
         // Account for the entire envelope, including bounded typed targets.
         while serde_json::to_vec(&snapshot)?.len() > 128 * 1024 {
+            // The optional hint gives way before any alert.
+            if snapshot.display_stamp.take().is_some() {
+                continue;
+            }
             snapshot.entries.pop();
             snapshot.state = DesktopSnapshotState::Truncated;
         }

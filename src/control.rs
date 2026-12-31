@@ -1382,6 +1382,7 @@ enum DesktopDispatch {
         incarnation: String,
         response: axum::response::Response,
         reply_work: ControlWork,
+        retained_permit: Option<OwnedSemaphorePermit>,
     },
 }
 
@@ -1424,7 +1425,7 @@ async fn dispatch_desktop(
             return Err(error);
         }
         check_desktop_identity(app, &instance_key, &request.incarnation)?;
-        let Some(_permit) = permit else {
+        let Some(admission) = permit else {
             let refusal = request.queue_full(&instance_key)?;
             return Ok(DesktopDispatch::Refused(
                 encode_control_response(&refusal)?.0,
@@ -1437,6 +1438,11 @@ async fn dispatch_desktop(
             request,
             DesktopPeer(&connection.peer_identity),
         );
+        let retained_permit = if work == ControlWork::DesktopState && admission.1.is_none() {
+            Some(admission.0)
+        } else {
+            None
+        };
         Ok(DesktopDispatch::Dispatched {
             instance_key,
             incarnation,
@@ -1445,6 +1451,7 @@ async fn dispatch_desktop(
                 ControlWork::Ordinary => ControlWork::Required,
                 other => other,
             },
+            retained_permit,
         })
     })
     .await?
@@ -1470,33 +1477,66 @@ async fn desktop_frame(
     desktop_reply(app, connection, dispatch, processing.stop).await
 }
 
+// A buffered body completes on its first poll. A suspended body must not hold worker capacity.
+async fn collect_desktop_body(
+    body: axum::body::Body,
+    mut permit: Option<OwnedSemaphorePermit>,
+) -> Result<(axum::body::Bytes, Option<OwnedSemaphorePermit>)> {
+    let mut collection = std::pin::pin!(axum::body::to_bytes(body, MAX_CONTROL_RESPONSE_BYTES));
+    let bytes = std::future::poll_fn(|context| {
+        let collected = std::future::Future::poll(collection.as_mut(), context);
+        if collected.is_pending() {
+            drop(permit.take());
+        }
+        collected
+    })
+    .await
+    .context("Desktop response unavailable. Refresh and check the outcome before retrying.")?;
+    Ok((bytes, permit))
+}
+
 async fn desktop_reply(
     app: &Application,
     connection: &mut ConnectionState,
     dispatch: DesktopDispatch,
     stop: Option<Arc<crate::operations::StopIntent>>,
 ) -> Result<(Vec<u8>, bool)> {
-    let (instance_key, incarnation, response, work) = match dispatch {
+    let (instance_key, incarnation, response, work, retained_permit) = match dispatch {
         DesktopDispatch::Refused(frame) => return Ok((frame, false)),
         DesktopDispatch::Dispatched {
             instance_key,
             incarnation,
             response,
             reply_work,
-        } => (instance_key, incarnation, response, reply_work),
+            retained_permit,
+        } => (
+            instance_key,
+            incarnation,
+            response,
+            reply_work,
+            retained_permit,
+        ),
     };
     let status = response.status().as_u16();
-    let bytes = axum::body::to_bytes(response.into_body(), MAX_CONTROL_RESPONSE_BYTES)
-        .await
-        .context("Desktop response unavailable. Refresh and check the outcome before retrying.")?;
-    let permit = Stage::DesktopPostPermit
-        .start()
-        .result(work.acquire(app).await)?;
+    let is_state_read = work == ControlWork::DesktopState;
+    let (bytes, retained_permit) =
+        collect_desktop_body(response.into_body(), retained_permit).await?;
+    let post_permit = Stage::DesktopPostPermit.start();
+    let permit = post_permit.result(match retained_permit {
+        Some(permit) => Ok(permit),
+        None => work.acquire(app).await,
+    })?;
     run_on_connection(app, connection, move |app, connection| {
         let _stop = stop;
         let _permit = permit;
-        let body: serde_json::Value = serde_json::from_slice(&bytes)
+        let mut body: serde_json::Value = serde_json::from_slice(&bytes)
             .context("Invalid desktop response. Refresh and check the outcome before retrying.")?;
+        // The optional hint must not push an otherwise complete reply over the frame limit.
+        if is_state_read && bytes.len() > MAX_CONTROL_RESPONSE_BYTES - 4096 {
+            if let Some(fields) = body.as_object_mut() {
+                fields.remove("display_stamp");
+            }
+        }
         let mut result = serde_json::json!({
             "instance_key":instance_key, "incarnation":incarnation, "status":status,
         });
@@ -4293,6 +4333,44 @@ mod tests {
         std::fs::remove_dir(&app.paths.socket_dir)?;
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn desktop_body_retains_its_permit_only_when_already_buffered() {
+        use axum::body::{Body, Bytes};
+        use futures_util::{stream, FutureExt};
+
+        let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = || Some(Arc::clone(&capacity).try_acquire_owned().unwrap());
+
+        let (bytes, retained) = collect_desktop_body(Body::from("{}"), permit())
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes[..], b"{}");
+        assert!(retained.is_some());
+        assert_eq!(capacity.available_permits(), 0);
+        drop(retained);
+
+        let pending = Body::from_stream(stream::pending::<std::io::Result<Bytes>>());
+        let mut suspended = Box::pin(collect_desktop_body(pending, permit()));
+        assert!(suspended.as_mut().now_or_never().is_none());
+        assert_eq!(capacity.available_permits(), 1);
+        drop(suspended);
+        assert_eq!(capacity.available_permits(), 1);
+
+        let lost = Body::from_stream(stream::iter([Err::<Bytes, _>(std::io::Error::other(
+            "lost",
+        ))]));
+        let oversized = Body::from(vec![b' '; MAX_CONTROL_RESPONSE_BYTES + 1]);
+        for body in [lost, oversized] {
+            let error = collect_desktop_body(body, permit())
+                .now_or_never()
+                .unwrap()
+                .unwrap_err();
+            assert!(error.to_string().contains("Desktop response unavailable"));
+            assert_eq!(capacity.available_permits(), 1);
+        }
     }
 
     #[tokio::test]

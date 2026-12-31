@@ -9,6 +9,7 @@ use crate::control::DesktopRequest;
 use crate::operations::Application;
 use crate::protocol;
 use crate::store::Store;
+use crate::workflow::board;
 use anyhow::Result;
 use axum::extract::Query;
 use axum::http::{StatusCode, Uri};
@@ -24,7 +25,15 @@ pub(crate) fn desktop_state(app: &Application, access: Result<()>) -> Result<Val
     let verified = app.scheduler.folders.verified(&app.store)?;
     let snapshot = crate::workflow::state_with_chat(&app.store, Some((access, &verified)))?;
     let (observation, notices) = crate::delivery::target::notice::desktop(&app.store, &snapshot.0);
+    let stamp = board::display_stamp(
+        app.service_boot_id(),
+        &snapshot.0,
+        board::BoardRead::Complete,
+    );
     let mut state = paired_state(app.service_boot_id(), snapshot)?;
+    if let Some(stamp) = stamp {
+        state["display_stamp"] = stamp.into();
+    }
     if let Some(observation) = observation {
         state["target_observation"] = observation.into();
     }
@@ -361,6 +370,20 @@ fn invalid_request() -> Response {
     )
 }
 
+fn board_refusal(refusal: board::PageRefusal) -> Response {
+    match refusal {
+        board::PageRefusal::Invalid => invalid_request(),
+        board::PageRefusal::Changed => error(
+            StatusCode::CONFLICT,
+            "The board changed. Refresh to see the current state.",
+        ),
+        board::PageRefusal::Unavailable => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The board could not be read. Refresh to try again.",
+        ),
+    }
+}
+
 fn unsupported() -> Response {
     error(
         StatusCode::NOT_FOUND,
@@ -561,6 +584,12 @@ fn post_json(
     body: Value,
 ) -> Result<Response, Response> {
     match path {
+        "/api/state/board" => {
+            require_feature(features, protocol::DESKTOP_FEATURE)?;
+            board::page(&app.store, app.service_boot_id(), body)
+                .map(|page| Json(page).into_response())
+                .map_err(board_refusal)
+        }
         "/api/task-reports/read" => Ok(read_result(
             crate::store::task_reports::read(&app.store, typed(body)?),
             StatusCode::CONFLICT,

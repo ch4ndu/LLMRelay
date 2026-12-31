@@ -83,7 +83,12 @@ private struct DocumentButton: View {
     @ObservedObject var model: DesktopModel
     let request: DocumentRequest
     let title: String
-    @State private var loading = false
+    private struct Opening: Equatable {
+        let id = UUID()
+        let epoch: UUID
+    }
+
+    @State private var opening: Opening?
     @State private var report: TaskReport?
     @State private var failure = ""
 
@@ -91,33 +96,36 @@ private struct DocumentButton: View {
         VStack(alignment: .leading, spacing: 5) {
             Button {
                 failure = ""
-                loading = true
+                opening = Opening(epoch: model.selectionEpoch)
             } label: {
                 Label { Text(verbatim: title).multilineTextAlignment(.leading) } icon: { Image(systemName: "doc.richtext") }
-            }.desktopAction(.navigation).disabled(loading)
-            if loading {
+            }.desktopAction(.navigation).disabled(opening != nil)
+            if let opening {
                 ProgressView("Opening report…").controlSize(.small)
-                    .task { await open() }
+                    .task(id: opening) { await open(opening) }
             }
             if !failure.isEmpty { Text(verbatim: failure).font(.callout).foregroundColor(studio.colors.warning) }
         }
-        .onDisappear { loading = false }
+        .onDisappear { opening = nil }
         .sheet(item: $report) { ReportReader(model: model, report: $0) }
     }
 
-    private func open() async {
+    private func open(_ attempt: Opening) async {
         let selection = DecisionContext(model, page: model.page)
-        do {
-            let value = try await request.load(model)
-            guard !Task.isCancelled else { return }
+        let outcome: Result<TaskReport, Error>
+        do { outcome = .success(try await request.load(model)) } catch { outcome = .failure(error) }
+        guard !Task.isCancelled, opening == attempt else { return }
+        opening = nil
+        // A reply for the previous selection says nothing about the one now on screen.
+        guard attempt.epoch == model.selectionEpoch else { return }
+        switch outcome {
+        case .success(let value):
             guard selection.page == model.page, selection.key == DecisionContext(model, page: model.page).key,
-                  value.isCurrent(model) else { throw DesktopError.stale }
+                  value.isCurrent(model) else { failure = reportFailure(DesktopError.stale); return }
             report = value
-        } catch {
-            guard !Task.isCancelled else { return }
+        case .failure(let error):
             failure = reportFailure(error)
         }
-        loading = false
     }
 }
 
@@ -187,6 +195,7 @@ struct SavedDocuments: View {
     var source: ReportSource? = nil
     @State private var cursors: [String] = []
     @State private var page: ReportPage?
+    @State private var pageOwner: [String] = []
     @State private var failure = ""
     @State private var reload = 0
 
@@ -198,15 +207,17 @@ struct SavedDocuments: View {
                 let requestKey = [
                     scope.identity.instanceKey, scope.identity.incarnation, scope.projectID, scope.taskID,
                     source?.attemptID ?? "", source?.id ?? "", attempt.id, attempt["content_revision"].text,
-                    attempt["plan_hash"].text, attempt["candidate_hash"].text, String(reload)
+                    attempt["plan_hash"].text, attempt["candidate_hash"].text, String(reload),
+                    model.selectionEpoch.uuidString
                 ]
                 VStack(alignment: .leading, spacing: 8) {
                     if !failure.isEmpty {
                         Text(verbatim: failure).foregroundColor(studio.colors.warning)
                         Button("Reload documents") { change([]) }.desktopAction(.secondary)
-                    } else if let page {
+                    }
+                    if let page {
                         documents(page, attempt: attempt.id)
-                    } else {
+                    } else if failure.isEmpty {
                         ProgressView("Loading documents…").controlSize(.small)
                     }
                 }
@@ -256,14 +267,22 @@ struct SavedDocuments: View {
     }
 
     private func read(_ scope: ReportScope) async {
-        page = nil
+        let owner = [scope.identity.instanceKey, scope.identity.incarnation, scope.projectID, scope.taskID,
+                     source?.attemptID ?? "", source?.id ?? "", cursors.last ?? ""]
+        // Removing the same list during a reload would close a report opened from it.
+        if owner != pageOwner { page = nil }
+        pageOwner = owner
         failure = ""
+        let epoch = model.selectionEpoch, request = reload
+        // The task key includes both values, so a newer request always replaces one dropped here.
+        func isCurrent() -> Bool { !Task.isCancelled && epoch == model.selectionEpoch && request == reload }
         do {
             let result = try await scope.page(model, source: source, cursor: cursors.last)
+            guard isCurrent() else { return }
             if let next = result.nextCursor, cursors.contains(next) { throw DesktopError.invalid }
-            if !Task.isCancelled { page = result }
+            page = result
         } catch {
-            if !Task.isCancelled { failure = reportFailure(error) }
+            if isCurrent() { failure = reportFailure(error) }
         }
     }
 }

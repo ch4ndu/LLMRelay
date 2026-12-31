@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
+pub(crate) mod board;
 pub(crate) mod chat_plans;
 mod controls;
 pub(crate) mod delegation;
@@ -6240,10 +6241,25 @@ pub(crate) fn desktop_attention(
     store: &Store,
     instance_key: &str,
 ) -> Result<(AppStateDto, Vec<crate::domain::DesktopAttentionEntry>)> {
+    let (snapshot, entries, _) = stamped_desktop_attention(store, instance_key, None)?;
+    Ok((snapshot, entries))
+}
+
+/// Adds the optional display stamp when the caller names the running service.
+pub(crate) fn stamped_desktop_attention(
+    store: &Store,
+    instance_key: &str,
+    incarnation: Option<&str>,
+) -> Result<(
+    AppStateDto,
+    Vec<crate::domain::DesktopAttentionEntry>,
+    Option<String>,
+)> {
     let reader = desktop_reader(store)?;
     let (snapshot, _) = project_state(store, &reader, None, true, true)?;
     let connection = reader.lock()?;
     check_desktop_revision(&connection, &snapshot.revision)?;
+    let stamp = incarnation.and_then(|boot| board::compact_stamp(boot, &connection, &snapshot));
     let observations = crate::store::open_attention_observations(&connection)?;
     let deferral = crate::coordinator::open_tick_deferral(&connection)?;
     let entries = snapshot
@@ -6350,7 +6366,7 @@ pub(crate) fn desktop_attention(
         .collect();
     // Returning the projection releases both the guard and the reader's outer
     // transaction before the notification poll observes local refs.
-    Ok((snapshot, entries))
+    Ok((snapshot, entries, stamp))
 }
 
 #[derive(serde::Serialize)]
@@ -9743,9 +9759,8 @@ fn native_turn(connection: &Connection, session_id: &str) -> Result<Option<Nativ
         Option<String>,
     );
     let turn: Option<TurnRow> = connection
-        .query_row(
-            &format!(
-                "WITH {CURRENT_TURN_HOOKS_SQL},
+        .prepare_cached(&format!(
+            "WITH {CURRENT_TURN_HOOKS_SQL},
                  failure AS (
                    SELECT failed.id,failed.payload_json,failed.received_at FROM current_hooks failed
                    WHERE failed.event_name='StopFailure'
@@ -9762,19 +9777,17 @@ fn native_turn(connection: &Connection, session_id: &str) -> Result<Option<Nativ
                         (SELECT id FROM failure),(SELECT payload_json FROM failure),
                         (SELECT received_at FROM failure)
                  FROM invocation WHERE (SELECT hook_rowid FROM invocation_start) IS NOT NULL",
-                belongs_to_accepted_turn("failed")
-            ),
-            params![session_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )
+            belongs_to_accepted_turn("failed")
+        ))?
+        .query_row(params![session_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
         .optional()?;
     let Some((accepted_hook_event_id, accepted_at, failure_id, failure_payload, failure_at)) = turn
     else {
@@ -9825,9 +9838,8 @@ fn latest_invocation_report(
     session_id: &str,
 ) -> Result<Option<serde_json::Value>> {
     let report: Option<String> = connection
-        .query_row(
-            &format!(
-                "WITH {CURRENT_TURN_HOOKS_SQL}
+        .prepare_cached(&format!(
+            "WITH {CURRENT_TURN_HOOKS_SQL}
                  SELECT json_object('id',result.id,'outcome',result.outcome,
                           'created_at',result.created_at,'consumed_at',result.consumed_at)
                  FROM role_results result
@@ -9842,10 +9854,8 @@ fn latest_invocation_report(
                    AND NOT EXISTS(SELECT 1 FROM accepted
                      WHERE julianday(accepted.received_at)>julianday(result.created_at))
                  ORDER BY result.created_at DESC,result.rowid DESC LIMIT 1"
-            ),
-            params![session_id],
-            |row| row.get(0),
-        )
+        ))?
+        .query_row(params![session_id], |row| row.get(0))
         .optional()?;
     report
         .map(|report| serde_json::from_str(&report).context("parse latest invocation report"))
@@ -9863,9 +9873,8 @@ pub(crate) fn native_prompt(
     session_id: &str,
 ) -> Result<Option<NativePromptDto>> {
     let prompt: Option<(String, String, String)> = connection
-        .query_row(
-            &format!(
-                "WITH {CURRENT_TURN_HOOKS_SQL},
+        .prepare_cached(&format!(
+            "WITH {CURRENT_TURN_HOOKS_SQL},
                  wait_start AS (
                    SELECT COALESCE(MAX(ending.hook_rowid),0) AS hook_rowid FROM current_hooks ending
                    WHERE ending.event_name IN ('UserPromptSubmit','Stop','StopFailure','SessionEnd')
@@ -9881,12 +9890,12 @@ pub(crate) fn native_prompt(
                    AND prompt.hook_rowid>(SELECT hook_rowid FROM wait_start)
                    AND {}
                  ORDER BY prompt.hook_rowid LIMIT 1",
-                belongs_to_accepted_turn("ending"),
-                belongs_to_accepted_turn("prompt")
-            ),
-            params![session_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+            belongs_to_accepted_turn("ending"),
+            belongs_to_accepted_turn("prompt")
+        ))?
+        .query_row(params![session_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()?;
     let Some((hook_event_id, kind, observed_at)) = prompt else {
         return Ok(None);
@@ -20141,6 +20150,23 @@ fn json_rows(
     parameter: &str,
 ) -> Result<Vec<serde_json::Value>> {
     let mut statement = connection.prepare(sql)?;
+    collect_json_rows(&mut statement, parameter)
+}
+
+// The connection keeps 16 statements. Use this only for fixed SQL repeated for each task.
+fn json_rows_cached(
+    connection: &rusqlite::Connection,
+    sql: &str,
+    parameter: &str,
+) -> Result<Vec<serde_json::Value>> {
+    let mut statement = connection.prepare_cached(sql)?;
+    collect_json_rows(&mut statement, parameter)
+}
+
+fn collect_json_rows(
+    statement: &mut rusqlite::Statement<'_>,
+    parameter: &str,
+) -> Result<Vec<serde_json::Value>> {
     let rows = statement
         .query_map(params![parameter], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

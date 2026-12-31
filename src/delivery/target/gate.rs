@@ -548,7 +548,8 @@ pub(crate) fn latest_relevant(
          ORDER BY rowid DESC LIMIT 1"
     };
     Ok(db
-        .query_row(sql, params![attempt, kind], |r| r.get(0))
+        .prepare_cached(sql)?
+        .query_row(params![attempt, kind], |r| r.get(0))
         .optional()?)
 }
 

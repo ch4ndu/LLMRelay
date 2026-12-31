@@ -210,7 +210,8 @@ extension TaskReport {
             "document_id": .string(entry.id), "sha256": .string(entry.sha256)
         ])
         let current = try ReportEntry(scope: entry.scope, value: reply["document"])
-        guard current.resultID == entry.resultID, current.path == entry.path, current.format == entry.format,
+        guard current.id == entry.id, current.attemptID == entry.attemptID, current.sha256 == entry.sha256,
+              current.resultID == entry.resultID, current.path == entry.path, current.format == entry.format,
               current.revision == entry.revision else { throw DesktopError.stale }
         let source = ReportSource(scope: entry.scope, attemptID: entry.attemptID, kind: .report, id: entry.resultID)
         return document(model, source, current, reply["content"].text)

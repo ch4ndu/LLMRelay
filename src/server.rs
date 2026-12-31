@@ -3006,6 +3006,9 @@ pub(crate) mod web_operation_tests {
             assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
             let interrupt = json!({"kind":"interrupt","session_id":session.session_id});
             assert_eq!(send("POST", "/api/operation", interrupt).status(), StatusCode::NOT_FOUND);
+            let board = |features: &[String]| dispatch(features, "POST", "/api/state/board", json!({})).status();
+            assert_eq!(board(&[]), StatusCode::CONFLICT);
+            assert_eq!(board(&[protocol::DESKTOP_FEATURE.into()]), StatusCode::BAD_REQUEST);
             let view = uuid::Uuid::new_v4().to_string();
             let resume = uuid::Uuid::new_v4().to_string();
             for input in [

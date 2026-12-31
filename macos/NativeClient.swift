@@ -561,6 +561,7 @@ struct DesktopRequest: Codable, Equatable {
             return body.fields.count == 4 && body.chatLimitsValid && (body["expected_version"].number ?? -1) >= 0
         }
         if path == "/api/task-reports/read" { return true }
+        if path == BoardBaseline.path { return body.validBoardQuery }
         if ["/api/permission-coverage", "/api/ledger/read", "/api/ledger/lessons",
             "/api/knowledge/read", "/api/knowledge/preview", "/api/snapshot-diff",
             "/api/accepted-patch", "/api/accepted-files", "/api/project-inspection"].contains(path) { return true }
@@ -794,7 +795,7 @@ struct DesktopRequest: Codable, Equatable {
                            "method": body == nil ? "GET" : "POST", "body": body ?? .null]
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
-        if let body, path == "/api/ledger/lessons" || path == "/api/ledger/memory" {
+        if let body, ["/api/ledger/lessons", "/api/ledger/memory", BoardBaseline.path].contains(path) {
             guard try encoder.encode(body).count <= 32 * 1024 else { throw DesktopError.tooLarge }
             if path == "/api/ledger/lessons", !body.validLessonQuery { throw DesktopError.invalid }
         }
@@ -1409,7 +1410,8 @@ struct NativeClient: Sendable {
     }
 
     func decode(_ data: Data, for request: DesktopRequest) throws -> J {
-        guard data.count <= Self.responseLimit + (data.last == 10 ? 1 : 0) else { throw DesktopError.tooLarge }
+        let limit = request.path == BoardBaseline.path ? BoardBaseline.responseLimit : Self.responseLimit
+        guard data.count <= limit + (data.last == 10 ? 1 : 0) else { throw DesktopError.tooLarge }
         guard let envelope = try? JSONDecoder().decode(J.self, from: data),
               let status = envelope["status"].number, (100...599).contains(status),
               let body = envelope.fields["body"] else { throw DesktopError.invalid }
@@ -1510,10 +1512,14 @@ struct NativeClient: Sendable {
             }
             throw DesktopError.refused(terminal: terminal)
         }
-        if request.path == "/api/delivery/target" || request.isTargetReview {
+        if request.path == "/api/delivery/target" || request.path == BoardBaseline.path || request.isTargetReview {
             guard envelope.fields.count == 4, DesktopRequest.targetReviewIntegers(data) else {
                 throw request.isRead ? DesktopError.invalid : DesktopError.uncertain
             }
+        }
+        if request.path == BoardBaseline.path {
+            guard envelope["instance_key"].text.utf8.elementsEqual(identity.instanceKey.utf8),
+                  envelope["incarnation"].text.utf8.elementsEqual(identity.incarnation.utf8) else { throw DesktopError.changed }
         }
         if request.isRead {
             let value = request.path == "/api/operation" ? body["result"] : body
@@ -1758,6 +1764,7 @@ private extension DesktopRequest {
                     && row.activeGuidance == (body["kind"] == "active")
             }
         }
+        if path == BoardBaseline.path, let body { return isRead && value.matchesBoardPage(body) }
         if path == "/api/workspace/branches", let body { return isRead && value.matchesBranches(body) }
         if path == "/api/workspace/rounds", let body { return isRead && value.matchesRounds(body) }
         if path == "/api/workspace/cleanup-preview", let body { return isRead && value.matchesCleanupPreview(body) }
@@ -4732,6 +4739,7 @@ struct DesktopActivation: Equatable {
     let attentionID: String
     let episode: String
     let targetHash: String
+    var navigation: UUID? = nil
 
     static func fingerprint(_ target: J) -> String? {
         guard target.destination != nil else { return nil }
@@ -4999,6 +5007,13 @@ struct TicketFilters {
     var needsAttention = false
     var workflow = ""
     var highPriority = false
+
+    var showsWholeBoard: Bool { taskList == .board && workflow.isEmpty && !highPriority && boardSearch.isEmpty && !needsAttention }
+
+    func showsSameBoard(as other: TicketFilters) -> Bool {
+        taskList == other.taskList && workflow == other.workflow && highPriority == other.highPriority &&
+            boardSearch == other.boardSearch && needsAttention == other.needsAttention
+    }
 }
 
 struct LessonDestination: Equatable, Identifiable {
@@ -5100,8 +5115,34 @@ final class DesktopModel: ObservableObject {
         didSet { workspaceIndex = WorkspaceIndex(state) }
     }
     private(set) var workspaceIndex = WorkspaceIndex(.null)
-    @Published private(set) var workspaceProjectID = ""
-    @Published var ticketFilters = TicketFilters()
+    @Published private(set) var workspaceProjectID = "" {
+        didSet { if workspaceProjectID != oldValue { selectionChanged() } }
+    }
+    @Published var ticketFilters = TicketFilters() {
+        didSet { if !ticketFilters.showsSameBoard(as: oldValue) { selectionChanged() } }
+    }
+    private var boardVisibility = BoardVisibility()
+    @Published private(set) var boardConfirmation: BoardConfirmation?
+    // The newest revision known to exist, including one confirmed without replacing the full state.
+    private var boardFloor: Int64 = 0
+    private var boardTask: Task<Void, Never>?
+    private var boardToken: String?
+    private var nextBoardNotice: BoardNotice?
+    private var boardOpening: BoardOpening?
+    private var boardUnsupported = false
+    private var latestRequirement: BoardRequirement?
+    private var loadingRequirement: BoardRequirement?
+    private var invalidations = 0
+    // The click or alert already passed to a second read, which must settle it.
+    private var handedOverRequest: UUID?
+    private var retriedFailure = false
+    private var stampRecheck: BoardStampRecheck?
+    private(set) var fullLoad: (uptime: TimeInterval, time: Date)?
+    // Bindings compare values, so they cannot detect a selection that left and came back.
+    private(set) var selectionEpoch = UUID()
+    // Loading or clearing state can move the selection. Only a person's navigation outranks an alert.
+    private(set) var navigationID = UUID()
+    private var followsService = false
     var managedDataDirectory: String?
     weak var chatKeyboard: ChatTerminal?
     var mobileClient: NativeClient? {
@@ -5176,6 +5217,7 @@ final class DesktopModel: ObservableObject {
         didSet {
             queueFind = nil
             selectInitialRequest = false
+            if queueFocus != oldValue { selectionChanged() }
         }
     }
     @Published var queueFind: QueueFindRequest?
@@ -5246,10 +5288,13 @@ final class DesktopModel: ObservableObject {
                     ledgerCitation = nil
                     editingTicketID = nil
                 }
+                selectionChanged()
             }
         }
     }
-    @Published private(set) var target: J = .null
+    @Published private(set) var target: J = .null {
+        didSet { if target != oldValue { selectionChanged() } }
+    }
     @Published private(set) var pending: SavedMutation?
     @Published private(set) var lastResumeRequest: RestartRequestStatus?
     var pendingRestart: RestartRequestStatus? {
@@ -5334,6 +5379,7 @@ final class DesktopModel: ObservableObject {
             clearTarget()
             if task["project_id"].text != projectID { taskID = "" }
             sessionID = ""
+            selectionChanged()
         }
     }
     @Published var taskID = "" {
@@ -5347,6 +5393,7 @@ final class DesktopModel: ObservableObject {
             clearTarget()
             sessionID = ""
             if task["project_id"].present && projectID != task["project_id"].text { projectID = task["project_id"].text }
+            selectionChanged()
         }
     }
     @Published var requestedWatch: WatchBinding?
@@ -5358,6 +5405,7 @@ final class DesktopModel: ObservableObject {
                 watchInvalidated = false
                 clearReceipt()
                 clearTarget()
+                selectionChanged()
             }
         }
     }
@@ -5873,7 +5921,7 @@ final class DesktopModel: ObservableObject {
     }
 
     func connect(_ client: NativeClient, revision: String, force: Bool = false,
-                 targetObservation: TargetObservation? = nil) {
+                 targetObservation: TargetObservation? = nil, displayStamp: String? = nil) {
         guard !draftDetached || !hasOpenWork else { return }
         if draftDetached || identity != client.identity {
             if hasOpenWork { suspend(changed: true); return }
@@ -5883,15 +5931,187 @@ final class DesktopModel: ObservableObject {
         awaitingServicePoll = false
         // An in-flight read may already include the move. The next poll compares against what was applied.
         let targetChanged = !refreshing && targetObservation?.needsRefresh(in: state) == true
-        if force || problem != nil || state.isNull || state["revision"].text != revision || targetChanged ||
+        let notice = BoardNotice(revision: revision, stamp: displayStamp)
+        if force { invalidations += 1 }
+        let requirement = BoardRequirement(revision: Int64(revision), notice: notice, targetDigest: targetObservation?.digest,
+                                           invalidation: invalidations)
+        latestRequirement = requirement
+        if let notice, notice.stamp == state["display_stamp"].text { stampRecheck = nil }
+        if refreshing, problem == nil {
+            // Repeating the poll this read already answers must not queue another read behind it.
+            if requirement != loadingRequirement { refresh(feedback: force || state.isNull) }
+            return
+        }
+        if force || problem != nil || state.isNull || targetChanged || fullLoadIsDue ||
             page == .chat || (page == .overview && settingsSection == .chats) || state["chat"].chatActiveCount > 0 {
             refresh(feedback: force || problem != nil || state.isNull)
+        } else if state["revision"].text != revision {
+            if let notice, permitsBoardCheck(notice), let baseline = boardBaseline {
+                checkBoard(notice, baseline: baseline)
+            } else {
+                refresh(feedback: false)
+            }
+        } else if needsStampReconciliation(notice, visible: targetObservation != nil) {
+            refresh(feedback: false)
         }
+    }
+
+    private func needsStampReconciliation(_ notice: BoardNotice?, visible: Bool) -> Bool {
+        let loaded = state["display_stamp"]
+        // Readiness can change again without a new revision or a stamp. Only a poll asks, so reads can't trigger reads.
+        guard let notice, loaded.validBoardStamp else { return visible && page == .board }
+        // Two projections that keep disagreeing must not cause a full read on every poll.
+        return notice.stamp != loaded.text && stampRecheck?.covers(notice, state: state) != true
+    }
+
+    private var fullLoadIsDue: Bool {
+        guard !refreshing, let fullLoad else { return false }
+        return ProcessInfo.processInfo.systemUptime - fullLoad.uptime >= 30
+    }
+
+    private var boardIsBehind: Bool { !state.isNull && boardFloor > (Int64(state["revision"].text) ?? 0) }
+
+    private func permitsBoardCheck(_ notice: BoardNotice) -> Bool {
+        guard let loaded = Int64(state["revision"].text) else { return false }
+        return !boardUnsupported && state["display_stamp"].text == notice.stamp && notice.revision > loaded
+    }
+
+    // Scrolling only withdraws a claim about cards it never covered. The next poll checks the settled set.
+    func boardCardAppeared(_ id: String) {
+        boardVisibility.appeared(id)
+        if let boardConfirmation, !boardConfirmation.baseline.rows.contains(where: { $0.id == id }) { self.boardConfirmation = nil }
+    }
+
+    func boardCardDisappeared(_ id: String) { boardVisibility.disappeared(id) }
+
+    private var boardBaseline: BoardBaseline? {
+        guard let identity, page == .board, !workspaceProjectID.isEmpty, ticketFilters.showsWholeBoard,
+              problem == nil, storageAvailable, !hasOpenWork, !busy, !refreshing,
+              confirmation == nil, pending == nil, target.isNull, terminalOwner.isEmpty,
+              preparation == nil, preparingCreation == nil,
+              activation == nil, alertRequest == nil, boardOpening == nil else { return nil }
+        return BoardBaseline(incarnation: identity.incarnation, project: state.row("projects", workspaceProjectID),
+                             tickets: workspaceTickets, visible: boardVisibility)
+    }
+
+    private func checkBoard(_ notice: BoardNotice, baseline: BoardBaseline) {
+        if let boardConfirmation, boardConfirmation.baseline.covers(baseline), boardConfirmation.revision >= notice.revision { return }
+        boardFloor = max(boardFloor, notice.revision)
+        guard boardTask == nil else { nextBoardNotice = notice; return }
+        guard let client else { return }
+        let token = UUID().uuidString.lowercased(), floor = boardFloor
+        boardToken = token
+        boardTask = Task {
+            let outcome: Result<Int64?, Error>
+            do { outcome = .success(try await client.confirmBoard(baseline, token: token, minimumRevision: floor)) }
+            catch { outcome = .failure(error) }
+            guard self.boardToken == token else { return }
+            let next = self.nextBoardNotice
+            self.endBoardCheck()
+            self.finishBoardCheck(outcome, baseline: baseline, next: next)
+        }
+    }
+
+    private func finishBoardCheck(_ outcome: Result<Int64?, Error>, baseline: BoardBaseline, next: BoardNotice?) {
+        switch outcome {
+        case .success(let revision?):
+            guard let current = boardBaseline else { return }
+            if baseline.covers(current), revision >= boardFloor {
+                boardFloor = revision
+                boardConfirmation = BoardConfirmation(baseline: baseline, revision: revision, time: Date())
+            }
+            if let next, next.stamp == state["display_stamp"].text { checkBoard(next, baseline: current) }
+        case .failure(DesktopError.changed):
+            readFailed(.changed)
+        case .failure(DesktopError.unsupported):
+            boardUnsupported = true
+            refresh(feedback: false)
+        case .success(nil), .failure:
+            refresh(feedback: false)
+        }
+    }
+
+    private func endBoardCheck() {
+        boardTask?.cancel()
+        boardTask = nil
+        boardToken = nil
+        nextBoardNotice = nil
+        if boardConfirmation != nil { boardConfirmation = nil }
+    }
+
+    private func boardScopeChanged() {
+        endBoardCheck()
+        boardOpening = nil
+        if boardIsBehind, problem == nil, !refreshing { refresh(feedback: false) }
+    }
+
+    private func selectionChanged() {
+        selectionEpoch = UUID()
+        if !followsService { outrankAlert() }
+        boardScopeChanged()
+    }
+
+    private func outrankAlert() {
+        navigationID = UUID()
+        if activation != nil { declineAlert() }
+        else if !declinedAlert { alertRequest = nil }
+    }
+
+    // Leaving the workspace withdraws a waiting click or alert, even when open edits keep the connection's view.
+    func dismissWorkspace() {
+        selectionEpoch = UUID()
+        endBoardCheck()
+        boardOpening = nil
+        activation = nil
+        outrankAlert()
+    }
+
+    private var pendingRequest: UUID? { boardOpening?.id ?? (activation == nil ? nil : alertRequest) }
+
+    private func canHandOver(_ request: UUID?) -> Bool {
+        guard handedOverRequest != request else { return false }
+        handedOverRequest = request
+        return true
+    }
+
+    private func declineRequest() {
+        guard boardOpening != nil else { declineAlert(); return }
+        boardOpening = nil
+        showError("The board changed while this task was opening. Review it and choose the task again.")
+    }
+
+    private func followingService<Value>(_ change: () throws -> Value) rethrows -> Value {
+        let outer = followsService
+        followsService = true
+        defer { followsService = outer }
+        return try change()
+    }
+
+    private func selectionWasReplaced(in snapshot: J) -> Bool {
+        func replaced(_ list: String, _ id: String, _ keys: String...) -> Bool {
+            let old = state.row(list, id), new = snapshot.row(list, id)
+            return !old.isNull && keys.contains { old[$0] != new[$0] }
+        }
+        return Set([projectID, workspaceProjectID]).contains { replaced("projects", $0, "repository_identity", "repository_path") } ||
+            replaced("active_sessions", sessionID, "role_generation_id", "transcript_epoch", "process_identity") ||
+            task["active_attempt"]["id"] != snapshot.row("tasks", taskID)["active_attempt"]["id"]
+    }
+
+    private func finishBoardOpening(_ opening: BoardOpening) {
+        boardOpening = nil
+        guard page == .board, opening.window?.isVisible != false else { return }
+        guard opening.matches(state), let ticket = workspaceTickets.first(where: { $0.id == opening.task.id }) else {
+            showError("This task changed. Review the board and choose it again.")
+            return
+        }
+        showBoardTicket(ticket)
     }
 
     func disconnect() { suspend() }
 
-    func suspend(changed: Bool = false) {
+    func suspend(changed: Bool = false) { followingService { suspendConnection(changed: changed) } }
+
+    private func suspendConnection(changed: Bool) {
         flushForms()
         guard hasOpenWork else {
             invalidateConnection()
@@ -5919,6 +6139,14 @@ final class DesktopModel: ObservableObject {
         preparingCreation = nil
         creatingTicket = false
         generation = UUID()
+        endBoardCheck()
+        boardFloor = 0
+        boardOpening = nil
+        boardUnsupported = false
+        latestRequirement = nil
+        loadingRequirement = nil
+        stampRecheck = nil
+        fullLoad = nil
         refreshTask?.cancel()
         mutationTask?.cancel()
         activeDeliveryStop = nil
@@ -5954,8 +6182,12 @@ final class DesktopModel: ObservableObject {
         readFailed()
     }
 
-    func readFailed(_ error: DesktopError = .unavailable) {
+    func readFailed(_ error: DesktopError = .unavailable) { followingService { recordReadFailure(error) } }
+
+    private func recordReadFailure(_ error: DesktopError) {
         chatKeyboard?.handBack()
+        endBoardCheck()
+        boardOpening = nil
         leaveLiveQueue()
         refreshTask?.cancel()
         if activation != nil { declineAlert() }
@@ -5986,6 +6218,9 @@ final class DesktopModel: ObservableObject {
     }
 
     private func clearState(_ error: DesktopError?) {
+        // Resetting the selection below must not start a read for the discarded state.
+        boardFloor = 0
+        fullLoad = nil
         workspaceSetup = nil
         queueFocus = nil
         settingsSection = .service
@@ -6114,17 +6349,36 @@ final class DesktopModel: ObservableObject {
 
     private func refresh(feedback: Bool, folder: J? = nil) {
         guard let client, !awaitingServicePoll else { return }
+        endBoardCheck()
         if feedback && !showingRefresh { showingRefresh = true }
         guard !busy, !refreshing else { refreshQueued = true; return }
         refreshQueued = false
         refreshing = true
+        let started = ProcessInfo.processInfo.systemUptime
         let generation = self.generation
         let activation = self.activation
         let alert = alertRequest
+        let requirement = latestRequirement
+        loadingRequirement = requirement
+        // Only a read that starts after the click can verify the card.
+        let opening = boardOpening
+        let request = pendingRequest
+        // A click or alert made during this read is answered by its own.
+        func hasNewerRequest() -> Bool { pendingRequest != nil && pendingRequest != request }
+        func isSuperseded(_ snapshot: J) -> Bool {
+            latestRequirement?.isMet(by: snapshot, startedUnder: requirement) == false
+        }
         refreshTask = Task {
+            // A newer poll can outdate this read. Its successor then owns the click and the alert.
+            var handsOver = false
             defer {
                 if generation == self.generation {
-                    if activation != nil, alert == self.alertRequest { self.declineAlert() }
+                    if handsOver { self.refreshQueued = true }
+                    else {
+                        if let opening, opening.id == self.boardOpening?.id { self.boardOpening = nil }
+                        if activation != nil, alert == self.alertRequest { self.declineAlert() }
+                    }
+                    self.loadingRequirement = nil
                     self.refreshing = false
                     self.refreshTask = nil
                     if self.refreshQueued { self.refresh(feedback: false) }
@@ -6137,6 +6391,7 @@ final class DesktopModel: ObservableObject {
             do {
                 let snapshot = try await client.read("/api/state")
                 guard self.generation == generation else { return }
+                self.retriedFailure = false
                 if !self.storageAvailable || self.pending != nil {
                     do {
                         let record = try await self.loadRequest(client.identity.instanceKey)
@@ -6171,7 +6426,19 @@ final class DesktopModel: ObservableObject {
                           target.row(in: snapshot).matches(folder, "version", "folder", "project_id", "state")
                     else { return }
                 }
+                // Applying this snapshot could clear a vanished selection and the newer click with it.
+                if hasNewerRequest() { handsOver = true; return }
+                if request != nil, request == self.pendingRequest, isSuperseded(snapshot) {
+                    if self.canHandOver(request) { handsOver = true; return }
+                    // Once declined, nothing can navigate from this snapshot, so the board may still advance to it.
+                    self.declineRequest()
+                }
+                // Applying can clear a vanished selection, which must still refuse the click visibly.
+                let stillOpening = opening != nil && opening?.id == self.boardOpening?.id
                 try self.apply(snapshot, selectInitial: activation == nil && self.alertRequest == nil)
+                self.fullLoad = (started, Date())
+                self.stampRecheck = BoardStampRecheck(requirement?.notice, state: snapshot)
+                if let opening, stillOpening { self.finishBoardOpening(opening) }
                 if self.declinedAlert {
                     self.showError(Self.alertGuidance)
                     self.declinedAlert = false
@@ -6184,25 +6451,51 @@ final class DesktopModel: ObservableObject {
                         let destination = try await activation.resolve(client, in: snapshot)
                         guard self.alertRequest == alert, !Task.isCancelled else { return }
                         guard origin == self.binding, !self.busy else { self.declineAlert(); return }
+                        if isSuperseded(snapshot) {
+                            if self.canHandOver(alert) { handsOver = true } else { self.declineAlert() }
+                            return
+                        }
                         self.alertRequest = nil
                         self.activation = nil
-                        self.openAttention(destination, id: activation.attentionID)
+                        self.followingService { self.openAttention(destination, id: activation.attentionID) }
                     } catch {
                         guard self.alertRequest == alert, self.generation == generation, !Task.isCancelled else { return }
+                        if case DesktopError.changed = error {} else if isSuperseded(snapshot), !self.busy, self.canHandOver(alert) {
+                            handsOver = true
+                            return
+                        }
                         self.declineAlert()
                         if case DesktopError.changed = error { throw error }
                     }
                 }
             } catch {
                 guard self.generation == generation, !Task.isCancelled, !self.busy else { return }
+                if case DesktopError.changed = error {} else {
+                    if hasNewerRequest() { handsOver = true; return }
+                    let pending = self.pendingRequest
+                    if self.latestRequirement != requirement {
+                        // A newer poll outranks one failed read. A second failure in a row is a real one.
+                        let mayRetry = !self.retriedFailure
+                        self.retriedFailure = true
+                        if pending != nil {
+                            if self.canHandOver(pending) { handsOver = true; return }
+                            self.declineRequest()
+                        }
+                        if mayRetry { handsOver = true; return }
+                    }
+                }
                 self.readFailed(error as? DesktopError ?? .unavailable)
             }
         }
     }
 
     private func apply(_ snapshot: J, selectInitial: Bool) throws {
+        try followingService { try applyState(snapshot, selectInitial: selectInitial) }
+    }
+
+    private func applyState(_ snapshot: J, selectInitial: Bool) throws {
         if let previous = Int64(state["revision"].text), let current = Int64(snapshot["revision"].text),
-           current < previous { throw DesktopError.changed }
+           current < max(previous, boardFloor) { throw DesktopError.changed }
         if hasDraft && !projectID.isEmpty && snapshot.row("projects", projectID).isNull {
             throw DesktopError.changed
         }
@@ -6223,6 +6516,8 @@ final class DesktopModel: ObservableObject {
         if reconnecting { freshness = UUID() }
         draftIdentity = nil
         problem = nil
+        endBoardCheck()
+        if selectionWasReplaced(in: snapshot) { selectionEpoch = UUID() }
         state = snapshot
         if let chatTarget, chatTarget.row(in: snapshot).isNull ||
             (!projectID.isEmpty && chatTarget.row(in: snapshot)["project_id"].text != projectID) {
@@ -6368,10 +6663,11 @@ final class DesktopModel: ObservableObject {
             (path == "/api/providers/agy/installation" && body == nil)
         let scoped = ["/api/ledger/lessons", "/api/ledger/read", "/api/knowledge/read", "/api/knowledge/preview"].contains(path)
         let selection = lessonGeneration
+        let epoch = selectionEpoch
         func stillCurrent() -> Bool {
             var current = binding
             if inspectingCLI { current.revision = origin.revision }
-            return current == origin && generation == instance && !readOnly &&
+            return current == origin && generation == instance && !readOnly && epoch == selectionEpoch &&
                 (!scoped || selection == lessonGeneration) && !Task.isCancelled
         }
         if scoped, project.isNull || body?["project_id"].text != projectID { throw DesktopError.stale }
@@ -6542,6 +6838,7 @@ final class DesktopModel: ObservableObject {
         alertRequest = UUID()
         declinedAlert = false
         activation = nil
+        boardOpening = nil
         selectInitialRequest = false
     }
 
@@ -6552,11 +6849,16 @@ final class DesktopModel: ObservableObject {
     }
 
     func activate(_ activation: DesktopActivation) {
+        var activation = activation
+        let navigation = activation.navigation ?? navigationID
+        // An outranked alert no longer owns the message, the pending click or the selection.
+        guard navigation == navigationID else { return }
         beginAlert()
         guard activation.identity == client?.identity, !busy, confirmation == nil else {
             declineAlert()
             return
         }
+        activation.navigation = navigation
         self.activation = activation
         refresh()
     }
@@ -7008,15 +7310,26 @@ final class DesktopModel: ObservableObject {
                session: target["session_id"].text, target: target, attentionID: id)
     }
 
-    // A card selects the row on the board before leaving, so Back restores that card.
+    // Another client may have changed the task since the last poll, so every click waits for its own full read.
     func openBoardTicket(_ ticket: WorkspaceTicket, revision: String) {
         guard page == .board, state["revision"].text == revision,
-              workspaceTickets.contains(where: { $0.id == ticket.id && $0.task == ticket.task }),
-              select(.board, project: ticket.project.id, task: ticket.id, session: "") else {
+              client != nil, problem == nil, !awaitingServicePoll, !busy, confirmation == nil,
+              workspaceTickets.contains(where: { $0.id == ticket.id && $0.task == ticket.task }) else {
             showError("This task changed. Refresh the board and choose it again.")
             return
         }
-        openOverview(.inbox, revision: revision, project: ticket.project.id, task: ticket.id)
+        outrankAlert()
+        boardOpening = BoardOpening(project: ticket.project, task: ticket.task, window: NSApp?.mainWindow)
+        refresh()
+    }
+
+    // A card selects the row on the board before leaving, so Back restores that card.
+    private func showBoardTicket(_ ticket: WorkspaceTicket) {
+        guard select(.board, project: ticket.project.id, task: ticket.id, session: "") else {
+            showError("This task changed. Refresh the board and choose it again.")
+            return
+        }
+        openOverview(.inbox, revision: state["revision"].text, project: ticket.project.id, task: ticket.id)
     }
 
     func openOverview(_ page: DesktopPage, revision: String, project: String, task: String = "", session: String = "") {
@@ -7621,6 +7934,12 @@ final class DesktopModel: ObservableObject {
         guard let identity, !state.isNull, !readOnly, !busy, confirmation == nil else { return }
         guard storageAvailable else { showError(DesktopError.storage.localizedDescription); return }
         guard pending == nil else { showError(DesktopError.pending.localizedDescription); return }
+        // Preparation has its own recheck and would stay blocked if its step were dropped here.
+        if boardIsBehind, preparationRun == nil {
+            showError("New activity arrived. Review the updated details, then choose this again. Nothing was sent.")
+            refresh()
+            return
+        }
         var request = DesktopRequest(path: path, body: body)
         if request.isPermissionDecision {
             guard form == nil, state.permissionOwner(state.row("permission_requests", body["request_id"].text)) != nil else {

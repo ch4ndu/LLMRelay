@@ -592,8 +592,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
         return desktop.flushForms()
     }
-    func windowWillClose(_ notification: Notification) { suspendWorkspace() }
-    func windowDidMiniaturize(_ notification: Notification) { suspendWorkspace() }
+    func windowWillClose(_ notification: Notification) { dismissWorkspace() }
+    func windowDidMiniaturize(_ notification: Notification) { dismissWorkspace() }
     func windowDidDeminiaturize(_ notification: Notification) { refresh() }
     func windowDidResignKey(_ notification: Notification) { desktop.chatKeyboard?.handBack() }
     @objc private func displayWillSleep(_ notification: Notification) {
@@ -619,8 +619,16 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         desktop.noteLeavingWorkspace()
     }
     func applicationDidBecomeActive(_ notification: Notification) { checkNotificationAccess() }
-    func applicationDidHide(_ notification: Notification) { suspendWorkspace() }
+    func applicationDidHide(_ notification: Notification) { dismissWorkspace() }
     func applicationDidUnhide(_ notification: Notification) { if workspaceVisible { refresh() } }
+
+    // Folder changes and service stops also suspend, but only the person's dismissal withdraws a tapped alert.
+    private func dismissWorkspace() {
+        pendingActivations.removeAll()
+        waitingActivation = nil
+        desktop.dismissWorkspace()
+        suspendWorkspace()
+    }
 
     private func suspendWorkspace() {
         desktop.chatKeyboard?.handBack()
@@ -780,7 +788,9 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         workspace.status = nil
         workspace.live = nil
         workspace.installationIssue = nil
-        if waitingActivation != nil || !pendingActivations.isEmpty { desktop.declineAlert() }
+        let navigation = desktop.navigationID
+        if waitingActivation?.navigation == navigation ||
+            pendingActivations.contains(where: { $0["navigation"] == navigation.uuidString }) { desktop.declineAlert() }
         pendingActivations.removeAll()
         waitingActivation = nil
         authorizationRequest = nil
@@ -1201,13 +1211,13 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             let client = runner.desktopClient(root: identity.data_dir, identity: target)
             let observation = visible ? TargetObservation(digest: snapshot.target_observation) : nil
             desktop.connect(client, revision: snapshot.revision, force: force || (visible && desktopSources != sources),
-                            targetObservation: observation)
+                            targetObservation: observation,
+                            displayStamp: visible && snapshot.state == "complete" ? snapshot.display_stamp : nil)
             if visible { desktopSources = snapshot.state == "complete" ? sources : nil }
-            if let activation = waitingActivation {
+            if let activation = waitingActivation, activation.identity == target && visible {
                 waitingActivation = nil
-                if activation.identity == target && visible { desktop.activate(activation) }
-                else { desktop.declineAlert() }
-            }
+                desktop.activate(activation)
+            } else { declineActivation() }
         }
         let display = visible && (force || workspace.displayedSources != sources
                                   || workspace.snapshot?.revision != snapshot.revision
@@ -1899,6 +1909,9 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.shuttingDown else { return }
             self.desktop.beginAlert()
+            // The next poll may come after the person has moved on.
+            var activation = activation
+            activation["navigation"] = self.desktop.navigationID.uuidString
             self.pendingActivations.append(activation)
             if self.identity != nil { self.poll() }
         }
@@ -1910,12 +1923,14 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func declineActivation() {
-        guard waitingActivation != nil else { return }
+        guard let activation = waitingActivation else { return }
         waitingActivation = nil
-        desktop.declineAlert()
+        if activation.navigation == desktop.navigationID { desktop.declineAlert() }
     }
 
     private func openActivation(_ activation: [String: String]) {
+        // The person has moved on since this tap, so it can't take the window or their newer click.
+        guard activation["navigation"] == desktop.navigationID.uuidString else { return }
         desktop.beginAlert()
         forceWorkspace = true
         defer { presentWorkspace() }
@@ -1932,7 +1947,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             return
         }
         waitingActivation = DesktopActivation(identity: DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot),
-                                              attentionID: attention, episode: episode, targetHash: hash)
+                                              attentionID: attention, episode: episode, targetHash: hash,
+                                              navigation: desktop.navigationID)
     }
 }
 

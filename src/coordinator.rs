@@ -649,9 +649,24 @@ pub(crate) fn review_decision_for_tests(
         .explanation
 }
 
+fn active_attempt_from_connection(
+    connection: &Connection,
+    attempt_id: &str,
+) -> Result<Option<Attempt>> {
+    Ok(eligible_attempts(connection, false, Some(attempt_id))?.pop())
+}
+
 fn attempts_from_connection(
     connection: &Connection,
     include_skipped: bool,
+) -> Result<Vec<Attempt>> {
+    eligible_attempts(connection, include_skipped, None)
+}
+
+fn eligible_attempts(
+    connection: &Connection,
+    include_skipped: bool,
+    attempt_id: Option<&str>,
 ) -> Result<Vec<Attempt>> {
     // Automatic classification skips a held attempt before its fallible audit; projections keep it.
     let mut statement = connection.prepare(&format!(
@@ -662,6 +677,7 @@ fn attempts_from_connection(
          WHERE t.lifecycle IN ('in_progress','validation','awaiting_review')
            AND NOT EXISTS(SELECT 1 FROM workflow_run_bindings run
              WHERE run.attempt_id=a.id AND run.family='single_agent')
+           AND (?2 IS NULL OR a.id=?2)
            AND (?1=1 OR {})
            AND (a.status IN ('running','workspace_reserved','needs_input')
              OR (?1=1 AND a.status='materialization_pending'
@@ -686,7 +702,7 @@ fn attempts_from_connection(
         coordinator_hold_absent("a.id")
     ))?;
     let rows = statement
-        .query_map(params![include_skipped], |row| {
+        .query_map(params![include_skipped, attempt_id], |row| {
             Ok(Attempt {
                 id: row.get(0)?,
                 task_id: row.get(1)?,
@@ -3594,10 +3610,7 @@ fn classify_attempt_for_tick(
     let classify = || -> Result<Option<(Attempt, AttemptDecision)>> {
         let mut connection = app.store.admission_connection()?;
         let transaction = connection.transaction()?;
-        let attempt = active_attempts_from_connection(&transaction)?
-            .into_iter()
-            .find(|attempt| attempt.id == attempt_id);
-        let Some(attempt) = attempt else {
+        let Some(attempt) = active_attempt_from_connection(&transaction, attempt_id)? else {
             transaction.commit()?;
             return Ok(None);
         };
@@ -3655,7 +3668,7 @@ fn record_attempt_observation(
     observed_at: &str,
 ) -> Result<bool> {
     let write = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !active_attempts_from_connection(&write)?.contains(attempt) {
+    if active_attempt_from_connection(&write, &attempt.id)?.as_ref() != Some(attempt) {
         return Ok(false);
     }
     audit_coordinator_decision(&write, decision, observed_at)?;
