@@ -4,6 +4,7 @@ use super::transport::{
     AccessReason, AccessState, Failure, Group, Next, Owner, Project, ReviewReason, Task,
     TaskStatus, Wait,
 };
+use crate::knowledge::{frozen_decisions_in, FrozenDecisionStatus, FrozenDecisions};
 use crate::workflow::task_access;
 use crate::{operations::Application, supervisor::ProcessSnapshot, workflow};
 use anyhow::{ensure, Context, Result};
@@ -839,7 +840,22 @@ fn read_detail(
         Next::ReviewPermission if !can_decide => status.next = Next::OpenMac,
         _ => (),
     }
-    data["summary"] = json!(item.summary.task(app, &db)?);
+    let summary = item.summary.task(app, &db)?;
+    if let Some(attempt) = &summary.attempt {
+        check_deadline(start)?;
+        if let Some(frozen) = frozen_decisions_in(&db, &summary.project, &summary.task, attempt)? {
+            data["frozenDecisions"] = frozen_fields(frozen);
+        }
+    }
+    data["summary"] = json!(summary);
     check_deadline(start)?;
     Ok((data, messages))
+}
+
+fn frozen_fields(frozen: FrozenDecisions) -> Value {
+    let status = match frozen.status {
+        FrozenDecisionStatus::Frozen => "FROZEN",
+        FrozenDecisionStatus::Omitted => "OMITTED",
+    };
+    json!({"status":status,"count":frozen.count,"frozenAt":frozen.frozen_at_millis})
 }

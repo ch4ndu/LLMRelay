@@ -461,28 +461,34 @@ impl Application {
         context: &ExecutionContext,
         operation: &RoleOperation,
     ) -> Result<Value> {
-        let mut base = self.context_base(context, operation)?;
+        let decision = crate::knowledge::delivery::prepare(&self.store, context)?;
+        let mut base = self.context_base(context, operation, decision.as_ref())?;
         let recall = if base.get("project_ledger").is_some() && operation.wants_lessons()? {
             ledger::recall_lessons(&self.store, context, ledger::lesson_deadline())
         } else {
             None
         };
-        Ok(self
+        let result = self
             .finish_context(context, operation, &mut base, recall)?
-            .0)
+            .0;
+        if let Some(decision) = decision {
+            decision.validate_in(&*self.store.lock()?, context)?;
+        }
+        Ok(result)
     }
 
     pub(crate) fn context_base(
         &self,
         context: &ExecutionContext,
         operation: &RoleOperation,
+        decision: Option<&crate::knowledge::delivery::Projection>,
     ) -> Result<Value> {
         match (context, operation) {
             (ExecutionContext::SingleAgent(actor), RoleOperation::Context) => {
                 self.store.single_agent_context_payload(actor)
             }
             (ExecutionContext::Trip(actor), RoleOperation::Context) => {
-                self.trip_context_base(actor, true)
+                self.trip_context_base(actor, true, decision)
             }
             (
                 ExecutionContext::Trip(actor),
@@ -492,7 +498,7 @@ impl Application {
                     crate::task_cli::RoleContextCursor::parse(cursor)?;
                 }
                 self.require_ordinary_context_delivery(actor)?;
-                self.trip_context_base(actor, false)
+                self.trip_context_base(actor, false, decision)
             }
             _ => bail!("unsupported context operation for this role"),
         }
@@ -536,7 +542,12 @@ impl Application {
         Ok((page, attribution))
     }
 
-    fn trip_context_base(&self, context: &RoleContext, direct: bool) -> Result<Value> {
+    fn trip_context_base(
+        &self,
+        context: &RoleContext,
+        direct: bool,
+        decision: Option<&crate::knowledge::delivery::Projection>,
+    ) -> Result<Value> {
         use rusqlite::params;
         if matches!(
             context.role,
@@ -1718,6 +1729,7 @@ impl Application {
                 &connection,
                 &context.attempt_id,
                 &mut value,
+                decision,
             )?;
             if direct
                 && context.role == crate::domain::RoleKind::CodeReviewer
@@ -1820,7 +1832,13 @@ impl Application {
         {
             let result = {
                 let connection = self.store.lock()?;
-                crate::ledger::role_search(&connection, &context.project_id, projection, cursor)?
+                crate::ledger::role_search(
+                    &connection,
+                    &context.project_id,
+                    &context.attempt_id,
+                    projection,
+                    cursor,
+                )?
             };
             if !role_context_output_fits(&result)? {
                 bail!("Ledger result exceeds the role output bound. Open the source task for details.")

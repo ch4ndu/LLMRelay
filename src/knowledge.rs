@@ -2,14 +2,19 @@ use crate::domain::*;
 use crate::store::{json_hash, Store};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 
+mod decision;
 mod task_input;
 
+pub(crate) use decision::{
+    check_base as require_decision_admission, delivery, has_decisions, receipts,
+};
+pub use decision::{frozen_decisions_in, FrozenDecisionStatus, FrozenDecisions};
 #[cfg(test)]
 pub(crate) use task_input::schedule_knowledge_preview_in;
 pub(crate) use task_input::{
@@ -17,12 +22,13 @@ pub(crate) use task_input::{
     attempt_knowledge_digest_in, attempt_knowledge_manifest_in, continuation_knowledge_in,
     freeze_task_knowledge_in, knowledge_preview_in, next_run_knowledge_in,
     record_knowledge_hold_in, schedule_task_knowledge_confirmation_in,
-    task_knowledge_confirmation_in, task_knowledge_input_in, task_knowledge_projection_in,
-    validate_task_knowledge_consumer_in,
+    task_knowledge_confirmation_in, task_knowledge_for_admission_in, task_knowledge_input_in,
+    task_knowledge_projection_in, task_preview_fingerprint, validate_task_knowledge_consumer_in,
 };
 pub use task_input::{
     effective_knowledge_digest, insert_knowledge_manifest_in, prepare_knowledge_manifest_in,
 };
+use task_input::{preview_digest, validate_preview_request, wrapped_block};
 
 pub const PREVIEW_REQUEST_BYTES: usize = 32 * 1024;
 pub const PREVIEW_RESPONSE_BYTES: usize = 64 * 1024;
@@ -230,16 +236,32 @@ pub(crate) fn check_note_file(
 }
 
 fn repository_text(scope: &KnowledgeRepositoryScope, commit: &str, path: &str) -> Result<String> {
+    let repository = registered_repository(scope)?;
+    Ok(committed_file(&repository, commit, path)?.0)
+}
+
+fn registered_repository(
+    scope: &KnowledgeRepositoryScope,
+) -> Result<crate::workspace::RepositoryInfo> {
     let root = Path::new(&scope.repository_path);
     let repository = crate::workspace::inspect_for_registration(root)?;
     if repository.identity != scope.repository_identity || repository.root != root.canonicalize()? {
         bail!("The registered repository identity changed; review project registration")
     }
+    Ok(repository)
+}
+
+fn committed_file(
+    repository: &crate::workspace::RepositoryInfo,
+    commit: &str,
+    path: &str,
+) -> Result<(String, String)> {
     // Every component must be a tree until the final regular blob. Never read the worktree.
     let parts: Vec<_> = path.split('/').collect();
+    let mut mode = String::new();
     for end in 1..=parts.len() {
         let relative = parts[..end].join("/");
-        let entry = crate::workspace::tree_entry(&repository, commit, &relative)?
+        let entry = crate::workspace::tree_entry(repository, commit, &relative)?
             .context("The exact committed source is unavailable")?;
         if entry.lines().count() != 1
             || entry.split_once('\t').map(|(_, path)| path) != Some(relative.as_str())
@@ -252,10 +274,17 @@ fn repository_text(scope: &KnowledgeRepositoryScope, commit: &str, path: &str) -
         {
             bail!("The selected source crosses a symlink, submodule or nonregular Git tree entry")
         }
+        if regular {
+            mode = entry[..6].into();
+        }
     }
-    let mut files =
-        crate::workspace::committed_files_within(root, commit, &[path], SOURCE_BYTES + 1024)?
-            .context("The committed source exceeds 64 KiB; select a smaller source")?;
+    let mut files = crate::workspace::committed_files_within(
+        &repository.root,
+        commit,
+        &[path],
+        SOURCE_BYTES + 1024,
+    )?
+    .context("The committed source exceeds 64 KiB; select a smaller source")?;
     let bytes = files
         .pop()
         .flatten()
@@ -263,7 +292,10 @@ fn repository_text(scope: &KnowledgeRepositoryScope, commit: &str, path: &str) -
     if bytes.len() > SOURCE_BYTES {
         bail!("The committed source exceeds 64 KiB")
     }
-    Ok(String::from_utf8(bytes).context("Select a UTF-8 committed text source")?)
+    Ok((
+        String::from_utf8(bytes).context("Select a UTF-8 committed text source")?,
+        mode,
+    ))
 }
 
 fn source_fact(
@@ -361,19 +393,23 @@ fn record_observation_with_id_in(
 ) -> Result<KnowledgeObservation> {
     observation.state = fold_freshness(&observation.sources);
     observation.checked_at = Utc::now().to_rfc3339();
-    observation.fingerprint = json_hash(&(
+    observation.fingerprint = observation_hash(&observation)?;
+    connection.execute(
+        "INSERT INTO knowledge_observations(id,revision_id,observation_json,fingerprint,checked_at) VALUES(?1,?2,?3,?4,?5)",
+        params![id, observation.revision_id, serde_json::to_string(&observation)?, observation.fingerprint, observation.checked_at],
+    )?;
+    Ok(observation)
+}
+
+fn observation_hash(observation: &KnowledgeObservation) -> Result<String> {
+    json_hash(&(
         &observation.revision_id,
         &observation.check_started_at,
         &observation.checked_at,
         &observation.sources,
         observation.state,
         &observation.restore_operation_id,
-    ))?;
-    connection.execute(
-        "INSERT INTO knowledge_observations(id,revision_id,observation_json,fingerprint,checked_at) VALUES(?1,?2,?3,?4,?5)",
-        params![id, observation.revision_id, serde_json::to_string(&observation)?, observation.fingerprint, observation.checked_at],
-    )?;
-    Ok(observation)
+    ))
 }
 
 pub(crate) fn invalidate_restored_observations_in(
@@ -430,6 +466,7 @@ fn initial_observation(revision: &KnowledgeRevision, checked_at: &str) -> Knowle
             .map(|source| {
                 let assertion = matches!(source.selector, KnowledgeSourceSelector::UserAssertion);
                 KnowledgeSourceObservation {
+                    committed_file_v1: None,
                     lesson_available: None,
                     identity_hash: source.identity_hash.clone(),
                     original_content_hash: source.content_hash.clone(),
@@ -480,10 +517,13 @@ fn save_receipt_in(
     hash: &str,
     result: &impl Serialize,
 ) -> Result<()> {
-    connection.execute(
+    let inserted = connection.execute(
         "INSERT INTO knowledge_operation_receipts(operation_id,project_id,request_hash,result_json,created_at) VALUES(?1,?2,?3,?4,?5)",
         params![operation, project, hash, serde_json::to_string(result)?, Utc::now().to_rfc3339()],
     )?;
+    if inserted != 1 {
+        bail!("Knowledge receipt was not recorded.")
+    }
     Ok(())
 }
 
@@ -793,14 +833,14 @@ fn current_observation_in(
                 fact.reason = "Lesson withdrawn or corrected. Review the saved statement.".into();
             }
         }
-        if source
-            .repository_scope
+        if source.repository_scope.as_ref().is_some_and(|original| {
+            original != &scope
+                && (fact.committed_file_v1.is_none()
+                    || !decision::same_repository(original, &scope))
+        }) || fact
+            .checked_scope
             .as_ref()
-            .is_some_and(|original| original != &scope)
-            || fact
-                .checked_scope
-                .as_ref()
-                .is_some_and(|checked| checked != &scope)
+            .is_some_and(|checked| checked != &scope)
         {
             if fact.state != KnowledgeFreshness::SourceUnavailable {
                 fact.state = KnowledgeFreshness::NeedsRevalidation;
@@ -822,6 +862,7 @@ fn observe_source_in(
 ) -> KnowledgeSourceObservation {
     if matches!(source.selector, KnowledgeSourceSelector::UserAssertion) {
         return KnowledgeSourceObservation {
+            committed_file_v1: None,
             lesson_available: None,
             identity_hash: source.identity_hash.clone(),
             original_content_hash: source.content_hash.clone(),
@@ -880,6 +921,7 @@ fn observed_fact(
         }
     };
     KnowledgeSourceObservation {
+        committed_file_v1: None,
         lesson_available: None,
         identity_hash: source.identity_hash.clone(),
         original_content_hash: source.content_hash.clone(),
@@ -935,12 +977,38 @@ impl Store {
         expected_version: i64,
         expected_observation: &str,
     ) -> Result<KnowledgeObservation> {
+        self.knowledge_revalidate_for_use(
+            actor,
+            project,
+            operation,
+            entry,
+            revision,
+            expected_version,
+            expected_observation,
+            DecisionUse::Ordinary,
+        )
+    }
+
+    pub fn knowledge_revalidate_for_use(
+        &self,
+        actor: &KnowledgeUserActor,
+        project: &str,
+        operation: &str,
+        entry: &str,
+        revision: &str,
+        expected_version: i64,
+        expected_observation: &str,
+        decision: DecisionUse,
+    ) -> Result<KnowledgeObservation> {
         bounded(&actor.user_id, 128, "User actor")?;
         bounded(operation, 128, "Operation ID")?;
         bounded(expected_observation, 128, "Observation fingerprint")?;
         let hash = json_hash(&(
             1,
-            "knowledge_revalidate",
+            match decision {
+                DecisionUse::Ordinary => "knowledge_revalidate",
+                DecisionUse::V1 => "knowledge_revalidate_decision_v1",
+            },
             actor,
             project,
             entry,
@@ -979,7 +1047,13 @@ impl Store {
         };
         let checked_at = Utc::now().to_rfc3339();
         // External reads happen before the write transaction and are observations at this time only.
+        if decision == DecisionUse::V1 {
+            decision::observe_files(&scope, &body.sources, &mut observations)?;
+        }
         for (source, observation) in body.sources.iter().zip(&mut observations) {
+            if observation.is_some() {
+                continue;
+            }
             if let KnowledgeSourceSelector::Repository { commit, path } = &source.selector {
                 let result = if source.repository_scope.as_ref() == Some(&scope) {
                     repository_text(&scope, commit, path)
@@ -1102,7 +1176,19 @@ impl Store {
 
     pub fn knowledge_preview(&self, request: &KnowledgePreviewRequest) -> Result<KnowledgePreview> {
         let connection = self.lock()?;
-        knowledge_preview_in(&connection, request)
+        let preview = knowledge_preview_in(&connection, request)?;
+        if decision::needs_repository(&preview) {
+            let scope = project_scope_in(&connection, &request.project_id)?;
+            drop(connection);
+            decision::check_head(&scope, &preview)?;
+            let connection = self.lock()?;
+            if project_scope_in(&connection, &request.project_id)? != scope
+                || knowledge_preview_in(&connection, request)?.fingerprint != preview.fingerprint
+            {
+                bail!("The task or decision changed during the source check. Preview again.")
+            }
+        }
+        Ok(preview)
     }
 }
 
@@ -1149,6 +1235,12 @@ pub(crate) enum NextRunAuthorization {
         reason: String,
     },
 }
+
+#[cfg(test)]
+pub(crate) use tests::{
+    approved_fixture_note, freeze_decision_fixture, freeze_mixed_decision_fixture,
+    replace_decision_recipients,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1244,6 +1336,7 @@ mod tests {
             expected_consumer_version: 1,
             user_text: "Use selected reference".into(),
             selection: vec![KnowledgeSelection {
+                decision: DecisionUse::Ordinary,
                 entry_id: entry.id.clone(),
                 revision_id: revision,
                 expected_entry_version: entry.version,
@@ -1251,6 +1344,441 @@ mod tests {
                 acknowledged_warning: false,
             }],
         })
+    }
+
+    pub(crate) fn approved_fixture_note(
+        store: &Store,
+        id: &str,
+        statement: &str,
+    ) -> Result<KnowledgeEntry> {
+        let note = draft(
+            store,
+            id,
+            body(statement, vec![KnowledgeSourceSelector::UserAssertion]),
+            None,
+        )?;
+        approve(store, &format!("{id}-approve"), &note)
+    }
+
+    pub(crate) fn freeze_decision_fixture(
+        store: &Store,
+    ) -> Result<(KnowledgeEntry, KnowledgeManifest)> {
+        let first = approved_fixture_note(
+            store,
+            "chosen",
+            &format!("ChosenPolicy {}", "x".repeat(4800)),
+        )?;
+        let omitted = approved_fixture_note(
+            store,
+            "omitted",
+            &format!("OmittedPolicy {}", "y".repeat(3000)),
+        )?;
+        let manifest = freeze_fixture_selection(
+            store,
+            &[(&first, DecisionUse::V1), (&omitted, DecisionUse::V1)],
+        )?;
+        assert_eq!(
+            manifest.preview.items[1].disposition,
+            KnowledgeDisposition::OmittedByteLimit
+        );
+        Ok((first, manifest))
+    }
+
+    pub(crate) fn freeze_mixed_decision_fixture(
+        store: &Store,
+    ) -> Result<(KnowledgeEntry, KnowledgeEntry, KnowledgeManifest)> {
+        let chosen = approved_fixture_note(store, "chosen", "ChosenPolicy")?;
+        let ordinary = approved_fixture_note(store, "ordinary", "OrdinaryNote")?;
+        let omitted = approved_fixture_note(
+            store,
+            "omitted",
+            &format!("OmittedPolicy {}", "\"".repeat(4000)),
+        )?;
+        let manifest = freeze_fixture_selection(
+            store,
+            &[
+                (&chosen, DecisionUse::V1),
+                (&omitted, DecisionUse::V1),
+                (&ordinary, DecisionUse::Ordinary),
+            ],
+        )?;
+        let dispositions = manifest.preview.items.iter().map(|item| item.disposition);
+        assert!(dispositions.eq([
+            KnowledgeDisposition::Included,
+            KnowledgeDisposition::OmittedByteLimit,
+            KnowledgeDisposition::Included,
+        ]));
+        Ok((chosen, ordinary, manifest))
+    }
+
+    fn freeze_fixture_selection(
+        store: &Store,
+        selected: &[(&KnowledgeEntry, DecisionUse)],
+    ) -> Result<KnowledgeManifest> {
+        let mut request = preview_request(store, selected[0].0)?;
+        request.selection.clear();
+        for &(entry, decision) in selected {
+            let mut selection = preview_request(store, entry)?.selection.remove(0);
+            selection.decision = decision;
+            request.selection.push(selection);
+        }
+        request.user_text = task_knowledge_input_in(&*store.lock()?, "t")?;
+        let preview = store.knowledge_preview(&request)?;
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        freeze_task_knowledge_in(
+            &tx,
+            &TaskKnowledgeConfirmation {
+                request,
+                preview_fingerprint: preview.fingerprint,
+            },
+            "a",
+        )?;
+        let manifest = attempt_knowledge_manifest_in(&tx, "a")?.context("decision manifest")?;
+        tx.execute("UPDATE tasks SET lifecycle='in_progress' WHERE id='t'", [])?;
+        tx.commit()?;
+        Ok(manifest)
+    }
+
+    /// Rewrites only the frozen recipients, keeping every manifest hash valid.
+    pub(crate) fn replace_decision_recipients(
+        store: &Store,
+        manifest: &KnowledgeManifest,
+        recipients: &[&str],
+    ) -> Result<()> {
+        let mut changed = manifest.clone();
+        let preview = &mut changed.preview;
+        for evidence in preview.items.iter_mut().filter_map(|i| i.decision.as_mut()) {
+            evidence.recipients = recipients.iter().map(|role| (*role).to_owned()).collect();
+        }
+        preview.effective_digest = preview_digest(&preview.items, &preview.block_hash)?;
+        preview.fingerprint = task_preview_fingerprint(&changed.request, preview.clone())?;
+        let db = store.lock()?;
+        db.execute_batch("DROP TRIGGER IF EXISTS knowledge_manifest_immutable_update")?;
+        db.execute(
+            "UPDATE knowledge_manifests SET manifest_json=?1,manifest_hash=?2 WHERE id=?3",
+            params![
+                serde_json::to_string(&changed)?,
+                json_hash(&changed)?,
+                changed.id
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn decision_use_is_explicit_and_ordinary_preview_bytes_are_stable() -> Result<()> {
+        let store = store()?;
+        let note = draft(
+            &store,
+            "draft",
+            body("Use \"α\"\n", vec![KnowledgeSourceSelector::UserAssertion]),
+            None,
+        )?;
+        let entry = approve(&store, "approve", &note)?;
+        let mut request = preview_request(&store, &entry)?;
+        request.user_text = task_knowledge_input_in(&*store.lock()?, "t")?;
+        let ordinary = store.knowledge_preview(&request)?;
+        let legacy = serde_json::to_value(&request.selection[0])?;
+        assert!(legacy.get("decision").is_none());
+        assert!(serde_json::to_value(&ordinary.items[0])?
+            .get("decision")
+            .is_none());
+        let item = &ordinary.items[0];
+        let revision = store.knowledge_revision("p", &entry.id, &item.selection.revision_id)?;
+        let source = &revision.sources[0];
+        let old_text = serde_json::json!({
+            "entry_id":entry.id, "revision_id":item.selection.revision_id,
+            "title":"Knowledge", "statement":"Use \"α\"\n",
+            "sources":[{"kind":"user_assertion","identity_hash":source.identity_hash,
+                "content_hash":source.content_hash}],
+            "freshness":"user_assertion", "warning":"Direct user assertion; no external verification",
+        });
+        assert_eq!(ordinary.block, wrapped_block(&[old_text])?);
+        assert_eq!(ordinary.block_hash, hash_text(&ordinary.block));
+        assert_eq!(
+            ordinary.effective_digest,
+            json_hash(&(
+                1,
+                "effective_knowledge",
+                vec![(
+                    &entry.id,
+                    &item.selection.revision_id,
+                    &item.content_hash,
+                    &item.source_identity_hash,
+                    KnowledgeDisposition::Included,
+                )]
+            ))?
+        );
+        for invalid in ["null", "true", "1", "\"v2\"", "{\"v1\":null}"] {
+            let mut value = legacy.clone();
+            value["decision"] = serde_json::from_str(invalid)?;
+            assert!(serde_json::from_value::<KnowledgeSelection>(value).is_err());
+        }
+        request.selection[0].decision = DecisionUse::V1;
+        let preview = store.knowledge_preview(&request)?;
+        assert_ne!(preview.fingerprint, ordinary.fingerprint);
+        assert_ne!(preview.effective_digest, ordinary.effective_digest);
+        assert_eq!(
+            preview.block_serialized_bytes,
+            serde_json::to_vec(&preview.block)?.len()
+        );
+        let facts = preview.items[0].decision.as_ref().context("decision")?;
+        assert_eq!(facts.author, user().user_id);
+        assert_eq!(
+            facts.recipients,
+            ["manager", "explorer", "plan_reviewer", "implementer"]
+        );
+        require_decision_admission(&preview, "base")?;
+        assert!(preview.block.contains("no external verification"));
+        let mut invalid = request.clone();
+        invalid.user_text.clear();
+        assert!(store.knowledge_preview(&invalid).is_err());
+        invalid = request.clone();
+        invalid.expected_consumer_version += 1;
+        assert!(store.knowledge_preview(&invalid).is_err());
+        invalid.consumer = KnowledgeConsumer::Schedule {
+            schedule_id: "schedule".into(),
+        };
+        assert!(validate_preview_request(&invalid).is_err());
+        let mut empty = request;
+        empty.selection.clear();
+        assert!(store.knowledge_preview(&empty)?.block.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn decision_source_budget_counts_omissions_and_rejects_no_fit() -> Result<()> {
+        let store = store()?;
+        let mut sources = Vec::new();
+        for index in 0..MAX_SOURCES {
+            let id = format!("comment-{index}");
+            store.lock()?.execute(
+                "INSERT INTO task_comments(id,task_id,body,actor_kind,created_at) VALUES(?1,'t','x','human','now')",
+                [&id],
+            )?;
+            sources.push(KnowledgeSourceSelector::Historical {
+                source: HistoricalSourceKey {
+                    task_id: "t".into(),
+                    attempt_id: None,
+                    kind: HistorySourceKind::Comment,
+                    id,
+                },
+            });
+        }
+        let extra = sources.pop().context("last source")?;
+        let large = draft(&store, "large", body(&"\"".repeat(4096), sources), None)?;
+        let large = approve(&store, "approve-large", &large)?;
+        let mut request = preview_request(&store, &large)?;
+        request.user_text = task_knowledge_input_in(&*store.lock()?, "t")?;
+        request.selection[0].decision = DecisionUse::V1;
+        assert!(store
+            .knowledge_preview(&request)
+            .unwrap_err()
+            .to_string()
+            .contains("fits"));
+        let small = draft(&store, "small", body("Keep this", vec![extra]), None)?;
+        let small = approve(&store, "approve-small", &small)?;
+        request
+            .selection
+            .extend(preview_request(&store, &small)?.selection);
+        let preview = store.knowledge_preview(&request)?;
+        assert_eq!((preview.included_count, preview.omitted_count), (1, 1));
+        assert_eq!(
+            preview.items[0].disposition,
+            KnowledgeDisposition::OmittedByteLimit
+        );
+        assert_eq!(
+            preview.items[0]
+                .decision
+                .as_ref()
+                .context("decision")?
+                .sources
+                .len(),
+            15
+        );
+        assert!(preview.block.contains("Keep this"));
+        let excess = draft(&store, "excess", body("Over budget", vec![comment()]), None)?;
+        let excess = approve(&store, "approve-excess", &excess)?;
+        request
+            .selection
+            .extend(preview_request(&store, &excess)?.selection);
+        assert!(store
+            .knowledge_preview(&request)
+            .unwrap_err()
+            .to_string()
+            .contains("16 total sources"));
+        Ok(())
+    }
+
+    #[test]
+    fn decision_freeze_keeps_approved_evidence_across_a_draft_but_never_bypasses_withdrawal(
+    ) -> Result<()> {
+        let store = store()?;
+        let original = draft(
+            &store,
+            "draft",
+            body("Frozen decision", vec![comment()]),
+            None,
+        )?;
+        let entry = approve(&store, "approve", &original)?;
+        let mut request = preview_request(&store, &entry)?;
+        request.user_text = task_knowledge_input_in(&*store.lock()?, "t")?;
+        request.selection[0].decision = DecisionUse::V1;
+        let preview = store.knowledge_preview(&request)?;
+        let manifest = {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            tx.execute("INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+                        VALUES('a','t','context','planning','base',1,'held','now','now')", [])?;
+            freeze_task_knowledge_in(
+                &tx,
+                &TaskKnowledgeConfirmation {
+                    request: request.clone(),
+                    preview_fingerprint: preview.fingerprint,
+                },
+                "a",
+            )?;
+            let manifest = attempt_knowledge_manifest_in(&tx, "a")?.context("manifest")?;
+            let mut context = serde_json::json!({"task":{}});
+            assert!(attach_frozen_task_knowledge_in(&tx, "a", &mut context, None).is_err());
+            assert!(context["task"].get("knowledge").is_none());
+            tx.commit()?;
+            manifest
+        };
+        let status = || store.knowledge_decision_status("p", "t", "a", &manifest.id);
+        assert_eq!(status()?["items"][0]["current"], true);
+        assert!(store
+            .knowledge_decision_status("other", "t", "a", &manifest.id)
+            .is_err());
+        let page = store.knowledge_decision_receipts("p", "t", "a", &manifest.id, None, 1)?;
+        assert_eq!(page["delivery"], "unverified");
+        assert_eq!(page["items"], serde_json::json!([]));
+        assert!(store
+            .knowledge_decision_receipts("p", "t", "a", &manifest.id, None, 33)
+            .is_err());
+        let edit = draft(
+            &store,
+            "edit",
+            body("New draft", vec![comment()]),
+            Some(&entry),
+        )?;
+        assert!(store.knowledge_preview(&request).is_err());
+        assert_eq!(status()?["items"][0]["current"], true);
+        approve(&store, "replace", &edit)?;
+        let withheld = status()?;
+        assert_eq!(withheld["items"][0]["current"], false);
+        assert!(!withheld.to_string().contains("Frozen decision"));
+        {
+            let db = store.lock()?;
+            let ledger = crate::ledger::role_projection(&db, "p", "t", "a", true)?;
+            let query = crate::task_cli::RoleContextCursor::parse(&format!(
+                "v1:ledger:0:{}:{}:draft",
+                "a".repeat(32),
+                "b".repeat(32)
+            ))?;
+            let history = serde_json::json!({"project_ledger":ledger});
+            let result = crate::ledger::role_search(&db, "p", "a", &history, &query)?;
+            assert!(result["entry"].is_null());
+        }
+        assert_eq!(
+            store.knowledge_manifest("p", &manifest.id)?.preview.block,
+            preview.block
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_decision_metadata_is_historical_and_requires_exact_evidence() -> Result<()> {
+        let seeded = || -> Result<Store> {
+            let store = store()?;
+            store.lock()?.execute("INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+                        VALUES('a','t','context','planning','base',1,'held','now','now')", [])?;
+            Ok(store)
+        };
+        let read = |store: &Store, project: &str, task: &str, attempt: &str| {
+            frozen_decisions_in(&*store.lock()?, project, task, attempt)
+        };
+        let store = seeded()?;
+        assert_eq!(read(&store, "p", "t", "a")?, None);
+        let (entry, manifest) = freeze_decision_fixture(&store)?;
+        let frozen = Some(FrozenDecisions {
+            status: FrozenDecisionStatus::Frozen,
+            count: 1,
+            frozen_at_millis: chrono::DateTime::parse_from_rfc3339(&manifest.created_at)?
+                .timestamp_millis(),
+        });
+        assert_eq!(read(&store, "p", "t", "a")?, frozen);
+        for (project, task, attempt) in [("other", "t", "a"), ("p", "x", "a"), ("p", "t", "x")] {
+            assert_eq!(read(&store, project, task, attempt)?, None);
+        }
+        store.knowledge_mutate(
+            &user(),
+            &KnowledgeMutationRequest {
+                operation_id: "archive".into(),
+                project_id: "p".into(),
+                mutation: KnowledgeMutation::Archive {
+                    entry_id: entry.id,
+                    expected_version: entry.version,
+                },
+            },
+        )?;
+        assert_eq!(read(&store, "p", "t", "a")?, frozen);
+        store.lock()?.execute_batch(
+            "DROP TRIGGER knowledge_manifest_immutable_update;
+             UPDATE knowledge_manifests SET manifest_hash='changed';",
+        )?;
+        assert_eq!(read(&store, "p", "t", "a")?, None);
+
+        for (decision, status) in [
+            (DecisionUse::V1, Some(FrozenDecisionStatus::Omitted)),
+            (DecisionUse::Ordinary, None),
+        ] {
+            let store = seeded()?;
+            let large = approved_fixture_note(&store, "large", &"x".repeat(4800))?;
+            let second = approved_fixture_note(&store, "second", &"y".repeat(3000))?;
+            freeze_fixture_selection(
+                &store,
+                &[(&large, DecisionUse::Ordinary), (&second, decision)],
+            )?;
+            let summary = read(&store, "p", "t", "a")?;
+            assert_eq!(summary.map(|s| (s.status, s.count)), status.map(|s| (s, 0)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decision_requires_every_source_even_when_an_ordinary_warning_is_acknowledged() -> Result<()>
+    {
+        let store = store()?;
+        let mut guide = guide_body(&store)?;
+        guide.sources.push(KnowledgeSourceSelector::Historical {
+            source: HistoricalSourceKey {
+                kind: HistorySourceKind::Report,
+                id: "alpha".into(),
+                task_id: "alpha".into(),
+                attempt_id: Some("alpha".into()),
+            },
+        });
+        let note = draft(&store, "draft", guide, None)?;
+        let entry = approve(&store, "approve", &note)?;
+        let mut request = preview_request(&store, &entry)?;
+        request.user_text = task_knowledge_input_in(&*store.lock()?, "t")?;
+        request.selection[0].decision = DecisionUse::V1;
+        store.knowledge_preview(&request)?;
+        store.lock()?.execute(
+            "INSERT INTO project_ledger(project_id,sequence,kind,source_id,task_id,attempt_id,created_at,correction,supersedes)
+             SELECT project_id,(SELECT max(sequence)+1 FROM project_ledger WHERE project_id='p'),
+               'correction','correct','alpha','alpha','now','Withdraw assessment',id
+             FROM project_ledger WHERE kind='assessment' AND source_id='alpha'", [],
+        )?;
+        let mut refreshed = preview_request(&store, &entry)?;
+        refreshed.user_text = request.user_text;
+        refreshed.selection[0].acknowledged_warning = true;
+        store.knowledge_preview(&refreshed)?;
+        refreshed.selection[0].decision = DecisionUse::V1;
+        assert!(store.knowledge_preview(&refreshed).is_err());
+        Ok(())
     }
 
     #[test]
@@ -1725,7 +2253,7 @@ mod tests {
             );
         }
         let mut context = serde_json::json!({"task":{}});
-        attach_frozen_task_knowledge_in(&db, "parent", &mut context)?;
+        attach_frozen_task_knowledge_in(&db, "parent", &mut context, None)?;
         assert_eq!(context["task"]["knowledge"], pinned.block);
         invalidate_restored_observations_in(&db, "restore-guide")?;
         drop(db);
@@ -2258,11 +2786,12 @@ mod tests {
         assert!(store.knowledge_manifest("other", &manifest.id).is_err());
         let connection = store.lock()?;
         let mut context = serde_json::json!({"task":{"description":"current task"}});
-        attach_frozen_task_knowledge_in(&connection, "a", &mut context)?;
+        attach_frozen_task_knowledge_in(&connection, "a", &mut context, None)?;
         assert_eq!(context["task"]["knowledge"], preview.block);
         let mut oversized = serde_json::json!({"task":{"description":"x".repeat(1024 * 1024)}});
         let before = oversized.clone();
-        let error = attach_frozen_task_knowledge_in(&connection, "a", &mut oversized).unwrap_err();
+        let error =
+            attach_frozen_task_knowledge_in(&connection, "a", &mut oversized, None).unwrap_err();
         assert!(error.to_string().contains("frozen knowledge block"));
         assert_eq!(oversized, before);
         Ok(())

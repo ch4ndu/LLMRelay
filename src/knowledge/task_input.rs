@@ -1,16 +1,17 @@
 use super::{
-    bounded, bounded_json, current_observation_in, entry_in, hash_text, knowledge_revision_in,
-    project_scope_in, require_version, NextRunAuthorization, NextRunKnowledge,
-    TaskKnowledgeConfirmation, KNOWLEDGE_BLOCK_BYTES, MANIFEST_BYTES, MAX_SELECTION,
-    PREVIEW_REQUEST_BYTES, PREVIEW_RESPONSE_BYTES, REFERENCE_WARNING,
+    bounded, bounded_json, current_observation_in, decision, delivery, entry_in, has_decisions,
+    hash_text, knowledge_revision_in, project_scope_in, require_decision_admission,
+    require_version, NextRunAuthorization, NextRunKnowledge, TaskKnowledgeConfirmation,
+    KNOWLEDGE_BLOCK_BYTES, MANIFEST_BYTES, MAX_SELECTION, MAX_SOURCES, PREVIEW_REQUEST_BYTES,
+    PREVIEW_RESPONSE_BYTES, REFERENCE_WARNING,
 };
 use crate::domain::{
-    KnowledgeConsumer, KnowledgeDisposition, KnowledgeFreshness, KnowledgeManifest,
-    KnowledgeManifestBinding, KnowledgePreview, KnowledgePreviewItem, KnowledgePreviewRequest,
-    KnowledgeSelection, KnowledgeSourceSelector,
+    DecisionUse, KnowledgeConsumer, KnowledgeDecisionSource, KnowledgeDisposition,
+    KnowledgeFreshness, KnowledgeManifest, KnowledgeManifestBinding, KnowledgePreview,
+    KnowledgePreviewItem, KnowledgePreviewRequest, KnowledgeSelection, KnowledgeSourceSelector,
 };
 use crate::store::{json_hash, Store};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::BTreeSet;
@@ -23,6 +24,9 @@ pub(crate) fn validate_preview_request(request: &KnowledgePreviewRequest) -> Res
     }
     match &request.consumer {
         KnowledgeConsumer::Schedule { schedule_id } => {
+            if has_decisions(&request.selection) {
+                bail!("Decisions require an explicit task selection")
+            }
             bounded(schedule_id, 128, "Schedule ID")?;
         }
         KnowledgeConsumer::Task {
@@ -56,7 +60,7 @@ pub(crate) fn validate_preview_request(request: &KnowledgePreviewRequest) -> Res
     Ok(())
 }
 
-fn wrapped_block(entries: &[serde_json::Value]) -> Result<String> {
+pub(super) fn wrapped_block(entries: &[serde_json::Value]) -> Result<String> {
     if entries.is_empty() {
         return Ok(String::new());
     }
@@ -66,6 +70,12 @@ fn wrapped_block(entries: &[serde_json::Value]) -> Result<String> {
 }
 
 pub fn effective_knowledge_digest(items: &[KnowledgePreviewItem]) -> Result<String> {
+    if items
+        .iter()
+        .any(|item| item.selection.decision == DecisionUse::V1)
+    {
+        return json_hash(&(2, "effective_knowledge", items));
+    }
     let identities: Vec<_> = items
         .iter()
         .map(|item| {
@@ -85,8 +95,20 @@ pub(crate) fn knowledge_preview_in(
     connection: &Connection,
     request: &KnowledgePreviewRequest,
 ) -> Result<KnowledgePreview> {
+    preview_for_binding_in(connection, request, None)
+}
+
+fn preview_for_binding_in(
+    connection: &Connection,
+    request: &KnowledgePreviewRequest,
+    freezing: Option<&str>,
+) -> Result<KnowledgePreview> {
     validate_preview_request(request)?;
     project_scope_in(connection, &request.project_id)?;
+    let consumer = has_decisions(&request.selection)
+        .then(|| decision::consumer_in(connection, request, freezing))
+        .transpose()?;
+    let mut source_count = 0;
     if let KnowledgeConsumer::Schedule { schedule_id } = &request.consumer {
         let current: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM recipe_schedules WHERE id=?1 AND project_id=?2
@@ -116,6 +138,13 @@ pub(crate) fn knowledge_preview_in(
             &selection.entry_id,
             &selection.revision_id,
         )?;
+        source_count += revision.sources.len();
+        if consumer.is_some() && source_count > MAX_SOURCES {
+            bail!("Select at most 16 total sources when including decisions.")
+        }
+        if revision.id != selection.revision_id && selection.decision == DecisionUse::V1 {
+            bail!("The selected decision revision is unavailable.")
+        }
         let observation = current_observation_in(connection, &request.project_id, &revision)?;
         if observation.restore_operation_id.is_some() {
             bail!("Revalidate this revision's sources after database restore before previewing a new attachment")
@@ -123,7 +152,20 @@ pub(crate) fn knowledge_preview_in(
         if observation.fingerprint != selection.observation_fingerprint {
             bail!("Source observation changed; refresh and preview again")
         }
+        let decision = match selection.decision {
+            DecisionUse::Ordinary => None,
+            DecisionUse::V1 => Some(decision::evidence_in(
+                connection,
+                &entry,
+                &revision,
+                &observation,
+                consumer.as_ref().context("Missing task selection")?,
+            )?),
+        };
         let warning = match observation.state {
+            KnowledgeFreshness::Verified if decision.is_some() && revision.sources.iter().any(|source|
+                matches!(source.selector, KnowledgeSourceSelector::UserAssertion)
+            ) => Some("Includes an unverified direct user assertion".to_owned()),
             KnowledgeFreshness::Verified => None,
             KnowledgeFreshness::UserAssertion => Some("Direct user assertion; no external verification".to_owned()),
             KnowledgeFreshness::NeedsRevalidation => Some("Source bytes or checked scope changed; review and acknowledge this observation".to_owned()),
@@ -141,21 +183,17 @@ pub(crate) fn knowledge_preview_in(
         let provenance: Vec<_> = revision
             .sources
             .iter()
-            .map(|source| {
-                serde_json::json!({
-                    "kind": match source.selector {
-                        KnowledgeSourceSelector::Lesson { .. } => "lesson",
-                        KnowledgeSourceSelector::Historical { .. } => "historical",
-                        KnowledgeSourceSelector::Finding { .. } => "finding",
-                        KnowledgeSourceSelector::Repository { .. } => "repository",
-                        KnowledgeSourceSelector::UserAssertion => "user_assertion",
-                    },
-                    "identity_hash": source.identity_hash, "content_hash": source.content_hash,
-                })
-            })
+            .map(KnowledgeDecisionSource::from)
             .collect();
-        let text = serde_json::json!({"entry_id":entry.id,"revision_id":revision.id,"title":revision.title,
+        let mut text = serde_json::json!({"entry_id":entry.id,"revision_id":revision.id,"title":revision.title,
             "statement":revision.statement,"sources":provenance,"freshness":observation.state,"warning":warning});
+        if let Some(evidence) = &decision {
+            text["decision"] = serde_json::json!({
+                "version":1, "use":"advisory", "project_id":entry.project_id,
+                "approved_at":evidence.approved_at, "expires_at":evidence.expires_at,
+                "checked_at":observation.checked_at,
+            });
+        }
         let text_hash = json_hash(&text)?;
         included.push(text);
         let candidate = wrapped_block(&included)?;
@@ -167,6 +205,7 @@ pub(crate) fn knowledge_preview_in(
         };
         items.push(KnowledgePreviewItem {
             selection: selection.clone(),
+            decision,
             content_hash: revision.content_hash,
             source_identity_hash: json_hash(&revision.sources)?,
             freshness: observation.state,
@@ -183,8 +222,7 @@ pub(crate) fn knowledge_preview_in(
     }
     let block = wrapped_block(&included)?;
     let block_hash = hash_text(&block);
-    // Freshness acknowledgements and timestamps do not change material approval carry.
-    let effective_digest = effective_knowledge_digest(&items)?;
+    let effective_digest = preview_digest(&items, &block_hash)?;
     let mut preview = KnowledgePreview {
         block_serialized_bytes: serde_json::to_vec(&block)?.len(),
         block,
@@ -198,6 +236,9 @@ pub(crate) fn knowledge_preview_in(
         fingerprint: String::new(),
         requires_consumer_validation: true,
     };
+    if consumer.is_some() {
+        decision::check_preview_in(connection, request, &preview)?;
+    }
     preview.fingerprint = if let KnowledgeConsumer::Schedule { schedule_id } = &request.consumer {
         // Routine cadence bookkeeping changes the optimistic version, not the pinned selection.
         json_hash(&(
@@ -212,6 +253,23 @@ pub(crate) fn knowledge_preview_in(
     };
     bounded_json(&preview, PREVIEW_RESPONSE_BYTES)?;
     Ok(preview)
+}
+
+pub(super) fn preview_digest(items: &[KnowledgePreviewItem], block_hash: &str) -> Result<String> {
+    let digest = effective_knowledge_digest(items)?;
+    if items.iter().any(|item| item.decision.is_some()) {
+        json_hash(&(2, digest, block_hash))
+    } else {
+        Ok(digest)
+    }
+}
+
+pub(crate) fn task_preview_fingerprint(
+    request: &KnowledgePreviewRequest,
+    mut preview: KnowledgePreview,
+) -> Result<String> {
+    preview.fingerprint.clear();
+    json_hash(&(1, request, preview))
 }
 
 pub(crate) fn schedule_knowledge_preview_in(
@@ -294,13 +352,18 @@ pub fn prepare_knowledge_manifest_in(
     binding: KnowledgeManifestBinding,
 ) -> Result<KnowledgeManifest> {
     bounded(expected_preview, 128, "Preview fingerprint")?;
-    let preview = knowledge_preview_in(transaction, request)?;
+    let KnowledgeManifestBinding::TaskAttempt { attempt_id } = &binding;
+    let preview = preview_for_binding_in(transaction, request, Some(attempt_id))?;
     if preview.fingerprint != expected_preview {
         bail!("Knowledge preview changed; preview and confirm again")
     }
     match (&request.consumer, &binding) {
         (
-            KnowledgeConsumer::Task { task_id, .. },
+            KnowledgeConsumer::Task {
+                task_id,
+                parent_attempt_id,
+                ..
+            },
             KnowledgeManifestBinding::TaskAttempt { attempt_id },
         ) => {
             bounded(attempt_id, 128, "Attempt ID")?;
@@ -309,6 +372,15 @@ pub fn prepare_knowledge_manifest_in(
                 params![attempt_id, task_id, request.project_id], |row| row.get(0))?;
             if !owned {
                 bail!("The manifest attempt belongs to another task or project")
+            }
+            if has_decisions(&request.selection) {
+                let base: String = transaction.query_row(
+                    "SELECT base_revision FROM attempts WHERE id=?1 AND parent_attempt_id IS ?2
+                     AND setup_operation_id IS NULL AND status!='capability_validation'",
+                    params![attempt_id, parent_attempt_id],
+                    |row| row.get(0),
+                )?;
+                decision::check_base(&preview, &base)?;
             }
         }
         _ => bail!("Knowledge manifest consumer and binding do not match"),
@@ -380,7 +452,12 @@ impl Store {
         if body.len() > MANIFEST_BYTES {
             bail!("The stored knowledge manifest exceeds its size limit")
         }
-        Ok(serde_json::from_str(&body)?)
+        let manifest: KnowledgeManifest = serde_json::from_str(&body)?;
+        if decision::marked(&manifest) {
+            let KnowledgeManifestBinding::TaskAttempt { attempt_id } = &manifest.binding;
+            decision::validate_manifest_in(&connection, attempt_id, &manifest)?;
+        }
+        Ok(manifest)
     }
 }
 
@@ -481,8 +558,14 @@ pub(crate) fn attempt_knowledge_manifest_in(
             |row| row.get(0),
         )
         .optional()?;
-    raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
-        .transpose()
+    raw.map(|raw| {
+        let manifest = serde_json::from_str(&raw)?;
+        if decision::marked(&manifest) {
+            decision::validate_manifest_in(connection, attempt, &manifest)?;
+        }
+        Ok(manifest)
+    })
+    .transpose()
 }
 
 pub(crate) fn next_run_knowledge_in(
@@ -502,6 +585,13 @@ pub(crate) fn task_knowledge_confirmation_in(
     connection: &Connection,
     task: &str,
 ) -> Result<Option<TaskKnowledgeConfirmation>> {
+    Ok(task_knowledge_for_admission_in(connection, task)?.map(|(confirmation, _)| confirmation))
+}
+
+pub(crate) fn task_knowledge_for_admission_in(
+    connection: &Connection,
+    task: &str,
+) -> Result<Option<(TaskKnowledgeConfirmation, KnowledgePreview)>> {
     let raw: Option<String> = connection.query_row(
         "SELECT knowledge_selection_json FROM tasks WHERE id=?1",
         [task],
@@ -509,15 +599,22 @@ pub(crate) fn task_knowledge_confirmation_in(
     )?;
     let confirmation: Option<TaskKnowledgeConfirmation> =
         raw.map(|raw| serde_json::from_str(&raw)).transpose()?;
-    if let Some(confirmation) = &confirmation {
-        validate_task_knowledge_consumer_in(connection, &confirmation.request)?;
-        if knowledge_preview_in(connection, &confirmation.request)?.fingerprint
-            != confirmation.preview_fingerprint
-        {
-            bail!("Knowledge changed; open the task knowledge selector, preview and confirm again")
-        }
+    let Some(confirmation) = confirmation else {
+        return Ok(None);
+    };
+    validate_task_knowledge_consumer_in(connection, &confirmation.request)?;
+    if has_decisions(&confirmation.request.selection)
+        && !matches!(&confirmation.request.consumer, KnowledgeConsumer::Task {
+            task_id, parent_attempt_id: None, continuation: None, parent_binding_id: None,
+        } if task_id == task)
+    {
+        bail!("This decision selection does not belong to the queued task.")
     }
-    Ok(confirmation)
+    let preview = knowledge_preview_in(connection, &confirmation.request)?;
+    if preview.fingerprint != confirmation.preview_fingerprint {
+        bail!("Knowledge changed; open the task knowledge selector, preview and confirm again")
+    }
+    Ok(Some((confirmation, preview)))
 }
 
 pub(crate) fn continuation_knowledge_in(
@@ -548,10 +645,28 @@ pub(crate) fn continuation_knowledge_in(
             }
             if let Some(confirmation) = preparation.confirmation {
                 validate_task_knowledge_consumer_in(connection, &confirmation.request)?;
-                if knowledge_preview_in(connection, &confirmation.request)?.fingerprint
-                    != confirmation.preview_fingerprint
-                {
+                let preview = knowledge_preview_in(connection, &confirmation.request)?;
+                if preview.fingerprint != confirmation.preview_fingerprint {
                     bail!("Knowledge changed; preview and prepare the next run again")
+                }
+                if has_decisions(&confirmation.request.selection) {
+                    if !matches!(&confirmation.request.consumer, KnowledgeConsumer::Task {
+                        task_id, parent_attempt_id: Some(id), continuation: Some(kind), parent_binding_id: Some(binding),
+                    } if task_id == task && id == parent && kind == continuation && binding == result_binding)
+                        || preview
+                            .items
+                            .iter()
+                            .filter_map(|item| item.decision.as_ref())
+                            .any(|facts| facts.review_binding_id.as_deref() != review_binding)
+                    {
+                        bail!("The prepared decision no longer matches this continuation.")
+                    }
+                    let base: String = connection.query_row(
+                        "SELECT base_revision FROM attempts WHERE id=?1",
+                        [parent],
+                        |row| row.get(0),
+                    )?;
+                    require_decision_admission(&preview, &base)?;
                 }
                 return Ok(confirmation);
             }
@@ -564,8 +679,10 @@ pub(crate) fn continuation_knowledge_in(
             )
         }
     }
-    let selection = attempt_knowledge_manifest_in(connection, parent)?
-        .map(|manifest| manifest.request.selection)
+    let inherited = attempt_knowledge_manifest_in(connection, parent)?;
+    let selection = inherited
+        .as_ref()
+        .map(|manifest| manifest.request.selection.clone())
         .unwrap_or_default();
     let request = KnowledgePreviewRequest {
         project_id: project,
@@ -580,10 +697,22 @@ pub(crate) fn continuation_knowledge_in(
         selection,
     };
     validate_task_knowledge_consumer_in(connection, &request)?;
-    let preview_fingerprint = knowledge_preview_in(connection, &request)?.fingerprint;
+    let preview = knowledge_preview_in(connection, &request)?;
+    if has_decisions(&request.selection) {
+        let frozen = inherited.context("Missing frozen decisions")?;
+        if frozen.preview.effective_digest != preview.effective_digest {
+            bail!("The decision changed. Preview and prepare the exact next run.")
+        }
+        let base: String = connection.query_row(
+            "SELECT base_revision FROM attempts WHERE id=?1",
+            [parent],
+            |row| row.get(0),
+        )?;
+        require_decision_admission(&preview, &base)?;
+    }
     Ok(TaskKnowledgeConfirmation {
         request,
-        preview_fingerprint,
+        preview_fingerprint: preview.fingerprint,
     })
 }
 
@@ -639,14 +768,19 @@ pub(crate) fn advance_task_knowledge_version_in(
     let mut confirmation: TaskKnowledgeConfirmation = serde_json::from_str(&raw)?;
     if confirmation.request.expected_consumer_version != previous_version
         || confirmation.request.user_text != task_knowledge_input_in(transaction, task)?
-        || knowledge_preview_in(transaction, &confirmation.request)?.fingerprint
-            != confirmation.preview_fingerprint
     {
         bail!("Knowledge changed; preview and confirm again before making this task Ready")
     }
-    confirmation.request.expected_consumer_version = previous_version + 1;
-    confirmation.preview_fingerprint =
-        knowledge_preview_in(transaction, &confirmation.request)?.fingerprint;
+    let mut advanced = confirmation.request.clone();
+    advanced.expected_consumer_version = previous_version + 1;
+    let preview = knowledge_preview_in(transaction, &advanced)?;
+    let fingerprint = preview.fingerprint.clone();
+    if task_preview_fingerprint(&confirmation.request, preview)? != confirmation.preview_fingerprint
+    {
+        bail!("Knowledge changed; preview and confirm again before making this task Ready")
+    }
+    confirmation.request = advanced;
+    confirmation.preview_fingerprint = fingerprint;
     transaction.execute(
         "UPDATE tasks SET knowledge_selection_json=?1 WHERE id=?2",
         params![serde_json::to_string(&confirmation)?, task],
@@ -668,9 +802,19 @@ pub(crate) fn attach_frozen_task_knowledge_in(
     connection: &Connection,
     attempt: &str,
     context: &mut serde_json::Value,
+    decision: Option<&delivery::Projection>,
 ) -> Result<()> {
-    if let Some(manifest) = attempt_knowledge_manifest_in(connection, attempt)? {
-        let block = manifest.preview.block;
+    let block = if let Some(projection) = decision {
+        projection.block_for(attempt)?
+    } else if let Some(manifest) = attempt_knowledge_manifest_in(connection, attempt)? {
+        if decision::marked(&manifest) {
+            bail!("This role cannot read the frozen decision.")
+        }
+        Some(manifest.preview.block)
+    } else {
+        None
+    };
+    if let Some(block) = block {
         let reserved = serde_json::to_vec(&block)?.len();
         let current = serde_json::to_vec(context)?.len();
         if current + reserved + ",\"knowledge\":".len() > 1024 * 1024 {
@@ -701,7 +845,9 @@ pub(crate) fn task_knowledge_projection_in(
             Ok(serde_json::json!({"id":manifest.id,"binding":manifest.binding,"created_at":manifest.created_at,
                 "block_hash":manifest.preview.block_hash,"effective_digest":manifest.preview.effective_digest,
                 "selected_count":manifest.preview.selected_count,"included_count":manifest.preview.included_count,
-                "omitted_count":manifest.preview.omitted_count,"availability":"Frozen and available in context","delivery":"unverified"}))
+                "omitted_count":manifest.preview.omitted_count,
+                "availability":if decision::marked(&manifest) { "Frozen. Check decision status before use." } else { "Frozen and available in context" },
+                "delivery":"unverified"}))
         }).collect::<serde_json::Result<Vec<_>>>()?;
     let draft: bool = connection.query_row(
         "SELECT lifecycle IN ('backlog','ready') FROM tasks WHERE id=?1",

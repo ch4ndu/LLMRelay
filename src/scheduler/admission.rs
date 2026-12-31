@@ -720,23 +720,11 @@ fn evaluate_ready_task(
             Vec::new(),
         ));
     }
-    if let Err(error) = crate::knowledge::task_knowledge_confirmation_in(connection, &task.task_id)
-    {
-        return Ok(blocked_scheduler_evaluation(
-            &task,
-            "scheduler.knowledge_hold",
-            DecisionEvidenceState::Stale,
-            DecisionOwner::Human,
-            serde_json::json!({"remedy":"preview_and_confirm_task_knowledge"}),
-            Some(format!(
-                "Review the task's selected knowledge and confirm a current preview: {error}"
-            )),
-            prerequisites,
-            SchedulerMutation::NeedsInput,
-            None,
-            Vec::new(),
-        ));
-    }
+    let knowledge =
+        match crate::knowledge::task_knowledge_for_admission_in(connection, &task.task_id) {
+            Ok(knowledge) => knowledge,
+            Err(error) => return Ok(knowledge_hold(&task, prerequisites, error)),
+        };
     if task.controls_enabled {
         let controls = run_controls::load(connection, &task.project_id)?;
         if let Some((reason, owner)) = run_controls::hold(&controls, task.automatic_start()) {
@@ -1021,6 +1009,13 @@ fn evaluate_ready_task(
                     Vec::new(),
                 ))
             }
+        }
+    }
+    if let Some((_, preview)) = knowledge {
+        if let Err(error) =
+            crate::knowledge::require_decision_admission(&preview, &task.base_revision)
+        {
+            return Ok(knowledge_hold(&task, prerequisites, error));
         }
     }
     if let (Some(_), Some(request)) = (runtime, &task.start) {
@@ -1523,6 +1518,27 @@ fn evaluate_single_agent_ready_task(
         mutation: SchedulerMutation::None,
         eligible,
     })
+}
+
+fn knowledge_hold(
+    task: &ReadyTask,
+    prerequisites: Vec<DecisionPrerequisite>,
+    error: anyhow::Error,
+) -> SchedulerEvaluation {
+    blocked_scheduler_evaluation(
+        task,
+        "scheduler.knowledge_hold",
+        DecisionEvidenceState::Stale,
+        DecisionOwner::Human,
+        serde_json::json!({"remedy":"preview_and_confirm_task_knowledge"}),
+        Some(format!(
+            "Review the task's selected knowledge and confirm a current preview: {error}"
+        )),
+        prerequisites,
+        SchedulerMutation::NeedsInput,
+        None,
+        Vec::new(),
+    )
 }
 
 fn blocked_scheduler_evaluation(

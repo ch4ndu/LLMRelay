@@ -1425,6 +1425,18 @@ enum KnowledgeRead {
     Manifest {
         manifest_id: String,
     },
+    DecisionStatus {
+        task_id: String,
+        attempt_id: String,
+        manifest_id: String,
+    },
+    DecisionReceipts {
+        task_id: String,
+        attempt_id: String,
+        manifest_id: String,
+        after: Option<String>,
+        limit: usize,
+    },
 }
 
 #[derive(Deserialize)]
@@ -1434,6 +1446,8 @@ enum KnowledgeCommand {
         request: crate::domain::KnowledgeMutationRequest,
     },
     Revalidate {
+        #[serde(default)]
+        decision: crate::domain::DecisionUse,
         project_id: String,
         operation_id: String,
         entry_id: String,
@@ -4127,6 +4141,7 @@ updated: 2026-01-01T00:00:00Z
                 .knowledge_freshness("project", &entry.id, &revision)
                 .unwrap();
             selection.push(KnowledgeSelection {
+                decision: crate::domain::DecisionUse::Ordinary,
                 entry_id: entry.id,
                 revision_id: revision,
                 expected_entry_version: entry.version,

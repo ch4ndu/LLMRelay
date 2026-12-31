@@ -98,6 +98,7 @@ private struct AutomationWorkspace: View {
     let scope: AutomationScope
     @State private var section = AutomationSection.notes
     @State private var note: ProjectNoteEdit?
+    @State private var taskEdit: TaskNoteEdit?
     @State private var editing: J?
     @State private var destination: AutomationSection?
     @State private var scheduleRecipe = ""
@@ -110,8 +111,8 @@ private struct AutomationWorkspace: View {
 
     private func leaveEditor(for next: AutomationSection) {
         // The shared discard prompt covers every tracked edit. Closing a record
-        // inside Automation must leave the project note open.
-        if editing != nil && note?.dirty == true {
+        // inside Automation must leave the project note and task notes open.
+        if editing != nil && (note?.dirty == true || taskEdit != nil) {
             destination = next
             return
         }
@@ -140,6 +141,9 @@ private struct AutomationWorkspace: View {
             if section != .notes, note?.dirty == true {
                 StudioBadge("Unsaved edits in Project notes", .pending).padding(.horizontal, studio.inset)
             }
+            if section != .task, taskEdit != nil {
+                StudioBadge("Unsaved edits in Task notes", .pending).padding(.horizontal, studio.inset)
+            }
             if editing == nil, let draft = scope.model.recipeSetupReturn[scope.project.id] {
                 HStack {
                     Text("Your unsaved template stays here until you quit Argus Prime.")
@@ -157,7 +161,7 @@ private struct AutomationWorkspace: View {
                         Label("Choose a task", systemImage: "checklist").font(.headline)
                         Text("Use the Task menu above to review saved notes or attach an approved version to a draft or rework.")
                     } else {
-                        TaskNotes(scope: scope).id([scope.task.id, scope.task["version"].digits,
+                        TaskNotes(scope: scope, edit: $taskEdit).id([scope.task.id, scope.task["version"].digits,
                                                    scope.task["knowledge"]["preparation"]["version"].digits])
                     }
                 }.padding(.horizontal, studio.inset).padding(.bottom, studio.gap)
@@ -186,7 +190,9 @@ private struct AutomationWorkspace: View {
         .onChange(of: scope.model.requestedAutomationSection) { _ in showRequestedSection() }
         .onChange(of: section) { if scope.current { scope.model.ticketFilters.automation = $0 } }
         .onChange(of: scope.model.lessonDraft?.id) { _ in showLessonDraft() }
+        .onChange(of: scope.task.id) { _ in taskEdit = nil }
         .protectEdits(scope.model, name: "project note", when: note?.dirty == true)
+        .protectEdits(scope.model, name: "task notes", when: taskEdit != nil)
         .alert("Discard edits in \(section.rawValue)?", isPresented: Binding(
             get: { destination != nil }, set: { if !$0 { destination = nil } }
         ), presenting: destination) { next in
@@ -197,7 +203,7 @@ private struct AutomationWorkspace: View {
                 section = next
             }
         } message: { _ in
-            Text("Only this editor will close. Your note will stay open in Project notes.")
+            Text("Only this editor will close. Your unsaved edits in Project notes and Task notes will stay open.")
         }
     }
 
@@ -642,7 +648,7 @@ private struct NoteDetail: View {
     let refresh: Int
     enum Mode {
         case manage(open: (J, J) -> Void, edit: (J) -> Void)
-        case choose((J) -> Void)
+        case choose(allowsDecisions: Bool, select: (J) -> Void)
     }
     let mode: Mode
     @State private var reload = 0
@@ -676,10 +682,19 @@ private struct NoteDetail: View {
                 }
                 sources(revision, observation: observation)
                 switch mode {
-                case .choose(let select):
+                case .choose(let allowsDecisions, let select):
                     if entry["archived_at"].isNull && entry["approved_revision_id"] == revisionID {
                         NoteChoice(entry: entry, observation: observation, select: select)
                             .id([entryID.text, revisionID.text, entry["version"].digits, observation["fingerprint"].text])
+                        if allowsDecisions && revision["sources"].items.contains(where: { $0["selector"]["kind"] != "user_assertion" }) {
+                            Text(needsDecisionCheck(revision, observation: observation)
+                                 ? "To use this note as a decision, recheck its sources first. Then select this version again."
+                                 : "Recheck these sources if they changed since the last check. Then select this version again.")
+                                .font(.callout)
+                            Button("Recheck sources for decision…") {
+                                recheck(detail, forDecision: true) { reload += 1 }
+                            }.desktopAction(.secondary).disabled(scope.model.pending != nil)
+                        }
                     } else {
                         Text("This version is no longer available. Choose the approved version again.")
                     }
@@ -761,6 +776,9 @@ private struct NoteDetail: View {
                     if fact["observed_content_hash"].digest {
                         noteText(fact["observed_content_hash"].text).font(.caption.monospaced())
                     }
+                    if fact["committed_file_v1"]["commit"].commitID {
+                        noteText("Checked for decision use at commit \(fact["committed_file_v1"]["commit"].text)").font(.caption)
+                    }
                 }
             }
         }
@@ -788,16 +806,36 @@ private struct NoteDetail: View {
         }
     }
 
+    private func needsDecisionCheck(_ revision: J, observation: J) -> Bool {
+        let files = revision["sources"].items.filter { $0["selector"]["kind"] == "repository" }.count
+        let checked = observation["sources"].items.filter { $0["committed_file_v1"]["commit"].commitID }.count
+        return observation["state"].warns || checked < files
+    }
+
+    private func reviewTarget(_ detail: J) -> String {
+        let entry = detail["entry"]
+        return "\(detail["revision"]["title"].text)\nEntry \(entry.id) · version \(entry["version"].digits)\nRevision \(revisionID.text)"
+    }
+
+    private func recheck(_ detail: J, forDecision: Bool, checked: @escaping () -> Void) {
+        let fingerprint = detail["observation"]["fingerprint"]
+        var request: J = ["kind": "revalidate", "project_id": scope.project["id"], "operation_id": .string(UUID().uuidString),
+            "entry_id": entryID, "revision_id": revisionID, "expected_version": detail["entry"]["version"],
+            "expected_observation": fingerprint]
+        if forDecision { request["decision"] = "v1" }
+        let title = forDecision ? "Recheck sources for decision" : "Recheck sources"
+        let effect = "Check the original sources again. The note and approval stay the same."
+            + (forDecision ? " Committed files are checked at the project’s current commit. This doesn’t attach the note." : "")
+        scope.submit(request, title, "\(effect)\n\(reviewTarget(detail))\nObservation \(fingerprint.text)",
+                     path: "/api/knowledge/command") { _ in checked() }
+    }
+
     @ViewBuilder private func maintenance(_ detail: J, open: @escaping (J, J) -> Void) -> some View {
         let entry = detail["entry"], observation = detail["observation"], revision = detail["revision"]
-        let target = "\(revision["title"].text)\nEntry \(entry.id) · version \(entry["version"].digits)\nRevision \(revisionID.text)"
+        let target = reviewTarget(detail)
         HStack {
             Button("Recheck sources…") {
-                let request: J = ["kind": "revalidate", "project_id": scope.project["id"], "operation_id": .string(UUID().uuidString),
-                    "entry_id": entryID, "revision_id": revisionID, "expected_version": entry["version"],
-                    "expected_observation": observation["fingerprint"]]
-                scope.submit(request, "Recheck sources", "Check the original sources again. The note and approval stay the same.\n\(target)\nObservation \(observation["fingerprint"].text)",
-                             path: "/api/knowledge/command") { _ in open(entry, revisionID) }
+                recheck(detail, forDecision: false) { open(entry, revisionID) }
             }.desktopAction(.secondary)
             DesktopHelp("Source checks", "Checks apply to this version only. If the sources change, review the new result before selecting the note again.")
         }
@@ -1440,7 +1478,24 @@ private extension J {
     var validSelection: Bool {
         self["entry_id"].identifier && self["revision_id"].identifier && (self["expected_entry_version"].number ?? 0) > 0
             && self["observation_fingerprint"].digest && (self["acknowledged_warning"] == true || self["acknowledged_warning"] == false)
+            && (fields["decision"] == nil || usesDecision)
     }
+
+    var usesDecision: Bool { self["decision"] == "v1" }
+    var commitID: Bool { [40, 64].contains(text.utf8.count) && text.allSatisfy(\.isHexDigit) }
+
+    // The service rejects a null marker, so an ordinary selection must omit the field.
+    func usedAsDecision(_ use: Bool) -> J {
+        var values = fields
+        if use { values["decision"] = "v1" } else { values.removeValue(forKey: "decision") }
+        return .object(values)
+    }
+}
+
+private struct TaskNoteEdit {
+    let scope: J
+    let saved: [J]
+    let selection: [J]
 }
 
 private struct KnowledgeTarget {
@@ -1451,6 +1506,10 @@ private struct KnowledgeTarget {
 
     var preparation: J { task["knowledge"]["preparation"] }
     var draft: Bool { continuation.isNull }
+    var editScope: J { [task["id"], consumer["parent_attempt_id"], continuation] }
+    var allowsDecisions: Bool {
+        (task["workflow"].isNull || task["workflow"]["family"] == "trip") && task["recipe_provenance"]["schedule_id"].isNull
+    }
     var consumer: J {
         ["kind": "task", "task_id": task["id"], "parent_attempt_id": draft ? .null : task["active_attempt"]["id"],
          "continuation": continuation, "parent_binding_id": result]
@@ -1488,6 +1547,7 @@ private struct KnowledgeTarget {
 private struct TaskNotes: View {
     @Environment(\.studio) private var studio
     let scope: AutomationScope
+    @Binding var edit: TaskNoteEdit?
     @State private var reportID = ""
 
     private var task: J { scope.task }
@@ -1537,11 +1597,45 @@ private struct TaskNotes: View {
         return review
     }
 
+    private var editScope: J? {
+        guard !retired, !task.mainCheckout || attempt.isNull, !task["archived"].flag, notes["preview_user_text"].digest else { return nil }
+        if let target { return target.editScope }
+        guard terminalReview != nil else { return nil }
+        return KnowledgeTarget(task: task, continuation: "terminal_replan", result: .null, review: .null).editScope
+    }
+
+    private var stranded: TaskNoteEdit? {
+        guard let edit, edit.scope != editScope else { return nil }
+        return edit
+    }
+
+    @ViewBuilder private func hold(_ reason: J) -> some View {
+        if !reason.isNull {
+            Label { noteText(reason.text) } icon: { Image(systemName: "exclamationmark.triangle") }
+                .foregroundColor(studio.colors.warning)
+            if editScope != nil {
+                Text("Review the affected note, recheck its sources and select it again. Then preview the attachment and save it. An expired decision needs a new approved draft. You can also turn off Use as decision or remove the note, then preview and save.")
+            }
+        }
+    }
+
     var body: some View {
         Text("Notes for \(task["title"].text)").font(studio.title).accessibilityAddTraits(.isHeader)
         Text(verbatim: task.prioritySummary).font(studio.secondary).foregroundColor(studio.muted)
-        if !notes["admission_hold"].isNull { noteText(notes["admission_hold"].text) }
-        if !preparation["hold_reason"].isNull { noteText(preparation["hold_reason"].text) }
+        hold(notes["admission_hold"])
+        hold(preparation["hold_reason"])
+        if let stranded {
+            GroupBox {
+                VStack(alignment: .leading, spacing: 6) {
+                    StudioBadge("Unsaved task notes", .pending)
+                    Text("The task or run changed before you saved these notes. Check the saved notes below. Discard these edits before choosing notes again.")
+                    ForEach(stranded.selection.indices, id: \.self) { index in
+                        noteText(selectionLabel(stranded.selection[index]))
+                    }
+                    Button("Discard edits") { edit = nil }.desktopAction(.destructive)
+                }
+            }
+        }
         if retired {
             Text("This older workflow or automatic run can’t take new notes. You can still review saved notes and task history.")
         } else if task.mainCheckout && !attempt.isNull {
@@ -1550,7 +1644,7 @@ private struct TaskNotes: View {
             Text(task["archived"].flag ? "Archived tasks can’t take new notes. Review the saved versions below."
                  : "A note preview is unavailable. Open the task and check its current status.")
         } else if let target {
-            TaskSelection(scope: scope, target: target)
+            TaskSelection(scope: scope, target: target, edit: $edit).disabled(stranded != nil)
         } else if let review = terminalReview {
             terminal(review)
         } else {
@@ -1588,7 +1682,7 @@ private struct TaskNotes: View {
             if let record = records.first(where: { $0.id == reportID }) {
                 noteText(record["summary"].text)
                 let target = KnowledgeTarget(task: task, continuation: "terminal_replan", result: record["id"], review: review["id"])
-                TaskSelection(scope: scope, target: target).id([review.id, reportID])
+                TaskSelection(scope: scope, target: target, edit: $edit).id([review.id, reportID]).disabled(stranded != nil)
             } else if records.isEmpty {
                 Text("No matching report is available. Refresh and choose Review decisions.")
             }
@@ -1597,8 +1691,9 @@ private struct TaskNotes: View {
 }
 
 private func selectionLabel(_ item: J) -> String {
-    "Entry \(item["entry_id"].text) · version \(item["expected_entry_version"].digits) · revision \(item["revision_id"].text)"
-        + (item["acknowledged_warning"].flag ? " · warning acknowledged" : "")
+    let use = item.fields["decision"] == nil ? "" : (item.usesDecision ? " · used as decision" : " · unsupported decision version")
+    return "Entry \(item["entry_id"].text) · version \(item["expected_entry_version"].digits) · revision \(item["revision_id"].text)"
+        + (item["acknowledged_warning"].flag ? " · warning acknowledged" : "") + use
 }
 
 @MainActor
@@ -1606,17 +1701,25 @@ private struct TaskSelection: View {
     @Environment(\.studio) private var studio
     let scope: AutomationScope
     let target: KnowledgeTarget
-    @State private var selection: [J]
+    @Binding var edit: TaskNoteEdit?
     @State private var reviewing: J = .null
     @State private var submitted: J = .null
     @State private var generation = 0
 
-    init(scope: AutomationScope, target: KnowledgeTarget) {
-        self.scope = scope
-        self.target = target
+    private var saved: [J] {
         let next = target.preparation["confirmation"]["request"]["selection"]
-        let saved = scope.task["knowledge"]["selection"]["request"]["selection"]
-        _selection = State(initialValue: next.isNull ? saved.items : next.items)
+        return next.isNull ? scope.task["knowledge"]["selection"]["request"]["selection"].items : next.items
+    }
+    private var currentEdit: TaskNoteEdit? {
+        guard let edit, edit.scope == target.editScope else { return nil }
+        return edit
+    }
+    private var selection: [J] { currentEdit?.selection ?? saved }
+    private var decisionsBlocked: Bool { !target.allowsDecisions && selection.contains(where: \.usesDecision) }
+
+    private func change(_ next: [J]) {
+        submitted = .null
+        edit = next == saved ? nil : TaskNoteEdit(scope: target.editScope, saved: currentEdit?.saved ?? saved, selection: next)
     }
 
     private var previewKey: J {
@@ -1625,13 +1728,24 @@ private struct TaskSelection: View {
     }
 
     private var canPreview: Bool {
-        selection.count <= 16 && selection.allSatisfy(\.validSelection)
+        selection.count <= 16 && selection.allSatisfy(\.validSelection) && !decisionsBlocked
             && Set(selection.map { $0["entry_id"].text }).count == selection.count
             && fitsKnowledgeRequest(target.request(selection))
     }
 
     var body: some View {
-        noteText(target.summary)
+        noteText(target.summary).onAppear {
+            if let currentEdit, currentEdit.selection == saved { edit = nil }
+        }
+        if let currentEdit {
+            HStack {
+                StudioBadge("Unsaved task notes", .pending)
+                Button("Discard edits") { submitted = .null; edit = nil }.desktopAction(.destructive)
+            }
+            if currentEdit.saved != saved {
+                Text("The saved notes changed while you were editing. Compare them under Saved task notes before you save.")
+            }
+        }
         Text("Choose approved notes in order. Review and reselect any version whose source changed. Preview an empty selection to remove all notes.")
         Text("Notes and references must fit in 8 KiB. Preview the selection to see what fits.")
             .font(.callout).foregroundColor(studio.muted)
@@ -1643,27 +1757,39 @@ private struct TaskSelection: View {
         } else {
             Button("Back to approved notes") { reviewing = .null }.desktopAction(.navigation)
             NoteDetail(scope: scope, entryID: reviewing["entry"], revisionID: reviewing["revision"], refresh: 0,
-                       mode: .choose(choose))
+                       mode: .choose(allowsDecisions: target.allowsDecisions, select: choose))
         }
         Divider()
         Text("Selected notes · \(selection.count) of 16").font(.headline)
-        if selection.isEmpty { Text("No notes selected. Review an approved note to include it.").foregroundColor(studio.muted) }
+        if selection.isEmpty {
+            Text("No notes selected. Review an approved note to include it.").foregroundColor(studio.muted)
+        } else if target.allowsDecisions {
+            Text("Notes are ordinary references unless you turn on Use as decision. A decision is advice for the Manager, Explorer, Plan Reviewer and Implementer. It expires seven days after approval and grants no access.")
+                .font(.callout)
+        } else {
+            Text("Only TRIP tasks created outside a schedule can use decisions. You can attach these as ordinary notes.").font(.callout)
+        }
         ForEach(selection.indices, id: \.self) { index in
             let item = selection[index]
-            noteText(selectionLabel(item))
+            noteText("\(index + 1). \(selectionLabel(item))")
+            decisionUse(item, index: index)
             HStack {
                 Button("Review version") {
                     submitted = .null
                     reviewing = ["entry": item["entry_id"], "revision": item["revision_id"]]
                 }.accessibilityLabel("Review selected note \(index + 1)")
                 if index > 0 {
-                    Button("Move earlier") { submitted = .null; selection.swapAt(index, index - 1) }
-                        .accessibilityLabel("Move note \(index + 1) earlier")
+                    Button("Move earlier") {
+                        var next = selection
+                        next.swapAt(index, index - 1)
+                        change(next)
+                    }.accessibilityLabel("Move note \(index + 1) earlier")
                 }
                 Button("Remove") {
-                    submitted = .null
                     if reviewing["entry"] == item["entry_id"] { reviewing = .null }
-                    selection.remove(at: index)
+                    var next = selection
+                    next.remove(at: index)
+                    change(next)
                 }
                 .accessibilityLabel("Remove note \(index + 1)")
             }.desktopAction(.secondary)
@@ -1671,16 +1797,24 @@ private struct TaskSelection: View {
         if reviewing.isNull {
             HStack {
                 if !selection.isEmpty {
-                    Button("Clear selection") { submitted = .null; selection = [] }
+                    Button("Clear selection") { change([]) }
                 }
                 Button("Preview attachment") { generation += 1; submitted = previewKey }
                     .desktopAction(.primary).disabled(!canPreview)
             }
-            if !canPreview {
+            if decisionsBlocked {
+                Text("This task can’t use decisions. Turn off Use as decision before previewing.")
+            } else if !canPreview {
                 Text("Remove invalid revisions or shorten the selection. Preview requests allow 32 KiB.")
             } else if submitted == previewKey {
-                TaskPreview(scope: scope, target: target, request: target.request(selection)) {
+                let sent = selection
+                if sent.contains(where: \.usesDecision) {
+                    Text("If the service refuses a decision, choose Review version, recheck its sources for decision use and select it again. An expired decision needs a new approved draft. If the task started from a different commit, turn off Use as decision or remove the note.")
+                        .font(.callout)
+                }
+                TaskPreview(scope: scope, target: target, request: target.request(sent)) {
                     submitted = .null
+                    if edit?.selection == sent { edit = nil }
                 }.id(generation)
             } else if !submitted.isNull {
                 Text("The task or workspace changed. Preview the attachment again.")
@@ -1688,23 +1822,145 @@ private struct TaskSelection: View {
         }
     }
 
+    @ViewBuilder private func decisionUse(_ item: J, index: Int) -> some View {
+        if item.fields["decision"] != nil && !item.usesDecision {
+            Text("This app doesn’t support the saved decision version. Use it as an ordinary note or remove it.")
+            Button("Use as ordinary note") { useAsDecision(false, item: item, index: index) }.desktopAction(.secondary)
+        } else {
+            Toggle("Use as decision", isOn: Binding(get: { item.usesDecision }, set: { useAsDecision($0, item: item, index: index) }))
+                .disabled(!target.allowsDecisions && !item.usesDecision)
+                .accessibilityLabel("Use selected note \(index + 1) as a decision")
+        }
+    }
+
+    private func useAsDecision(_ use: Bool, item: J, index: Int) {
+        var next = selection
+        guard next.indices.contains(index), next[index] == item, !use || target.allowsDecisions else { return }
+        next[index] = item.usedAsDecision(use)
+        change(next)
+    }
+
     private func choose(_ item: J) {
         guard item.validSelection, item["entry_id"] == reviewing["entry"], item["revision_id"] == reviewing["revision"]
         else { scope.model.showError(DesktopError.stale.localizedDescription); return }
-        if let index = selection.firstIndex(where: { $0["entry_id"] == item["entry_id"] }) {
-            selection[index] = item
-        } else if selection.count < 16 {
-            selection.append(item)
+        var next = selection
+        if let index = next.firstIndex(where: { $0["entry_id"] == item["entry_id"] }) {
+            next[index] = item
+        } else if next.count < 16 {
+            next.append(item)
         } else {
             scope.model.showError("Remove a note first. A task can have up to 16 selected notes.")
             return
         }
         reviewing = .null
-        submitted = .null
+        change(next)
     }
 }
 
-private func checkedAttachment(_ preview: J, selection: J) throws -> J {
+private let decisionRecipients: J = ["manager", "explorer", "plan_reviewer", "implementer"]
+
+private func validDecision(_ item: J, project: J?) -> Bool {
+    let facts = item["decision"], sources = facts["sources"].items
+    guard item["selection"].usesDecision else { return facts.isNull }
+    guard let project, facts["project_id"] == project, !item["freshness"].warns,
+          facts["approval_event_id"].identifier, facts["author"].identifier, facts["author_hash"].digest,
+          facts["approved_at"].identifier, facts["expires_at"].identifier,
+          facts["recipients"] == decisionRecipients, (1...16).contains(sources.count) else { return false }
+    guard sources.allSatisfy({
+        ["lesson", "historical", "finding", "repository", "user_assertion"].contains($0["kind"].text)
+            && $0["identity_hash"].digest && $0["content_hash"].digest
+    }) else { return false }
+    let commit = facts["verified_commit"], review = facts["review_binding_id"]
+    let citesFile = sources.contains { $0["kind"] == "repository" }
+    guard citesFile ? commit.commitID : commit.isNull, review.isNull || review.identifier else { return false }
+    return KnowledgeApprovalWindow(facts) != nil
+}
+
+// Date rounds below a microsecond, so approval times keep whole nanoseconds.
+struct KnowledgeApprovalInstant: Comparable {
+    let seconds, nanoseconds: Int64
+
+    init(_ date: Date) {
+        let time = date.timeIntervalSince1970, whole = time.rounded(.down)
+        seconds = Int64(whole)
+        nanoseconds = Int64((time - whole) * 1_000_000_000)
+    }
+
+    init?(_ value: J) {
+        let bytes = Array(value.text.utf8)
+        func number(_ range: Range<Int>) -> Int64? {
+            var result: Int64 = 0
+            for byte in bytes[range] {
+                guard (48...57).contains(byte) else { return nil }
+                result = result * 10 + Int64(byte - 48)
+            }
+            return result
+        }
+        guard (20...35).contains(bytes.count), bytes[4] == 45, bytes[7] == 45, bytes[10] == 84, bytes[13] == 58, bytes[16] == 58,
+              let year = number(0..<4), let month = number(5..<7), let day = number(8..<10),
+              let hour = number(11..<13), let minute = number(14..<16), let second = number(17..<19),
+              year > 0, (1...12).contains(month), hour < 24, minute < 60, second < 60 else { return nil }
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        let monthDays: Int64 = month == 2 ? (leap ? 29 : 28) : ([4, 6, 9, 11].contains(month) ? 30 : 31)
+        guard (1...monthDays).contains(day) else { return nil }
+
+        var zone = 19
+        var fraction: Int64 = 0
+        if bytes[19] == 46 {
+            zone = bytes[20...].firstIndex { !(48...57).contains($0) } ?? bytes.count
+            guard (21...29).contains(zone), let digits = number(20..<zone) else { return nil }
+            fraction = digits
+            for _ in zone..<29 { fraction *= 10 }
+        }
+        var offset: Int64 = 0
+        if bytes[zone...] != [90] {
+            guard bytes.count == zone + 6, bytes[zone] == 43 || bytes[zone] == 45, bytes[zone + 3] == 58,
+                  let hours = number(zone + 1..<zone + 3), let minutes = number(zone + 4..<zone + 6),
+                  hours < 24, minutes < 60 else { return nil }
+            offset = (hours * 60 + minutes) * (bytes[zone] == 45 ? -60 : 60)
+        }
+
+        // Counting years from March puts the leap day last.
+        let marchYear = month > 2 ? year : year - 1
+        let yearDay = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+        let days = marchYear * 365 + marchYear / 4 - marchYear / 100 + marchYear / 400 + yearDay - 719_468
+        seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offset
+        nanoseconds = fraction
+    }
+
+    static func < (left: Self, right: Self) -> Bool {
+        (left.seconds, left.nanoseconds) < (right.seconds, right.nanoseconds)
+    }
+}
+
+struct KnowledgeApprovalWindow {
+    enum State { case future, current, expired }
+    let approved, expires: KnowledgeApprovalInstant
+
+    init?(_ facts: J) {
+        guard let approved = KnowledgeApprovalInstant(facts["approved_at"]),
+              let expires = KnowledgeApprovalInstant(facts["expires_at"]),
+              expires.seconds - approved.seconds == 7 * 86_400, expires.nanoseconds == approved.nanoseconds else { return nil }
+        self.approved = approved
+        self.expires = expires
+    }
+
+    func state(at date: Date) -> State {
+        let now = KnowledgeApprovalInstant(date)
+        return now < approved ? .future : (now < expires ? .current : .expired)
+    }
+
+    static func allCurrent(in preview: J, at now: Date) -> Bool {
+        preview["items"].items.allSatisfy {
+            $0["decision"].isNull || KnowledgeApprovalWindow($0["decision"])?.state(at: now) == .current
+        }
+    }
+}
+
+private let approvalNotCurrent = "A decision’s approval isn’t current. Check the date and time on this Mac, then preview again. If the approval expired, approve a new draft and select it."
+
+// Only an explicit task selection supplies a project. Decisions anywhere else are invalid.
+private func checkedAttachment(_ preview: J, selection: J, project: J? = nil) throws -> J {
     let block = preview["block"], items = preview["items"].items
     guard block.stringValue, preview["block_hash"].text == desktopDigest(block.text),
           preview["fingerprint"].digest, preview["effective_digest"].digest, preview["requires_consumer_validation"] == true,
@@ -1716,6 +1972,7 @@ private func checkedAttachment(_ preview: J, selection: J) throws -> J {
                   && (!$0["freshness"].warns || $0["selection"]["acknowledged_warning"].flag)
                   && ($0["disposition"] == "included" || $0["disposition"] == "omitted_byte_limit")
           }) else { throw DesktopError.invalid }
+    guard items.allSatisfy({ validDecision($0, project: project) }) else { throw DesktopError.invalid }
     let included = items.filter { $0["disposition"] == "included" }
     guard preview["included_count"].number == Int64(included.count),
           preview["omitted_count"].number == Int64(items.count - included.count),
@@ -1730,8 +1987,50 @@ private func checkedAttachment(_ preview: J, selection: J) throws -> J {
               entry["title"].text.fits(256), entry["statement"].text.fits(8192), !entry["sources"].items.isEmpty,
               entry["sources"].items.allSatisfy({ $0["identity_hash"].digest && $0["content_hash"].digest }),
               try desktopDigest(findingText(entry)) == item["text_hash"].text else { throw DesktopError.invalid }
+        let facts = item["decision"]
+        if facts.isNull {
+            guard entry["decision"].isNull else { throw DesktopError.invalid }
+        } else {
+            let advisory: J = ["version": 1, "use": "advisory", "project_id": facts["project_id"], "approved_at": facts["approved_at"],
+                               "expires_at": facts["expires_at"], "checked_at": item["checked_at"]]
+            guard entry["decision"] == advisory, entry["sources"] == facts["sources"] else { throw DesktopError.invalid }
+        }
     }
     return parsed
+}
+
+private struct DecisionFacts: View {
+    let facts: J
+
+    private func label(_ state: KnowledgeApprovalWindow.State?) -> String {
+        switch state {
+        case .current: return "Decision"
+        case .expired: return "Decision · expired"
+        case .future: return "Decision · not valid yet"
+        case nil: return "Decision · invalid approval dates"
+        }
+    }
+
+    var body: some View {
+        let state = KnowledgeApprovalWindow(facts)?.state(at: Date())
+        let expired = state == .expired
+        VStack(alignment: .leading, spacing: 4) {
+            StudioBadge(label(state), state == .current ? .success : .pending)
+            noteText("Author · \(facts["author"].text)")
+            noteText("Approved \(facts["approved_at"].localTime) · \(expired ? "expired" : "expires") \(facts["expires_at"].localTime)")
+            noteText("Could receive it · \(facts["recipients"].items.map { $0.words.capitalized }.joined(separator: ", "))")
+            Text("This is advice. It grants no access. Code Reviewer and Final Verifier can’t receive it.").font(.callout)
+            StudioDisclosure("Decision evidence") {
+                noteText("Approval \(facts["approval_event_id"].text)\nAuthor fingerprint \(facts["author_hash"].text)")
+                if !facts["verified_commit"].isNull { noteText("Files checked at commit \(facts["verified_commit"].text)") }
+                if !facts["review_binding_id"].isNull { noteText("Review \(facts["review_binding_id"].text)") }
+                ForEach(facts["sources"].items.indices, id: \.self) { index in
+                    let source = facts["sources"].items[index]
+                    noteText("\(source["kind"].words) · \(source["identity_hash"].text)\nContent \(source["content_hash"].text)")
+                }
+            }.font(.caption)
+        }
+    }
 }
 
 private struct Attachment: View {
@@ -1754,9 +2053,10 @@ private struct Attachment: View {
                         } else {
                             StudioBadge("Left out because it didn’t fit", .pending)
                         }
-                        noteText(selectionLabel(item["selection"]))
+                        noteText("Position \(index + 1) · \(selectionLabel(item["selection"]))")
                         noteText("\(item["freshness"].words) · \(item["checked_at"].localTime)")
                         if !item["warning"].isNull { noteText(item["warning"].text) }
+                        if !item["decision"].isNull { DecisionFacts(facts: item["decision"]) }
                         if let entry {
                             noteText(entry["title"].text).font(.headline)
                             noteText(entry["statement"].text)
@@ -1783,7 +2083,13 @@ private struct TaskPreview: View {
     var body: some View {
         AutomationRead(scope: scope, key: request, load: {
             let preview = try await scope.model.read("/api/knowledge/preview", body: request)
-            let block = try checkedAttachment(preview, selection: request["selection"])
+            let block = try checkedAttachment(preview, selection: request["selection"], project: scope.project["id"])
+            guard preview["items"].items.allSatisfy({
+                $0["decision"].isNull || (target.allowsDecisions && $0["decision"]["review_binding_id"] == target.review)
+            }) else { throw DesktopError.invalid }
+            guard KnowledgeApprovalWindow.allCurrent(in: preview, at: Date()) else {
+                throw DesktopError.localCheckRefused(approvalNotCurrent, terminal: false)
+            }
             return ["preview": preview, "block": block]
         }) { result in
             let preview = result["preview"]
@@ -1792,7 +2098,9 @@ private struct TaskPreview: View {
             if !target.draft {
                 Text("Save for the next run to keep the current run. Starting a new run lets work continue once checks allow it.")
             }
-            Toggle("I reviewed the versions included and left out of this task.", isOn: $confirmed)
+            Toggle(preview["items"].items.contains { !$0["decision"].isNull }
+                   ? "I reviewed the versions included and left out, their order and who could receive each decision."
+                   : "I reviewed the versions included and left out of this task.", isOn: $confirmed)
             HStack {
                 Button(target.draft ? "Save task notes…" : "Save notes for next run…") {
                     save(preview, proceed: false)
@@ -1810,13 +2118,24 @@ private struct TaskPreview: View {
             scope.model.showError(DesktopError.stale.localizedDescription)
             return
         }
+        guard KnowledgeApprovalWindow.allCurrent(in: preview, at: Date()) else {
+            confirmed = false
+            scope.model.showError(approvalNotCurrent)
+            return
+        }
         let body = target.command(request: request, fingerprint: preview["fingerprint"], proceed: proceed)
         let title = target.draft ? "Save task notes" : (proceed ? "Save notes and start a new run" : "Save notes for next run")
         let effect = target.draft ? "Update the saved selection." : (proceed
             ? "Create a new run. The service can continue work once its checks allow it."
             : "Keep the current run. Save the notes for the next run only.")
-        let items = preview["items"].items.map { "\($0["disposition"].words) · \(selectionLabel($0["selection"]))" }
-        let detail = "\(effect)\n\(target.summary)\n\(items.isEmpty ? "Clear all notes" : items.joined(separator: "\n"))\nPreview \(preview["fingerprint"].text)"
+        let items = preview["items"].items.map { item -> String in
+            let expiry = item["decision"].isNull ? "" : " · expires \(item["decision"]["expires_at"].localTime)"
+            return "\(item["disposition"].words) · \(selectionLabel(item["selection"]))\(expiry)"
+        }
+        let cleared = "Clear all notes and decisions from future use. Earlier runs keep their saved records."
+        let detail = "\(effect)\n\(target.summary)\n\(items.isEmpty ? cleared : items.joined(separator: "\n"))\nPreview \(preview["fingerprint"].text)"
+        // A refused request needs a fresh review before another attempt.
+        confirmed = false
         scope.submit(body, title, detail) { response in
             if !target.draft {
                 let previous = target.preparation["version"].number ?? 0
@@ -1844,6 +2163,9 @@ private struct FrozenNotes: View {
             noteText("Attempt \(summary["binding"]["attempt_id"].text) · \(summary["availability"].text) · delivery \(summary["delivery"].words)")
             AutomationRead(scope: scope, key: summary, load: load) { value in
                 Attachment(preview: value["preview"], block: value["block"])
+                if value["preview"]["items"].items.contains(where: { !$0["decision"].isNull }) {
+                    DecisionHistory(scope: scope, summary: summary, items: value["preview"]["items"].items)
+                }
                 ForEach(value["sources"].items.indices, id: \.self) { index in
                     let item = value["sources"].items[index]
                     Text("Original sources for selection \(index + 1)").font(.headline)
@@ -1861,9 +2183,192 @@ private struct FrozenNotes: View {
               request["consumer"]["kind"] == "task", request["consumer"]["task_id"] == scope.task["id"],
               preview["block_hash"] == summary["block_hash"], preview["effective_digest"] == summary["effective_digest"],
               result["sources"].items.count == request["selection"].items.count else { throw DesktopError.stale }
-        let block = try checkedAttachment(preview, selection: request["selection"])
+        let block = try checkedAttachment(preview, selection: request["selection"], project: scope.project["id"])
+        for (item, saved) in zip(preview["items"].items, result["sources"].items) where !item["decision"].isNull {
+            let sources = saved.items.map { source -> J in
+                ["kind": source["selector"]["kind"], "identity_hash": source["identity_hash"], "content_hash": source["content_hash"]]
+            }
+            guard item["decision"]["sources"] == .array(sources) else { throw DesktopError.invalid }
+        }
         return ["preview": preview, "block": block, "sources": result["sources"]]
     }
+}
+
+private func deliverySummary(_ delivery: J) -> String {
+    switch delivery.text {
+    case "locally_flushed":
+        return "Written locally. The service finished this local write. This doesn’t show that an agent read or used it."
+    case "partial": return "Incomplete. A write is unconfirmed or more records exist. Check the delivery records."
+    case "unknown": return "Unknown. At least one page has no confirmed local write."
+    default: return "Unverified. No delivery record confirms this."
+    }
+}
+
+private func positionList(_ positions: [Int]) -> String {
+    positions.map { String($0 + 1) }.joined(separator: ", ")
+}
+
+@MainActor
+private struct DecisionHistory: View {
+    let scope: AutomationScope
+    let summary: J
+    let items: [J]
+    @State private var showingStatus = false
+    @State private var showingRecords = false
+    @State private var refresh = 0
+    @State private var cursors: [J] = []
+
+    private static let pageLimit = 32
+
+    private var decisions: [Int] { items.indices.filter { !items[$0]["decision"].isNull } }
+    private var included: [Int] { decisions.filter { items[$0]["disposition"] == "included" } }
+
+    private func request(_ kind: J) -> J {
+        ["kind": kind, "task_id": scope.task["id"], "attempt_id": summary["binding"]["attempt_id"], "manifest_id": summary["id"]]
+    }
+
+    private var recordsRequest: J {
+        var read = request("decision_receipts")
+        read["after"] = cursors.last ?? .null
+        read["limit"] = .int(Int64(Self.pageLimit))
+        return read
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Decisions saved for this run").font(.headline)
+            Text("The versions above are frozen for this run. Current status and delivery records are separate checks.")
+            HStack {
+                Button(showingStatus ? "Hide decision status" : "Check decision status") { showingStatus.toggle() }
+                Button(showingRecords ? "Hide delivery records" : "Show delivery records") {
+                    cursors = []
+                    showingRecords.toggle()
+                }
+                if showingStatus || showingRecords {
+                    Button("Refresh decision checks") { cursors = []; refresh += 1 }
+                }
+            }.desktopAction(.secondary)
+            if showingStatus {
+                AutomationRead(scope: scope, key: [request("decision_status"), .int(Int64(refresh))], load: loadStatus) { status($0) }
+            }
+            if showingRecords {
+                AutomationRead(scope: scope, key: [recordsRequest, .int(Int64(refresh))], load: loadRecords) { records($0) }
+            }
+        }
+    }
+
+    @ViewBuilder private func status(_ value: J) -> some View {
+        let rows = value["items"].items
+        ForEach(rows.indices, id: \.self) { index in
+            let row = rows[index]
+            GroupBox {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Decision at position \((row["position"].number ?? 0) + 1)").font(.headline)
+                    noteText("Revision \(row["revision_id"].text)")
+                    if row["disposition"] != "included" { Text("Left out of this run because it didn’t fit.") }
+                    if row["current"].flag {
+                        Text("Current status · Matches the approved version and its last source check.")
+                    } else {
+                        noteText("Current status · Can’t be used now. \(row["reason"].text)")
+                    }
+                    Text("Delivery · \(deliverySummary(row["delivery"]))")
+                }
+            }
+        }
+        if rows.contains(where: { !$0["current"].flag }) {
+            Text("This run keeps its original record. To use a decision again, review the approved note, recheck its sources for decision use and save it for the next run.")
+            Button("Open Project notes") { scope.model.openAutomation(.notes) }.desktopAction(.navigation)
+        }
+    }
+
+    @ViewBuilder private func records(_ page: J) -> some View {
+        let groups = page["items"].items
+        if groups.isEmpty {
+            Text("No delivery records on this page. This doesn’t show whether an agent received the decision.")
+        } else {
+            Text("This page · \(deliverySummary(page["delivery"]))")
+        }
+        if page["partial"].flag { Text("This page isn’t the complete delivery history.") }
+        ForEach(groups, id: \.recordID) { record($0) }
+        HStack {
+            if !cursors.isEmpty { Button("Previous records") { cursors = Array(cursors.dropLast()) } }
+            if !page["next"].isNull { Button("Next records") { cursors.append(page["next"]) } }
+        }.desktopAction(.navigation)
+    }
+
+    private func record(_ group: J) -> some View {
+        let positions = group["positions"].items.compactMap { $0.number.map { Int($0) } }
+        let omitted = included.filter { !positions.contains($0) }
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(group["role"].words.capitalized) · \(group["section"] == "direct" ? "direct context" : "task pages")").font(.headline)
+                noteText("Decisions at positions \(positionList(positions))")
+                if !omitted.isEmpty { noteText("Not in this delivery · positions \(positionList(omitted))") }
+                noteText("\(group["reserved"].digits) of \(group["total"].digits) pages reserved · \(group["confirmed"].digits) confirmed")
+                Text(deliverySummary(group["delivery"]))
+                noteText("Updated \(group["updated_at"].localTime)")
+                StudioDisclosure("Record details") {
+                    noteText("Agent session generation \(group["generation"].text)\nContext revision \(group["revision"].text)\nGroup \(group["group"].text)\nContent \(group["block_hash"].text)")
+                }.font(.caption)
+            }
+        }
+    }
+
+    private func loadStatus() async throws -> J {
+        let value = try await scope.knowledge(request("decision_status"))
+        let rows = value["items"].items
+        guard value["manifest_id"] == summary["id"], value["items"].list, rows.count == decisions.count,
+              value["partial"] == true || value["partial"] == false, value["delivery"].deliveryState,
+              zip(rows, decisions).allSatisfy({ matches($0, position: $1) }) else { throw DesktopError.invalid }
+        return value
+    }
+
+    private func matches(_ row: J, position: Int) -> Bool {
+        let item = items[position], selected = item["selection"], facts = item["decision"]
+        guard row["position"].number == Int64(position), row["entry_id"] == selected["entry_id"],
+              row["revision_id"] == selected["revision_id"], row["disposition"] == item["disposition"],
+              row["checked_at"] == item["checked_at"], row["approved_at"] == facts["approved_at"],
+              row["expires_at"] == facts["expires_at"], row["delivery"].deliveryState,
+              item["disposition"] == "included" || row["delivery"] == "unverified" else { return false }
+        return row["current"] == true ? row["reason"].isNull : row["current"] == false && !row["reason"].text.isEmpty
+    }
+
+    private func loadRecords() async throws -> J {
+        let request = recordsRequest
+        let page = try await scope.knowledge(request)
+        let groups = page["items"].items, next = page["next"]
+        guard page["items"].list, groups.count <= Self.pageLimit, page.fields["next"] != nil,
+              groups.allSatisfy({ validRecord($0) }) else { throw DesktopError.invalid }
+        var previous = request["after"].text
+        for group in groups {
+            guard previous < group["group"].text else { throw DesktopError.invalid }
+            previous = group["group"].text
+        }
+        let partial = !next.isNull || !request["after"].isNull || groups.contains { $0["delivery"] == "unknown" }
+        let delivery: J = partial ? "partial" : (groups.isEmpty ? "unverified" : "locally_flushed")
+        guard next.isNull || (groups.count == Self.pageLimit && next == groups.last?["group"]),
+              page["partial"] == .bool(partial), page["delivery"] == delivery else { throw DesktopError.invalid }
+        return page
+    }
+
+    private func validRecord(_ group: J) -> Bool {
+        let positions = group["positions"].items.compactMap { $0.number }
+        let allowed = Set(included.map { Int64($0) })
+        guard group["group"].digest, group["revision"].digest, group["block_hash"].digest, !group["generation"].text.isEmpty,
+              decisionRecipients.items.contains(group["role"]), !group["updated_at"].text.isEmpty,
+              !positions.isEmpty, positions.count == group["positions"].items.count,
+              positions.allSatisfy({ allowed.contains($0) }), zip(positions, positions.dropFirst()).allSatisfy({ $0 < $1 }),
+              let total = group["total"].number, (1...1024).contains(total),
+              let reserved = group["reserved"].number, (1...total).contains(reserved),
+              let confirmed = group["confirmed"].number, (0...reserved).contains(confirmed) else { return false }
+        guard group["section"] == "task" || (group["section"] == "direct" && total == 1) else { return false }
+        return group["delivery"] == (confirmed == total ? "locally_flushed" : "unknown")
+    }
+}
+
+private extension J {
+    var recordID: String { self["group"].text }
+    var deliveryState: Bool { ["unverified", "partial", "unknown", "locally_flushed"].contains(text) }
 }
 
 private enum RecipeRecord: String {

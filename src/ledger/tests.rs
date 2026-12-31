@@ -117,10 +117,10 @@ fn scoped_search_keeps_conflicts_hides_secrets_and_follows_corrections() -> Resu
     ))?;
     let payload = json!({"project_ledger":projection});
     assert_eq!(
-        role_search(&connection, "p", &payload, &cursor)?["entry"]["id"],
+        role_search(&connection, "p", "later", &payload, &cursor)?["entry"]["id"],
         item["id"]
     );
-    assert!(role_search(&connection, "p", &json!({}), &cursor).is_err());
+    assert!(role_search(&connection, "p", "later", &json!({}), &cursor).is_err());
     assert!(connection
         .execute("UPDATE project_ledger SET correction='tampered'", [])
         .is_err());
@@ -190,10 +190,22 @@ fn cited_assessment_and_latest_correction_survive_the_recent_window() -> Result<
         id.to_ascii_uppercase()
     ))?;
     let ledger = role_projection(&connection, "p", "later", "later", true)?;
-    let hit = role_search(&connection, "p", &json!({"project_ledger":ledger}), &cursor)?;
+    let hit = role_search(
+        &connection,
+        "p",
+        "later",
+        &json!({"project_ledger":ledger}),
+        &cursor,
+    )?;
     assert_eq!(hit["entry"]["id"], id);
     assert!(hit["next"].is_null());
-    let miss = role_search(&connection, "q", &json!({"project_ledger":other}), &cursor)?;
+    let miss = role_search(
+        &connection,
+        "q",
+        "later",
+        &json!({"project_ledger":other}),
+        &cursor,
+    )?;
     assert!(miss["entry"].is_null());
     Ok(())
 }
@@ -322,7 +334,7 @@ fn selected_lesson_is_private_and_correction_blocks_normalized_resubmission() ->
         true
     );
     let role = LedgerQuery {
-        role_read: true,
+        role_attempt: Some("t".into()),
         entry_id: Some(duplicate),
         ..query()
     };
@@ -471,7 +483,7 @@ fn reserve_without_revalidation(
     response: &LessonResponse,
     frame: &[u8],
     deadline: Instant,
-) -> Result<Option<LessonReceipt>> {
+) -> Result<Option<ResponseReceipt>> {
     let stamp = memory_stamp(&*store.lock()?, &response.selection.project_id)?;
     reserve_lesson_response(store, context, response, frame, deadline, stamp, |_| {
         Ok(false)
@@ -554,7 +566,9 @@ fn frozen_lesson_rechecks_bytes_and_correction_before_reservation() -> Result<()
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut response = LessonResponse {
         request_id: "request".into(),
-        projection_changes: store.lock()?.total_changes(),
+        projection_changes: read_version(&*store.lock()?)?,
+        decision_input: crate::knowledge::delivery::DecisionInput::Unmarked,
+        decision: None,
         projection_revision: "projection".into(),
         selection: recall.selection,
     };
@@ -615,7 +629,7 @@ fn frozen_lesson_rechecks_bytes_and_correction_before_reservation() -> Result<()
     )?;
     assert_eq!(count, 0);
     std::fs::write(root.join("server.rs"), b"ready")?;
-    response.projection_changes = store.lock()?.total_changes();
+    response.projection_changes = read_version(&*store.lock()?)?;
     let other_entry: String = store.lock()?.query_row(
         "SELECT id FROM project_ledger WHERE source_id='a' AND kind='assessment'",
         [],
@@ -638,7 +652,7 @@ fn frozen_lesson_rechecks_bytes_and_correction_before_reservation() -> Result<()
         response.selection
     );
     assert!(reserve(&response)?.is_none());
-    response.projection_changes = store.lock()?.total_changes();
+    response.projection_changes = read_version(&*store.lock()?)?;
     // Model a peer commit: the connection counter matches but the stamp predates the correction.
     assert!(reserve_lesson_response(
         &store,
@@ -721,7 +735,7 @@ fn frozen_lesson_rechecks_bytes_and_correction_before_reservation() -> Result<()
     }
     assert!(prepare_lessons(&store, "t", deadline).is_none());
     assert!(recall_lessons(&store, &context, deadline).is_none());
-    response.projection_changes = store.lock()?.total_changes();
+    response.projection_changes = read_version(&*store.lock()?)?;
     assert!(reserve(&response)?.is_none());
     std::fs::remove_dir_all(root)?;
     Ok(())
@@ -788,8 +802,10 @@ fn memory_receipt_and_withdrawal_preserve_only_human_history() -> Result<()> {
     assert_eq!(read_context()?["items"], json!([]));
     let response = LessonResponse {
         request_id: "response".into(),
+        decision_input: crate::knowledge::delivery::DecisionInput::Unmarked,
         projection_revision: "revision".into(),
-        projection_changes: store.lock()?.total_changes(),
+        projection_changes: read_version(&*store.lock()?)?,
+        decision: None,
         selection: recall.selection,
     };
     let frame = serde_json::to_vec(&recall.hints)?;
@@ -797,7 +813,7 @@ fn memory_receipt_and_withdrawal_preserve_only_human_history() -> Result<()> {
         reserve_without_revalidation(&store, &context, &response, &frame, lesson_deadline())?
             .context("reserve")?;
     assert!(read_context()?["items"][0]["served_at"].is_null());
-    confirm_lesson_response(&store, receipt)?;
+    confirm_response(&store, receipt)?;
     let history = read_context()?;
     let row = &history["items"][0];
     assert!(row["served_at"].is_string());
@@ -1065,8 +1081,10 @@ fn memory_comparison_counts_distinct_tasks_and_excludes_possible_echoes() -> Res
     assert_eq!(comparison["items"][0]["exposure"], "none");
     let response = LessonResponse {
         request_id: "possible-echo".into(),
+        decision_input: crate::knowledge::delivery::DecisionInput::Unmarked,
         projection_revision: "revision".into(),
-        projection_changes: store.lock()?.total_changes(),
+        projection_changes: read_version(&*store.lock()?)?,
+        decision: None,
         selection: recall.selection,
     };
     let frame = serde_json::to_vec(&recall.hints)?;
@@ -1078,7 +1096,7 @@ fn memory_comparison_counts_distinct_tasks_and_excludes_possible_echoes() -> Res
         let db = store.lock()?;
         assert_eq!(exposure(&db, &item)?, Exposure::Uncertain);
     }
-    confirm_lesson_response(&store, receipt)?;
+    confirm_response(&store, receipt)?;
     let db = store.lock()?;
     assert_eq!(exposure(&db, &item)?, Exposure::Confirmed);
     let mut repeat = db.prepare(

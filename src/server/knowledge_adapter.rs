@@ -121,6 +121,30 @@ pub(super) fn knowledge_read_bytes(
         KnowledgeRead::Manifest { manifest_id } => {
             serde_json::to_vec(&store.knowledge_manifest(project, &manifest_id)?)?
         }
+        KnowledgeRead::DecisionStatus {
+            task_id,
+            attempt_id,
+            manifest_id,
+        } => serde_json::to_vec(&store.knowledge_decision_status(
+            project,
+            &task_id,
+            &attempt_id,
+            &manifest_id,
+        )?)?,
+        KnowledgeRead::DecisionReceipts {
+            task_id,
+            attempt_id,
+            manifest_id,
+            after,
+            limit,
+        } => serde_json::to_vec(&store.knowledge_decision_receipts(
+            project,
+            &task_id,
+            &attempt_id,
+            &manifest_id,
+            after.as_deref(),
+            limit,
+        )?)?,
     })
 }
 
@@ -172,6 +196,7 @@ impl KnowledgeCommand {
                 .map_err(|error| (error.into(), true))
             }
             KnowledgeCommand::Revalidate {
+                decision,
                 project_id,
                 operation_id,
                 entry_id,
@@ -180,7 +205,7 @@ impl KnowledgeCommand {
                 expected_observation,
             } => {
                 let observation = store
-                    .knowledge_revalidate(
+                    .knowledge_revalidate_for_use(
                         &actor,
                         &project_id,
                         &operation_id,
@@ -188,6 +213,7 @@ impl KnowledgeCommand {
                         &revision_id,
                         expected_version,
                         &expected_observation,
+                        decision,
                     )
                     .map_err(|error| (error, false))?;
                 if observation.revision_id != revision_id {

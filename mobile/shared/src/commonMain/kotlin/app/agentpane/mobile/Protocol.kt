@@ -4,6 +4,9 @@ import kotlin.jvm.JvmInline
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 internal val requestJson = Json {
     classDiscriminator = "kind"
@@ -376,6 +379,29 @@ internal class Permission(
     }
 }
 
+internal enum class FrozenDecisionStatus { FROZEN, OMITTED }
+
+internal data class FrozenDecisions(val status: FrozenDecisionStatus, val count: Int, val frozenAt: Long) {
+    companion object {
+        // Optional history must never make the rest of the task unreadable.
+        fun read(element: JsonElement?): FrozenDecisions? {
+            val fields = element as? JsonObject ?: return null
+            fun integer(name: String) =
+                (fields[name] as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toLongOrNull()
+
+            val name = (fields["status"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val status = FrozenDecisionStatus.entries.find { it.name == name } ?: return null
+            val counts = when (status) {
+                FrozenDecisionStatus.FROZEN -> 1L..16L
+                FrozenDecisionStatus.OMITTED -> 0L..0L
+            }
+            val count = integer("count")?.takeIf { it in counts } ?: return null
+            val frozenAt = integer("frozenAt")?.takeIf { it >= 0 } ?: return null
+            return FrozenDecisions(status, count.toInt(), frozenAt)
+        }
+    }
+}
+
 @Serializable
 internal data class Detail(
     val summary: Task,
@@ -387,7 +413,11 @@ internal data class Detail(
     val questionText: String? = null,
     val watchRequired: Boolean = false,
     val recoveryRequired: Boolean = false,
+    @SerialName("frozenDecisions") private val frozenDecisionsJson: JsonElement? = null,
 ) {
+    val frozenDecisions: FrozenDecisions?
+        get() = if (summary.attempt == null) null else FrozenDecisions.read(frozenDecisionsJson)
+
     init {
         require(team.size <= 64 && guidance.size <= 50 && permissions.size <= 32)
         require(question == null || manager != null)

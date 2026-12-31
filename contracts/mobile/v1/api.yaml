@@ -57,7 +57,8 @@ reads:
   AccessReason: "WITHDRAWN | PERMISSION | CHANGED | REVIEW | CHECKS | HOLD | UNCONFIRMED"
   signed64: "integer from -9223372036854775808 through 9223372036854775807"
   Wait: "QUESTION | PERMISSION | WATCH | BLOCKED | UNKNOWN"
-  Detail: "{summary:Task, team:[Member], watchRequired?:boolean, recoveryRequired?:boolean, manager?:Recipient, question?:Id, questionText?:string, guidance:[Message], permissions:[Permission]}"
+  Detail: "{summary:Task, team:[Member], watchRequired?:boolean, recoveryRequired?:boolean, manager?:Recipient, question?:Id, questionText?:string, guidance:[Message], permissions:[Permission], frozenDecisions?:FrozenDecisions}"
+  FrozenDecisions: "{status:FROZEN | OMITTED, count:0..16, frozenAt:ms}"
   Member: "{role:string, provider:string, phase:string, updatedAt:ms}"
   Recipient: "{attempt:Id, generation:long, session:Id, taskVersion:long, binding?:64 lowercase hex digits}"
   Message: "{guidance:Id, revision:long, text:string, state:State, updatedAt:ms, editable:boolean, reason?:Reason}"
@@ -101,6 +102,14 @@ reads:
     it is the primary wait or another wait has precedence. Absence means
     false. It exposes no recovery content, adds no count and grants no action.
     Show the recovery instruction once.
+    frozenDecisions is a historical record of the project decisions selected
+    for the summary attempt. FROZEN has a positive count of included decisions.
+    OMITTED means none of the selected decisions were included and has count 0.
+    frozenAt is when the Mac saved the record. Absence means an older Mac, no
+    selected decisions or a record the Mac could not verify. Ignore the whole
+    object if a value is missing, malformed or unknown, or if the summary has
+    no attempt. Keep the rest of Detail. It never shows delivery, use by an
+    agent, current eligibility or readiness, and grants no action. Queue omits it.
     Queue uses CHECK_QUESTION for a question with Guidance. Treat any older
     Queue REPLY the same way. Only current Detail with a verified Manager
     and the exact actionable question may offer REPLY. An unavailable,

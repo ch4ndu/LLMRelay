@@ -5320,6 +5320,8 @@ pub enum KnowledgeFreshness {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KnowledgeSourceObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_file_v1: Option<KnowledgeFileProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lesson_available: Option<bool>,
     pub identity_hash: String,
     pub original_content_hash: String,
@@ -5327,6 +5329,13 @@ pub struct KnowledgeSourceObservation {
     pub checked_scope: Option<KnowledgeRepositoryScope>,
     pub state: KnowledgeFreshness,
     pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeFileProof {
+    pub commit: String,
+    pub mode: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -5341,9 +5350,38 @@ pub struct KnowledgeObservation {
     pub restore_operation_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub enum DecisionUse {
+    #[default]
+    #[serde(skip)]
+    Ordinary,
+    #[serde(rename = "v1")]
+    V1,
+}
+
+impl DecisionUse {
+    fn ordinary(&self) -> bool {
+        *self == Self::Ordinary
+    }
+}
+
+impl TryFrom<String> for DecisionUse {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "v1" => Ok(Self::V1),
+            _ => Err("Unsupported decision version"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KnowledgeSelection {
+    #[serde(default, skip_serializing_if = "DecisionUse::ordinary")]
+    pub decision: DecisionUse,
     pub entry_id: String,
     pub revision_id: String,
     pub expected_entry_version: i64,
@@ -5409,6 +5447,8 @@ pub enum KnowledgeDisposition {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KnowledgePreviewItem {
     pub selection: KnowledgeSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<KnowledgeDecisionEvidence>,
     pub content_hash: String,
     pub source_identity_hash: String,
     pub freshness: KnowledgeFreshness,
@@ -5416,6 +5456,56 @@ pub struct KnowledgePreviewItem {
     pub warning: Option<String>,
     pub disposition: KnowledgeDisposition,
     pub text_hash: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeDecisionEvidence {
+    pub project_id: String,
+    pub approval_event_id: String,
+    pub approved_at: String,
+    pub expires_at: String,
+    pub author: String,
+    pub author_hash: String,
+    pub recipients: Vec<String>,
+    pub sources: Vec<KnowledgeDecisionSource>,
+    pub review_binding_id: Option<String>,
+    pub verified_commit: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeDecisionSource {
+    pub kind: KnowledgeDecisionSourceKind,
+    pub identity_hash: String,
+    pub content_hash: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeDecisionSourceKind {
+    Lesson,
+    Historical,
+    Finding,
+    Repository,
+    UserAssertion,
+}
+
+impl From<&KnowledgeSource> for KnowledgeDecisionSource {
+    fn from(source: &KnowledgeSource) -> Self {
+        use KnowledgeDecisionSourceKind as Kind;
+        Self {
+            kind: match source.selector {
+                KnowledgeSourceSelector::Lesson { .. } => Kind::Lesson,
+                KnowledgeSourceSelector::Historical { .. } => Kind::Historical,
+                KnowledgeSourceSelector::Finding { .. } => Kind::Finding,
+                KnowledgeSourceSelector::Repository { .. } => Kind::Repository,
+                KnowledgeSourceSelector::UserAssertion => Kind::UserAssertion,
+            },
+            identity_hash: source.identity_hash.clone(),
+            content_hash: source.content_hash.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

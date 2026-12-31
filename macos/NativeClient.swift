@@ -1482,6 +1482,10 @@ struct NativeClient: Sendable {
                    let reason = planRefusal(body) {
                     throw DesktopError.chatRefused("Couldn’t read these inputs. \(reason)", terminal: false)
                 }
+                if status == 409, ["/api/knowledge/read", "/api/knowledge/preview"].contains(request.path),
+                   let reason = planRefusal(body) {
+                    throw DesktopError.chatRefused(reason, terminal: false)
+                }
                 throw DesktopError.refused(terminal: false)
             }
             if request.isRestartResume {

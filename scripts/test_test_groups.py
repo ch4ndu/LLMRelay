@@ -475,7 +475,15 @@ class CheckedInDefinitions(unittest.TestCase):
         definitions = groups.load_definitions(groups.DEFINITIONS)
         applicable = {system: sum(member.applies_to(system) for member in definitions.serial)
                       for system in groups.PLATFORMS}
-        self.assertEqual(applicable, {"Darwin": 19, "Linux": 6})
+        self.assertEqual(applicable, {"Darwin": 22, "Linux": 9})
+        decisions = [member for member in definitions.serial
+                     if member.test.name.startswith("task_cli::decision_tests::")]
+        self.assertCountEqual([member.test for member in decisions], [
+            groups.Test("lib", f"task_cli::decision_tests::{label}") for label in (
+                "lesson_direct_rebuilds_across_peer_commits_without_decision_writes",
+                "decision_socket_reserves_exact_mixed_frame_and_requires_all_task_pages",
+                "code_reviewer_hint_survives_peer_commits_but_not_changed_authority")])
+        self.assertTrue(all(member.applies_to(system) for member in decisions for system in groups.PLATFORMS))
         cleanup = [groups.Member(groups.Test("lib", f"delivery::tests::cleanup::{label}"), "Darwin") for label in (
             "discard", "automatic_cleanup", "archive_inspecting", "drain_inspecting", "drain_removing",
             "rework_removing", "legacy_settlement", "settling_delete", "settling_discard", "settling_held", "cleanup")]

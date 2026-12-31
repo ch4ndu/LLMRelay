@@ -188,6 +188,84 @@ class MobileStateTest {
     }
 
     @Test
+    fun frozenDecisionsStayHistoricalAndNeverHideTheTask() {
+        fun reply(metadata: String?): Reply<Detail> {
+            val field = if (metadata == null) "" else ",\"frozenDecisions\":$metadata"
+            val summary = """{"project":"garden","task":"water","title":"Water","phase":"ready","updatedAt":100,"slots":0,
+                "attempt":"a","group":"WAITING","priority":0,"owner":"MAC","next":"WAIT"}"""
+            return decodeMonitorReply<Detail>(
+                """{"version":1,"host":{"instance":"mac","boot":"boot"},"grant":"phone",
+                    "data":{"summary":$summary,"team":[],"guidance":[],"permissions":[]$field}}""",
+            )
+        }
+        fun read(metadata: String?) = checkNotNull(reply(metadata).data)
+
+        val plain = read(null)
+        assertNull(plain.frozenDecisions)
+        val success = reply("""{"status":"FROZEN","count":2,"frozenAt":60000,"later":"ignored"}""")
+        assertTrue(success.matchesScope(host, grant.grant))
+        assertFalse(success.matchesScope(host.copy(boot = "new"), grant.grant))
+        assertFalse(success.matchesScope(host, GrantId("other")))
+        assertFalse(success.matchesScope(host, null))
+        val recorded = checkNotNull(success.data)
+        assertEquals(FrozenDecisions(FrozenDecisionStatus.FROZEN, 2, 60_000), recorded.frozenDecisions)
+        assertEquals("2 decisions included · Saved 1 min ago", recorded.frozenDecisions?.historyLabel(120_000))
+        val omitted = read("""{"status":"OMITTED","count":0,"frozenAt":60000}""")
+        assertEquals(
+            "0 decisions included · Selected decisions omitted · Saved 1 min ago",
+            omitted.frozenDecisions?.historyLabel(120_000),
+        )
+        for (invalid in listOf(
+            "null", "[]", "\"FROZEN\"", "{}",
+            """{"status":"CURRENT","count":1,"frozenAt":1}""",
+            """{"status":null,"count":1,"frozenAt":1}""",
+            """{"status":"FROZEN","count":0,"frozenAt":1}""",
+            """{"status":"FROZEN","count":17,"frozenAt":1}""",
+            """{"status":"FROZEN","count":"1","frozenAt":1}""",
+            """{"status":"FROZEN","count":1.5,"frozenAt":1}""",
+            """{"status":"OMITTED","count":1,"frozenAt":1}""",
+            """{"status":"FROZEN","count":1}""",
+            """{"status":"FROZEN","count":1,"frozenAt":null}""",
+            """{"status":"FROZEN","count":1,"frozenAt":-1}""",
+        )) {
+            val shown = read(invalid)
+            assertNull(shown.frozenDecisions, invalid)
+            assertEquals(plain.summary, shown.summary)
+        }
+        assertNull(recorded.copy(summary = recorded.summary.copy(attempt = null)).frozenDecisions)
+
+        val features = setOf(Feature.MONITOR)
+        for (detail in listOf(plain, recorded, omitted)) {
+            assertEquals("Mac · Waiting", detail.summary.nextStep(features, detail))
+        }
+
+        val state = MobileState(object : MobilePlatform() {}.apply { setForeground(true) })
+        state.restore(PhoneState(Pairing(endpoint, host, grant)))
+        state.show(Screen.TEAM, selection.task)
+        fun view(detail: Detail) = snapshot.copy(detail = detail, features = features)
+        val late = state.beginRead()
+        state.acceptRead(state.beginRead(), view(plain))
+        state.acceptRead(late, view(recorded))
+        assertNull(state.snapshot?.detail?.frozenDecisions)
+        state.acceptRead(state.beginRead(), view(recorded))
+        assertEquals(2, state.taskSnapshot(Screen.TEAM, state.epoch)?.detail?.frozenDecisions?.count)
+        state.invalidate()
+        assertFalse(state.online)
+        assertNull(state.taskSnapshot(Screen.TEAM, state.epoch))
+
+        for (pair in listOf(
+            Pairing(endpoint, host.copy(boot = "new"), grant),
+            Pairing(endpoint, host, Grant(GrantId("other"), grant.credential, grant.features)),
+        )) {
+            val previous = state.beginRead()
+            state.restore(PhoneState(pair))
+            state.show(Screen.TEAM, selection.task)
+            state.acceptRead(previous, view(recorded))
+            assertNull(state.snapshot)
+        }
+    }
+
+    @Test
     fun needsYouWorksWithMonitorAloneAndRediscoversSupportAfterDisconnect() {
         val platform = object : MobilePlatform() {}.apply { setForeground(true) }
         val state = MobileState(platform)

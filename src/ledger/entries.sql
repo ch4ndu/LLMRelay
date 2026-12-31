@@ -35,7 +35,13 @@ LEFT JOIN knowledge_events ke ON l.kind='knowledge' AND ke.id=l.source_id AND ke
 LEFT JOIN knowledge_entries entry ON entry.id=ke.entry_id AND entry.project_id=l.project_id AND entry.archived_at IS NULL
 LEFT JOIN knowledge_revisions k ON k.entry_id=entry.id AND k.id=entry.approved_revision_id AND k.id=ke.revision_id
 WHERE l.project_id=:project AND l.sequence<:before
-  AND (:human OR withdrawn.entry_id IS NULL)
+  AND (:role_attempt IS NULL OR (withdrawn.entry_id IS NULL AND
+       (l.kind!='knowledge' OR (k.id IS NOT NULL AND NOT EXISTS(
+           SELECT 1 FROM knowledge_manifests m
+           JOIN knowledge_manifest_items i ON i.manifest_id=m.id
+           WHERE m.attempt_id=:role_attempt AND i.entry_id=ke.entry_id
+             AND json_type(m.manifest_json,'$.request.selection['||i.position||'].decision') IS NOT NULL
+       )))))
   AND (:task IS NULL OR l.task_id=:task)
   AND (:id IS NULL OR l.id=:id)
   AND (:kind IS NULL OR l.kind=:kind)

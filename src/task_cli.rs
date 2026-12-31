@@ -1,7 +1,9 @@
 use crate::diagnostics::baseline::Stage;
 use crate::domain::{ExecutionContext, HookEnvelope, RolePeerProvenance, RoleResultReport};
+use crate::knowledge::delivery::DecisionInput;
 use crate::operations::Application;
 use anyhow::{bail, Context, Result};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -631,6 +633,18 @@ async fn send_response(
     mut response: RoleResponse,
     mut attribution: Option<ContextDelivery>,
 ) -> Result<()> {
+    if let Some(bound) = attribution
+        .as_ref()
+        .and_then(|delivery| delivery.decision.as_ref())
+    {
+        anyhow::ensure!(
+            !response.ok
+                || (bound.request_id == connection_nonce
+                    && response.error.is_none()
+                    && crate::store::json_hash(&response.result)? == bound.result_hash),
+            STALE_CONTEXT
+        );
+    }
     let mut frame = match serde_json::to_vec(&response) {
         Ok(encoded) => encoded,
         Err(error) => {
@@ -648,6 +662,14 @@ async fn send_response(
     };
     // Hash the complete frame, including the delimiter consumed by read_line.
     frame.push(b'\n');
+    if attribution
+        .as_ref()
+        .is_some_and(|delivery| delivery.decision.is_some())
+        && frame.len() > RESPONSE_FRAME_BYTES
+    {
+        let (stale, _) = ContextDelivery::stale()?;
+        return write_admitted(app, writer, connection_nonce, waiting, &stale, None).await;
+    }
     let reservation = attribution.as_mut().and_then(|delivery| {
         let lesson = delivery.lesson.take()?;
         let page = if response.result["section"] == "lessons" {
@@ -655,9 +677,13 @@ async fn send_response(
         } else {
             None
         };
-        Some((delivery.context.clone(), delivery.stamp, lesson, page))
+        let snapshot = ContextDelivery {
+            page,
+            ..delivery.clone()
+        };
+        Some((snapshot, lesson))
     });
-    let receipt = if let Some((context, stamp, lesson, page)) = reservation.filter(|_| {
+    let mut receipt = if let Some((snapshot, lesson)) = reservation.filter(|_| {
         response.ok
             && (response.result["section"] == "lessons" || response.result.get("lessons").is_some())
     }) {
@@ -667,10 +693,14 @@ async fn send_response(
         );
         let deadline = crate::ledger::lesson_deadline();
         let application = app.clone();
+        let direct = response.result["section"] != "lessons";
+        let original = Arc::new(std::mem::take(&mut response.result));
+        let retained = Arc::clone(&original);
         let reserve = response_store(app, move |store| {
             if std::time::Instant::now() >= deadline {
                 return Ok((None, Some("expired")));
             }
+            let (context, stamp) = (snapshot.context.clone(), snapshot.stamp);
             {
                 let db = match store.connection.try_lock() {
                     Ok(db) => db,
@@ -693,22 +723,71 @@ async fn send_response(
                 stamp,
                 |current| {
                     revalidated = Some(false);
-                    let Some((operation @ RoleOperation::ContextPage { .. }, original)) = page
-                    else {
-                        return Ok(false);
+                    let decision = lesson.decision.as_ref().map(|frame| &frame.projection);
+                    let input = agreed_input(
+                        (snapshot.decision_input, snapshot.decision.as_deref()),
+                        (lesson.decision_input, lesson.decision.as_deref()),
+                    );
+                    let peer_only = match input {
+                        DecisionInput::Unknown => {
+                            revalidated = None;
+                            return Ok(false);
+                        }
+                        DecisionInput::Marked => false,
+                        DecisionInput::Unmarked | DecisionInput::Excluded => {
+                            let Ok(mut db) = store.connection.try_lock() else {
+                                revalidated = None;
+                                return Ok(false);
+                            };
+                            let (change, current) =
+                                snapshot.recheck_after_commit(&mut db, &retained)?;
+                            if !current || omits_lesson_after_local_write(direct, input, change) {
+                                return Ok(false);
+                            }
+                            change == CommitChange::Peer
+                        }
                     };
-                    let mut base = application.context_base(&context, &operation)?;
-                    if base != original || std::time::Instant::now() >= deadline {
-                        return Ok(false);
-                    }
-                    if !lesson_projection_matches(
-                        &application,
-                        &context,
-                        original,
-                        current,
-                        &lesson,
-                    )? || std::time::Instant::now() >= deadline
-                    {
+                    let (operation, mut base) = if direct {
+                        let operation = RoleOperation::Context;
+                        let base = if peer_only {
+                            let mut base = retained.as_ref().clone();
+                            let hints = base
+                                .as_object_mut()
+                                .and_then(|fields| fields.remove("lessons"));
+                            if hints.is_none() {
+                                return Ok(false);
+                            }
+                            base
+                        } else {
+                            application.context_base(&context, &operation, decision)?
+                        };
+                        (operation, base)
+                    } else {
+                        let Some((operation @ RoleOperation::ContextPage { .. }, original)) =
+                            snapshot.page
+                        else {
+                            return Ok(false);
+                        };
+                        let base = if peer_only {
+                            original.clone()
+                        } else {
+                            application.context_base(&context, &operation, decision)?
+                        };
+                        if (!peer_only && base != original)
+                            || std::time::Instant::now() >= deadline
+                            || !lesson_projection_matches(
+                                &application,
+                                &context,
+                                original,
+                                current,
+                                &lesson,
+                            )?
+                        {
+                            return Ok(false);
+                        }
+                        (operation, base)
+                    };
+                    if std::time::Instant::now() >= deadline {
                         return Ok(false);
                     }
                     let (result, selection) = application.finish_context(
@@ -717,9 +796,12 @@ async fn send_response(
                         &mut base,
                         Some(current.clone()),
                     )?;
-                    if selection.as_ref() != Some(&lesson.selection)
-                        || result["revision"] != lesson.projection_revision
-                    {
+                    let revision_matches = if direct {
+                        crate::store::json_hash(&result)? == lesson.projection_revision
+                    } else {
+                        result["revision"] == lesson.projection_revision
+                    };
+                    if selection.as_ref() != Some(&lesson.selection) || !revision_matches {
                         return Ok(false);
                     }
                     let rebuilt = RoleResponse {
@@ -748,6 +830,7 @@ async fn send_response(
             Ok(Err(_)) => (None, Some("operation_failed")),
             Err(_) => (None, Some("expired")),
         };
+        response.result = Arc::unwrap_or_clone(original);
         if let Some(reason) = reason {
             crate::ledger::lesson_event("reserve", reason);
         }
@@ -780,7 +863,7 @@ async fn send_response(
     if receipt.is_none() && response.ok {
         if let Some(delivery) = attribution {
             let application = app.clone();
-            frame = response_store(app, move |store| {
+            (frame, receipt) = response_store(app, move |store| {
                 delivery.admit(&application, store, response, frame)
             })
             .await?;
@@ -795,15 +878,22 @@ async fn write_admitted(
     connection_nonce: &str,
     waiting: bool,
     frame: &[u8],
-    receipt: Option<crate::ledger::LessonReceipt>,
+    receipt: Option<crate::ledger::ResponseReceipt>,
 ) -> Result<()> {
+    use crate::ledger::ResponseReceipt;
+    if let Some(ResponseReceipt::Decision(pending) | ResponseReceipt::Lesson(_, Some(pending))) =
+        &receipt
+    {
+        anyhow::ensure!(pending.matches(connection_nonce, frame), STALE_CONTEXT);
+    }
+    let lesson = matches!(&receipt, Some(ResponseReceipt::Lesson(..)));
     let write_result = async {
         writer.write_all(frame).await?;
         writer.flush().await
     }
     .await;
     if let Err(error) = write_result {
-        if receipt.is_some() {
+        if lesson {
             crate::ledger::lesson_event("delivery", "flush_unknown");
         }
         if cancelled_wait(waiting, &error) {
@@ -823,10 +913,14 @@ async fn write_admitted(
     }
     if let Some(receipt) = receipt {
         response_store(app, move |store| {
-            crate::ledger::confirm_lesson_response(store, receipt)
+            crate::ledger::confirm_response(store, receipt)
         })
         .await
-        .inspect_err(|_| crate::ledger::lesson_event("delivery", "confirmation_error"))?;
+        .inspect_err(|_| {
+            if lesson {
+                crate::ledger::lesson_event("delivery", "confirmation_error");
+            }
+        })?;
     } else if !waiting {
         let nonce = connection_nonce.to_owned();
         response_store(app, move |store| {
@@ -873,9 +967,97 @@ struct DispatchResult {
     attribution: Option<ContextDelivery>,
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+struct TaskState {
+    version: i64,
+    lifecycle: String,
+    attention: String,
+}
+
+impl TaskState {
+    fn from_projection(base: &serde_json::Value) -> Option<Self> {
+        Self::deserialize(&base["task"]).ok()
+    }
+
+    fn read_in(db: &rusqlite::Connection, project: &str, task: &str) -> Result<Option<Self>> {
+        Ok(db
+            .query_row(
+                "SELECT version,lifecycle,attention FROM tasks WHERE id=?1 AND project_id=?2",
+                [task, project],
+                |row| {
+                    Ok(Self {
+                        version: row.get(0)?,
+                        lifecycle: row.get(1)?,
+                        attention: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommitChange {
+    Unchanged,
+    Peer,
+    Local,
+    LocalAndPeer,
+}
+
+impl CommitChange {
+    fn between(before: (u64, i64), after: (u64, i64)) -> Self {
+        match (after.0 != before.0, after.1 != before.1) {
+            (false, false) => Self::Unchanged,
+            (false, true) => Self::Peer,
+            (true, false) => Self::Local,
+            (true, true) => Self::LocalAndPeer,
+        }
+    }
+}
+
+type DecisionCopy<'a> = (DecisionInput, Option<&'a crate::knowledge::delivery::Frame>);
+
+fn agreed_input(delivery: DecisionCopy, lesson: DecisionCopy) -> DecisionInput {
+    let framed = |(input, frame): DecisionCopy| (input, frame.map(|f| f.projection.input()));
+    agreed_copies(framed(delivery), framed(lesson))
+}
+
+// A copy counts only when its typed input matches the frame it holds.
+fn agreed_copies(
+    delivery: (DecisionInput, Option<DecisionInput>),
+    lesson: (DecisionInput, Option<DecisionInput>),
+) -> DecisionInput {
+    let supported = match delivery {
+        (DecisionInput::Unmarked, None) => true,
+        (input @ (DecisionInput::Excluded | DecisionInput::Marked), Some(frame)) => input == frame,
+        _ => false,
+    };
+    if supported && delivery == lesson {
+        delivery.0
+    } else {
+        DecisionInput::Unknown
+    }
+}
+
+fn omits_lesson_after_local_write(
+    direct: bool,
+    input: DecisionInput,
+    change: CommitChange,
+) -> bool {
+    direct
+        && input == DecisionInput::Unmarked
+        && matches!(change, CommitChange::Local | CommitChange::LocalAndPeer)
+}
+
+#[derive(Clone)]
 struct ContextDelivery {
     context: ExecutionContext,
     stamp: crate::ledger::MemoryStamp,
+    projection_changes: (u64, i64),
+    // Missing evidence refuses an ordinary TRIP reply only after another commit.
+    task_state: Option<TaskState>,
+    decision_input: DecisionInput,
+    decision: Option<Arc<crate::knowledge::delivery::Frame>>,
     lesson: Option<crate::ledger::LessonResponse>,
     page: Option<(RoleOperation, serde_json::Value)>,
 }
@@ -905,27 +1087,142 @@ fn refresh_history(
 }
 
 impl ContextDelivery {
+    fn task_unchanged_in(&self, db: &rusqlite::Connection) -> Result<bool> {
+        let ExecutionContext::Trip(actor) = &self.context else {
+            return Ok(true);
+        };
+        let current = TaskState::read_in(db, &actor.project_id, &actor.task_id)?;
+        Ok(current.is_some() && current == self.task_state)
+    }
+
+    // Only a peer-only change is checked here. Every other change needs its own route.
+    fn recheck_after_commit(
+        &self,
+        db: &mut rusqlite::Connection,
+        result: &serde_json::Value,
+    ) -> Result<(CommitChange, bool)> {
+        let tx = db.transaction()?;
+        let change =
+            CommitChange::between(self.projection_changes, crate::ledger::read_version(&tx)?);
+        let current = change != CommitChange::Peer
+            || (self.task_unchanged_in(&tx)? && self.history_visible_in(&tx, result)?);
+        Ok((change, current))
+    }
+
+    fn history_visible_in(
+        &self,
+        db: &rusqlite::Connection,
+        result: &serde_json::Value,
+    ) -> Result<bool> {
+        let (project, task, attempt, paged) = history_scope(&self.context);
+        let base = self.page.as_ref().map_or(result, |(_, base)| base);
+        if base["project_ledger"].get("cited").is_some()
+            && crate::ledger::role_projection(db, project, task, attempt, paged)?.as_ref()
+                != Some(&base["project_ledger"])
+        {
+            return Ok(false);
+        }
+        if result["section"] == "ledger" {
+            let Some((RoleOperation::ContextPage { cursor }, _)) = &self.page else {
+                return Ok(false);
+            };
+            let query = RoleContextCursor::parse(cursor)?;
+            return Ok(crate::ledger::role_search(db, project, attempt, base, &query)? == *result);
+        }
+        Ok(true)
+    }
+
+    fn admit_decision(
+        &self,
+        app: &Application,
+        store: &crate::store::Store,
+        bound: &crate::knowledge::delivery::Frame,
+        result: &serde_json::Value,
+        frame: &[u8],
+    ) -> Result<Option<crate::ledger::ResponseReceipt>> {
+        let changes = crate::ledger::read_version(&*store.lock()?)?;
+        if changes != self.projection_changes {
+            let direct = RoleOperation::Context;
+            let (operation, original) = self
+                .page
+                .as_ref()
+                .map_or((&direct, result), |(op, base)| (op, base));
+            let base = app.context_base(&self.context, operation, Some(&bound.projection))?;
+            anyhow::ensure!(base == *original, STALE_CONTEXT);
+        }
+        // A stripped direct response has a different revision and frame digest.
+        let revision = self
+            .page
+            .is_none()
+            .then(|| crate::store::json_hash(result))
+            .transpose()?;
+        let transport = crate::knowledge::receipts::Transport::from_result(result, revision)?;
+        let digest = crate::knowledge::receipts::frame_digest(frame);
+        let mut db = store.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            crate::ledger::read_version(&tx)? == changes
+                && crate::ledger::memory_stamp(&tx, history_scope(&self.context).0)? == self.stamp
+                && self.history_visible_in(&tx, result)?,
+            STALE_CONTEXT
+        );
+        let pending = bound.projection.reserve_in(
+            &tx,
+            &self.context,
+            transport.as_ref(),
+            &bound.request_id,
+            &digest,
+        )?;
+        bound.projection.check_age()?;
+        tx.commit()?;
+        Ok(pending.map(crate::ledger::ResponseReceipt::Decision))
+    }
+
     fn admit(
         self,
         app: &Application,
         store: &crate::store::Store,
         mut response: RoleResponse,
         frame: Vec<u8>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, Option<crate::ledger::ResponseReceipt>)> {
+        let marked = self
+            .decision
+            .as_ref()
+            .filter(|bound| bound.projection.input() == DecisionInput::Marked);
+        if let Some(bound) = marked {
+            return match self.admit_decision(app, store, bound, &response.result, &frame) {
+                Ok(receipt) => Ok((frame, receipt)),
+                Err(_) => Self::stale(),
+            };
+        }
         let project = history_scope(&self.context).0;
+        let (stamp, changes) = {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            let changes = crate::ledger::read_version(&tx)?;
+            if changes != self.projection_changes && !self.task_unchanged_in(&tx)? {
+                return Self::stale();
+            }
+            if let Some(excluded) = &self.decision {
+                if excluded.projection.validate_in(&tx, &self.context).is_err() {
+                    return Self::stale();
+                }
+            }
+            let current = crate::ledger::memory_stamp(&tx, project)?;
+            if current == self.stamp {
+                return if self.history_visible_in(&tx, &response.result)? {
+                    Ok((frame, None))
+                } else {
+                    Self::stale()
+                };
+            }
+            (current, changes)
+        };
         let (operation, mut base) = match self.page {
             Some((operation, projection)) => (Some(operation), projection),
             None => (None, response.result),
         };
-        let stamp = {
-            let db = store.lock()?;
-            let current = crate::ledger::memory_stamp(&db, project)?;
-            if current == self.stamp {
-                return Ok(frame);
-            }
-            refresh_history(&db, &self.context, &mut base)?;
-            current
-        };
+        refresh_history(&*store.lock()?, &self.context, &mut base)?;
         // Retry once without optional hints. A changed citation can invalidate
         // a page cursor even when the requested section itself is unchanged.
         let rebuilt = match operation {
@@ -941,17 +1238,22 @@ impl ContextDelivery {
             let db = store.lock()?;
             if bytes.len() <= RESPONSE_FRAME_BYTES
                 && crate::ledger::memory_stamp(&db, project)? == stamp
+                && crate::ledger::read_version(&db)? == changes
             {
-                return Ok(bytes);
+                return Ok((bytes, None));
             }
         }
+        Self::stale()
+    }
+
+    fn stale() -> Result<(Vec<u8>, Option<crate::ledger::ResponseReceipt>)> {
         let mut bytes = serde_json::to_vec(&RoleResponse {
             ok: false,
             result: serde_json::Value::Null,
             error: Some(STALE_CONTEXT.into()),
         })?;
         bytes.push(b'\n');
-        Ok(bytes)
+        Ok((bytes, None))
     }
 }
 
@@ -971,22 +1273,41 @@ async fn dispatch_context(
     connection_nonce: &str,
 ) -> Result<DispatchResult> {
     let application = app.clone();
-    let (mut base, context, operation, projection_changes, stamp) =
+    let (mut base, context, operation, projection_changes, stamp, decision_input, decision) =
         response_store(app, move |store| {
+            let (decision_input, decision) =
+                crate::knowledge::delivery::prepare_input(store, &context)?;
             // Both context builders lock internally. If the connection changed
             // across that read, repeat the history projection under the stamp lock.
-            let projection_changes = store.lock()?.total_changes();
-            let mut base = application.context_base(&context, &operation)?;
-            let stamp = if base.get("project_ledger").is_some() {
+            let projection_changes = crate::ledger::read_version(&*store.lock()?)?;
+            let mut base = application.context_base(&context, &operation, decision.as_ref())?;
+            if let Some(projection) = &decision {
+                let expected = projection.block_for(history_scope(&context).2)?;
+                anyhow::ensure!(
+                    base["task"]["knowledge"].as_str() == expected.as_deref(),
+                    STALE_CONTEXT
+                );
+            }
+            let stamp = if base.get("project_ledger").is_some() || decision.is_some() {
                 let db = store.lock()?;
-                if db.total_changes() != projection_changes {
+                if crate::ledger::read_version(&db)? != projection_changes
+                    && base.get("project_ledger").is_some()
+                {
                     refresh_history(&db, &context, &mut base)?;
                 }
                 Some(crate::ledger::memory_stamp(&db, history_scope(&context).0)?)
             } else {
                 None
             };
-            Ok((base, context, operation, projection_changes, stamp))
+            Ok((
+                base,
+                context,
+                operation,
+                projection_changes,
+                stamp,
+                decision_input,
+                decision,
+            ))
         })
         .await?;
     let recall = if base.get("project_ledger").is_some() && operation.wants_lessons()? {
@@ -1017,6 +1338,7 @@ async fn dispatch_context(
     let request_id = connection_nonce.to_owned();
     response_store(app, move |_| {
         let recalled = recall.is_some();
+        let task_state = TaskState::from_projection(&base);
         let (result, selection) =
             application.finish_context(&context, &operation, &mut base, recall)?;
         if recalled
@@ -1028,9 +1350,24 @@ async fn dispatch_context(
         {
             crate::ledger::lesson_event("paged", "index_omission");
         }
+        let decision = if let Some(projection) = decision {
+            let result_hash = crate::store::json_hash(&result)?;
+            let revision = matches!(operation, RoleOperation::Context).then(|| result_hash.clone());
+            Some(Arc::new(crate::knowledge::delivery::Frame {
+                projection,
+                request_id: request_id.clone(),
+                result_hash,
+                transport: crate::knowledge::receipts::Transport::from_result(&result, revision)?,
+            }))
+        } else {
+            None
+        };
         let lesson = if let Some(selection) = selection {
             let projection_revision = match operation {
-                RoleOperation::Context => crate::store::json_hash(&result)?,
+                RoleOperation::Context => match &decision {
+                    Some(bound) => bound.result_hash.clone(),
+                    None => crate::store::json_hash(&result)?,
+                },
                 _ => result["revision"]
                     .as_str()
                     .context("missing lesson page revision")?
@@ -1040,6 +1377,8 @@ async fn dispatch_context(
                 request_id,
                 projection_revision,
                 projection_changes,
+                decision_input,
+                decision: decision.clone(),
                 selection,
             })
         } else {
@@ -1050,6 +1389,10 @@ async fn dispatch_context(
             attribution: stamp.map(|stamp| ContextDelivery {
                 context,
                 stamp,
+                decision_input,
+                decision,
+                projection_changes,
+                task_state,
                 lesson,
                 page: (!matches!(operation, RoleOperation::Context)).then_some((operation, base)),
             }),
@@ -1381,6 +1724,9 @@ fn same_user_role_pid(pid: libc::pid_t, uid: libc::uid_t) -> Result<u32> {
 }
 
 #[cfg(test)]
+mod decision_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::InstancePaths;
@@ -1446,7 +1792,7 @@ mod tests {
         (root, app)
     }
 
-    async fn context_frame(
+    pub(super) async fn context_frame(
         app: &Application,
         nonce: &str,
         result: serde_json::Value,
@@ -1459,19 +1805,38 @@ mod tests {
             result,
             error: None,
         };
-        send_response(app, &mut writer, nonce, false, response, Some(delivery)).await?;
+        let mut client = BufReader::new(client);
         let mut line = String::new();
-        BufReader::new(client).read_line(&mut line).await?;
+        // A frame can exceed the socket buffer, so read while the reply is written.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::try_join!(
+                send_response(app, &mut writer, nonce, false, response, Some(delivery)),
+                async { Ok::<_, anyhow::Error>(client.read_line(&mut line).await?) },
+            )
+        })
+        .await??;
         Ok(serde_json::from_str(&line)?)
     }
 
-    fn lesson_fixture() -> Result<(
+    pub(super) fn lesson_fixture() -> Result<(
         std::path::PathBuf,
         Application,
         ExecutionContext,
         crate::ledger::LessonRecall,
     )> {
-        use crate::domain::{Provider, RoleContext, RoleKind};
+        lesson_receiver("in_progress", crate::domain::RoleKind::CodeReviewer)
+    }
+
+    pub(super) fn lesson_receiver(
+        lifecycle: &str,
+        role: crate::domain::RoleKind,
+    ) -> Result<(
+        std::path::PathBuf,
+        Application,
+        ExecutionContext,
+        crate::ledger::LessonRecall,
+    )> {
+        use crate::domain::{Provider, RoleContext};
 
         let (root, app) = test_application();
         let context = ExecutionContext::Trip(RoleContext {
@@ -1482,7 +1847,7 @@ mod tests {
             session_id: "s".into(),
             credential_id: "c".into(),
             transcript_epoch: "epoch".into(),
-            role: RoleKind::CodeReviewer,
+            role,
             provider: Provider::Codex,
             configuration_revision: 1,
             lane_id: "default".into(),
@@ -1492,16 +1857,26 @@ mod tests {
             let db = app.store.lock()?;
             db.execute_batch(
                 "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-                 VALUES('p','Project','/unavailable','repo','base','now','now');
-                 INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
-                 VALUES('t','p','Readiness','in_progress','now','now');
-                 INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+                 VALUES('p','Project','/unavailable','repo','base','now','now');"
+            )?;
+            db.execute(
+                "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+                 VALUES('t','p','Readiness',?1,'now','now')",
+                [lifecycle],
+            )?;
+            db.execute_batch(
+                "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
                  VALUES('a','t','ctx','planning','base',1,'running','now','now');
                  INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
-                 VALUES('w','a','repo','/unavailable','base','base','{}','ready','now','now');
-                 INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
-                 VALUES('g','a','code_reviewer','codex',1,1,'running','auth','now','now');
-                 INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
+                 VALUES('w','a','repo','/unavailable','base','base','{}','ready','now','now');"
+            )?;
+            db.execute(
+                "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+                 VALUES('g','a',?1,'codex',1,1,'running','auth','now','now')",
+                [role.to_string()],
+            )?;
+            db.execute_batch(
+                "INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
                  VALUES('s','g','codex','running','{}','1','epoch','now','now');
                  INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
                  VALUES('c','g','synthetic',json_array('read_context'),'now');"
@@ -1511,7 +1886,7 @@ mod tests {
         Ok((root, app, context, recall))
     }
 
-    fn activate_lesson_project(app: &Application) -> Result<()> {
+    pub(super) fn activate_lesson_project(app: &Application) -> Result<()> {
         app.store.lock()?.execute_batch(
             r#"INSERT INTO trip_config_revisions(id,project_id,revision,state,config_json,adapters_json,
                  preflight_json,verification_json,source_hash,overlay_hash,configuration_hash,created_at,activated_at)
@@ -1567,10 +1942,19 @@ mod tests {
             .find(|entry| entry["name"] == "lessons")
             .and_then(|entry| entry["first"].as_str())
             .context("lesson cursor")?;
-        let operation = RoleOperation::ContextPage {
+        let mut operation = RoleOperation::ContextPage {
             cursor: cursor.into(),
         };
-        for nonce in ["first", "second", "changed"] {
+        let peer = app.store.admission_connection()?;
+        for nonce in ["first", "second", "peer", "changed", "peer-changed"] {
+            if nonce == "peer-changed" {
+                let fresh =
+                    dispatch_context(&app, context.clone(), RoleOperation::ContextIndex, "fresh")
+                        .await?;
+                operation =
+                    super::decision_tests::section_page(&app, &context, fresh.result, "lessons")
+                        .await?;
+            }
             let page = dispatch_context(&app, context.clone(), operation.clone(), nonce).await?;
             assert_eq!(page.result["section"], "lessons");
             let delivery = page.attribution.context("page attribution")?;
@@ -1605,13 +1989,16 @@ mod tests {
             expected.push(b'\n');
             {
                 let db = app.store.lock()?;
-                assert_eq!(db.total_changes(), fence);
-                if nonce == "changed" {
-                    db.execute("UPDATE tasks SET version=version+1 WHERE id='t'", [])?;
+                assert_eq!(crate::ledger::read_version(&db)?, fence);
+                let external = nonce.starts_with("peer");
+                let writer = if external { &peer } else { &*db };
+                if nonce.ends_with("changed") {
+                    writer.execute("UPDATE tasks SET version=version+1 WHERE id='t'", [])?;
                 } else {
-                    db.execute("UPDATE projects SET updated_at=?1 WHERE id='p'", [nonce])?;
+                    writer.execute("UPDATE projects SET updated_at=?1 WHERE id='p'", [nonce])?;
                 }
-                assert_ne!(db.total_changes(), fence);
+                assert_eq!(db.total_changes() == fence.0, external);
+                assert_ne!(crate::ledger::read_version(&db)?, fence);
             }
             let (server, client) = UnixStream::pair()?;
             let (_, mut writer) = server.into_split();
@@ -1624,7 +2011,7 @@ mod tests {
                 [nonce],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if nonce == "changed" {
+            if nonce.ends_with("changed") {
                 let refusal: RoleResponse = serde_json::from_slice(&frame)?;
                 assert!(!refusal.ok && refusal.result.is_null());
                 assert!(refusal.error.unwrap().contains("stale"));
@@ -1635,6 +2022,7 @@ mod tests {
                 assert_eq!(digest, Some(hex::encode(Sha256::digest(&frame))));
             }
         }
+        drop(peer);
         drop(app);
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -1830,11 +2218,17 @@ mod tests {
             Some(ContextDelivery {
                 context: context.clone(),
                 stamp: crate::ledger::memory_stamp(&db, "p").unwrap(),
+                projection_changes: crate::ledger::read_version(&db).unwrap(),
+                task_state: TaskState::read_in(&db, "p", "t").unwrap(),
+                decision_input: DecisionInput::Unmarked,
+                decision: None,
                 page: None,
                 lesson: Some(LessonResponse {
                     request_id: request.into(),
                     projection_revision: revision.clone(),
-                    projection_changes: db.total_changes(),
+                    projection_changes: crate::ledger::read_version(&db).unwrap(),
+                    decision_input: DecisionInput::Unmarked,
+                    decision: None,
                     selection: selection.clone(),
                 }),
             })

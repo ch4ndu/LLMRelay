@@ -78251,6 +78251,7 @@ fn task_knowledge_selection(
 ) -> agentpane::domain::KnowledgeSelection {
     let revision = entry.approved_revision_id.as_ref().unwrap();
     agentpane::domain::KnowledgeSelection {
+        decision: agentpane::domain::DecisionUse::Ordinary,
         entry_id: entry.id.clone(),
         revision_id: revision.clone(),
         expected_entry_version: entry.version,
@@ -78325,6 +78326,405 @@ fn archive_task_knowledge(fixture: &Fixture, entry: &agentpane::domain::Knowledg
     fixture.store.knowledge_mutate(&agentpane::domain::KnowledgeUserActor { user_id: "fixture-human".into() },
         &serde_json::from_value(serde_json::json!({"operation_id":uuid::Uuid::new_v4().to_string(),"project_id":entry.project_id,
             "mutation":{"kind":"archive","entry_id":entry.id,"expected_version":entry.version}})).unwrap()).unwrap();
+}
+
+#[test]
+fn task_knowledge_decision_rechecks_committed_head_and_never_substitutes_changed_bytes(
+) -> anyhow::Result<()> {
+    use agentpane::domain::{DecisionUse, KnowledgeFreshness, KnowledgeUserActor};
+    let fixture = Fixture::new("decision-current-head").with_synthetic_claude();
+    let repository = fixture.repository("repo");
+    let original = agentpane::workspace::inspect(&repository)?.head;
+    let project = add_project(&fixture, repository.clone(), "decisions");
+    let task = create_task(&fixture, &project, "decision-task", 1);
+    let entry = approve_knowledge_body(
+        &fixture,
+        &project,
+        serde_json::json!({
+            "title":"Committed decision","statement":"Preserve the selected behavior.",
+            "category":"design","tags":[],
+            "sources":[{"kind":"repository","commit":original,"path":"fixture.txt"}],
+        }),
+    );
+    let request = || {
+        let mut selection = task_knowledge_selection(&fixture, &entry);
+        selection.decision = DecisionUse::V1;
+        task_knowledge_request(&fixture, &project, &task, vec![selection], None)
+    };
+    let recheck = |operation: &str| {
+        let selection = task_knowledge_selection(&fixture, &entry);
+        fixture.store.knowledge_revalidate_for_use(
+            &KnowledgeUserActor {
+                user_id: "fixture-human".into(),
+            },
+            &project,
+            operation,
+            &entry.id,
+            &selection.revision_id,
+            entry.version,
+            &selection.observation_fingerprint,
+            DecisionUse::V1,
+        )
+    };
+    assert!(fixture.store.knowledge_preview(&request()).is_err());
+    recheck("verify-original")?;
+    let first = request();
+    let preview = fixture.store.knowledge_preview(&first)?;
+    assert!(!preview.block.contains("fixture.txt"));
+    std::fs::write(repository.join("fixture.txt"), "dirty\n")?;
+    assert_eq!(
+        fixture.store.knowledge_preview(&first)?.fingerprint,
+        preview.fingerprint
+    );
+    std::fs::write(repository.join("other.txt"), "unrelated\n")?;
+    commit_workspace_input(&repository, "other.txt", "Unrelated change");
+    assert!(fixture.store.knowledge_preview(&first).is_err());
+    assert!(workflow::execute(
+        &fixture.store,
+        &HumanCommand::SetTaskKnowledge {
+            operation_id: "stale-head".into(),
+            request: first,
+            preview_fingerprint: preview.fingerprint,
+        }
+    )
+    .is_err());
+    let second = recheck("verify-unrelated")?;
+    assert_eq!(second.state, KnowledgeFreshness::Verified);
+    let next = fixture.store.knowledge_preview(&request())?;
+    let facts = next.items[0].decision.as_ref().unwrap();
+    assert_eq!(
+        facts.verified_commit.as_ref().unwrap(),
+        &agentpane::workspace::inspect(&repository)?.head
+    );
+    assert_ne!(preview.effective_digest, next.effective_digest);
+    commit_workspace_input(&repository, "fixture.txt", "Change the cited file");
+    assert_eq!(
+        recheck("verify-changed")?.state,
+        KnowledgeFreshness::NeedsRevalidation
+    );
+    let mut stale = request();
+    stale.selection[0].acknowledged_warning = true;
+    assert!(fixture.store.knowledge_preview(&stale).is_err());
+    assert_eq!(
+        fixture
+            .store
+            .knowledge_source(&project, &entry.id, &stale.selection[0].revision_id, 0)?
+            .text,
+        "base\n"
+    );
+    Ok(())
+}
+
+fn decision_team_fixture(name: &str) -> (Fixture, Application, String) {
+    let (fixture, repository) = task_access_fixture(name);
+    let project = add_project(&fixture, repository, name);
+    seed_supported_capabilities_for_config_with_runtime(
+        &fixture,
+        &role_override(Provider::Codex),
+        &capability_runtime_for_paths(&fixture, &instance_paths(&fixture)),
+    );
+    let app = single_agent_application(&fixture);
+    seed_project_test(&fixture, &project);
+    (fixture, app, project)
+}
+
+fn decision_team_task(app: &Application, project: &str, name: &str) -> anyhow::Result<String> {
+    Ok(app
+        .execute_human_command(&HumanCommand::CreateTask {
+            starting_branch: None,
+            operation_id: format!("create-{name}"),
+            project_id: project.into(),
+            title: format!("Follow the decision for {name}"),
+            description: "Use the attached advisory".into(),
+            acceptance_criteria: vec!["The advisory was considered".into()],
+            priority: 1,
+            ready: false,
+            role_overrides: serde_json::Value::Null,
+        })?
+        .entity_id)
+}
+
+fn verified_file_decision(
+    fixture: &Fixture,
+    project: &str,
+    repository: &std::path::Path,
+) -> anyhow::Result<agentpane::domain::KnowledgeSelection> {
+    use agentpane::domain::{DecisionUse, KnowledgeUserActor};
+    let head = agentpane::workspace::inspect(repository)?.head;
+    let file = approve_knowledge_body(
+        fixture,
+        project,
+        serde_json::json!({
+            "title":"Pinned policy","statement":"Use only the verified checkout.",
+            "category":"decision","tags":[],
+            "sources":[{"kind":"repository","commit":head,"path":"fixture.txt"}],
+        }),
+    );
+    let initial = task_knowledge_selection(fixture, &file);
+    fixture.store.knowledge_revalidate_for_use(
+        &KnowledgeUserActor {
+            user_id: "fixture-human".into(),
+        },
+        project,
+        "verify-file",
+        &file.id,
+        &initial.revision_id,
+        file.version,
+        &initial.observation_fingerprint,
+        DecisionUse::V1,
+    )?;
+    let mut selection = task_knowledge_selection(fixture, &file);
+    selection.decision = DecisionUse::V1;
+    Ok(selection)
+}
+
+#[test]
+fn task_knowledge_decision_replay_and_withdrawal_survive_archive() -> anyhow::Result<()> {
+    let (fixture, app, project) = decision_team_fixture("decision-withdraw");
+    fixture.execute("UPDATE projects SET queue_paused=1", []);
+    let entry = approved_task_knowledge(&fixture, &project, "Keep this advisory.");
+    let mut selection = task_knowledge_selection(&fixture, &entry);
+    selection.decision = agentpane::domain::DecisionUse::V1;
+    let task = decision_team_task(&app, &project, "start")?;
+    let grant_task = decision_team_task(&app, &project, "grant")?;
+    let request = |task: &str| {
+        task_knowledge_request(&fixture, &project, task, vec![selection.clone()], None)
+    };
+    let preview = fixture.store.knowledge_preview(&request(&task))?;
+    let save = HumanCommand::SetTaskKnowledge {
+        operation_id: "decision-save".into(),
+        request: request(&task),
+        preview_fingerprint: preview.fingerprint,
+    };
+    let saved = workflow::execute(&fixture.store, &save)?;
+    let started = app.execute_human_command(&HumanCommand::StartTask {
+        operation_id: "decision-start".into(),
+        task_id: task.clone(),
+        expected_version: saved.version.unwrap(),
+    })?;
+    assert_eq!(started.version, Some(saved.version.unwrap() + 1));
+    assert_eq!(started.detail["start_id"], "decision-start");
+    let grant_saved = confirm_task_knowledge(&fixture, request(&grant_task));
+    let granted = app.execute_human_command(&task_access_command(
+        &fixture,
+        &grant_task,
+        "decision-grant",
+    ))?;
+    assert_eq!(granted.version, Some(grant_saved.version.unwrap() + 1));
+    let grant_id = granted.detail["grant_id"].as_str().unwrap();
+    assert_eq!(grant_id, "decision-grant");
+    archive_task_knowledge(&fixture, &entry);
+    assert_eq!(
+        workflow::execute(&fixture.store, &save)?.version,
+        saved.version
+    );
+    let withdrawn = app.execute_human_command(&HumanCommand::WithdrawStart {
+        operation_id: "decision-withdraw".into(),
+        task_id: task.clone(),
+        expected_version: started.version.unwrap(),
+    })?;
+    assert_eq!(withdrawn.state, "start_withdrawn");
+    assert_eq!(withdrawn.detail["start_id"], started.detail["start_id"]);
+    assert_eq!(withdrawn.detail["knowledge_preview_required"], true);
+    let revoked = app.execute_human_command(&HumanCommand::RevokeTaskAccess {
+        operation_id: "decision-revoke".into(),
+        task_id: grant_task,
+        expected_version: granted.version.unwrap(),
+        grant_id: grant_id.into(),
+    })?;
+    assert_eq!(revoked.state, "task_access_revoked");
+    assert_eq!(revoked.detail["grant_id"], grant_id);
+    assert_eq!(revoked.detail["knowledge_preview_required"], true);
+    let detached = task_knowledge_request(&fixture, &project, &task, vec![], None);
+    confirm_task_knowledge(&fixture, detached);
+    fixture.assert_scalar("SELECT count(*) FROM knowledge_manifests", 0_i64);
+    Ok(())
+}
+
+#[test]
+fn task_knowledge_decision_team_rechecks_the_frozen_approval() -> anyhow::Result<()> {
+    let fixture = Fixture::new("decision-team").with_synthetic_claude();
+    let repository = fixture.repository("repo");
+    let project = add_project(&fixture, repository.clone(), "decision-team");
+    let task = create_task(&fixture, &project, "decision-task", 1);
+    let entry = approved_task_knowledge(&fixture, &project, "Keep this policy advisory.");
+    let ordinary = approved_task_knowledge(&fixture, &project, "Retain this ordinary note.");
+    let pinned = verified_file_decision(&fixture, &project, &repository)?;
+    let mut decision = task_knowledge_selection(&fixture, &entry);
+    decision.decision = agentpane::domain::DecisionUse::V1;
+    let request = task_knowledge_request(
+        &fixture,
+        &project,
+        &task,
+        vec![
+            decision,
+            pinned,
+            task_knowledge_selection(&fixture, &ordinary),
+        ],
+        None,
+    );
+    let preview = fixture.store.knowledge_preview(&request)?;
+    confirm_task_knowledge(&fixture, request);
+    let plan = claim(&fixture, instance_paths(&fixture).artifacts);
+    assert_eq!(plan.task_id, task);
+    let app = single_agent_application(&fixture);
+    let actors = [
+        RoleKind::Manager,
+        RoleKind::Explorer,
+        RoleKind::PlanReviewer,
+        RoleKind::Implementer,
+    ]
+    .map(|role| seed_lesson_reader(&fixture, &plan, role, Provider::Codex));
+    let blocks = || -> anyhow::Result<Vec<String>> {
+        actors
+            .iter()
+            .map(|actor| {
+                let context = app.role_context_payload(actor)?;
+                Ok(context["task"]["knowledge"].as_str().unwrap().to_owned())
+            })
+            .collect()
+    };
+    for block in blocks()? {
+        assert_eq!(block, preview.block);
+    }
+    for actor in &actors {
+        let mut stale = actor.clone();
+        stale.transcript_epoch.push_str("-stale");
+        assert!(app.role_context_payload(&stale).is_err());
+    }
+    std::fs::write(repository.join("other.txt"), "unrelated\n")?;
+    commit_workspace_input(&repository, "other.txt", "Advance the committed checkout");
+    for remaining in blocks()? {
+        assert!(!remaining.contains("Use only the verified checkout."));
+        assert!(remaining.contains("Keep this policy advisory."));
+    }
+    archive_task_knowledge(&fixture, &entry);
+    for block in blocks()? {
+        assert!(block.contains("Retain this ordinary note."));
+        assert!(!block.contains("Keep this policy advisory."));
+    }
+    fixture.assert_scalar(
+        "SELECT count(*) FROM knowledge_operation_receipts WHERE length(operation_id)>128",
+        0_i64,
+    );
+    Ok(())
+}
+
+#[test]
+fn task_knowledge_decision_refuses_single_agent_but_keeps_ordinary_notes() -> anyhow::Result<()> {
+    let (fixture, repository) = single_agent_fixture("decision-single-agent");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let (task, _) = single_agent_task(&fixture, &setup);
+    let entry = approved_task_knowledge(&fixture, &setup.project_id, "Keep this advisory.");
+    let ordinary = task_knowledge_selection(&fixture, &entry);
+    let mut decision = ordinary.clone();
+    decision.decision = agentpane::domain::DecisionUse::V1;
+    let request = |selection| {
+        task_knowledge_request(&fixture, &setup.project_id, &task, vec![selection], None)
+    };
+    let refused = fixture
+        .store
+        .knowledge_preview(&request(decision.clone()))
+        .unwrap_err();
+    assert!(refused.to_string().contains("Only TRIP tasks"), "{refused}");
+    let preview = fixture
+        .store
+        .knowledge_preview(&request(ordinary.clone()))?;
+    assert!(workflow::execute(
+        &fixture.store,
+        &HumanCommand::SetTaskKnowledge {
+            operation_id: "single-decision".into(),
+            request: request(decision),
+            preview_fingerprint: preview.fingerprint,
+        },
+    )
+    .is_err());
+    fixture.assert_scalar(
+        "SELECT count(*) FROM tasks WHERE knowledge_selection_json IS NOT NULL",
+        0_i64,
+    );
+    let saved = confirm_task_knowledge(&fixture, request(ordinary));
+    make_ready(&fixture, &task, saved.version.unwrap())?;
+    let (launch, _) = running_single_agent(&fixture, &task);
+    let actor = single_agent_channel(&fixture, &launch);
+    let context = single_agent_application(&fixture).single_agent_context_payload(&actor)?;
+    assert_eq!(context["task"]["knowledge"], preview.block);
+    Ok(())
+}
+
+#[test]
+fn task_knowledge_decision_archive_holds_pending_start_and_grant_before_claim() -> anyhow::Result<()>
+{
+    let (fixture, app, project) = decision_team_fixture("decision-archive-hold");
+    app.execute_human_command(&HumanCommand::SetRunControls {
+        operation_id: "decision-budget".into(),
+        project_id: project.clone(),
+        expected_version: fixture.scalar("SELECT version FROM projects"),
+        settings: agentpane::domain::RunControlSettings {
+            enabled: true,
+            start_limit: 1,
+            ..Default::default()
+        },
+        reset: false,
+    })?;
+    let entry = approved_task_knowledge(&fixture, &project, "Review before starting.");
+    let mut selection = task_knowledge_selection(&fixture, &entry);
+    selection.decision = agentpane::domain::DecisionUse::V1;
+    let prepare = |name: &str| -> anyhow::Result<(String, i64)> {
+        let task = decision_team_task(&app, &project, name)?;
+        let request =
+            task_knowledge_request(&fixture, &project, &task, vec![selection.clone()], None);
+        let saved = confirm_task_knowledge(&fixture, request);
+        Ok((task, saved.version.unwrap()))
+    };
+    let (task, version) = prepare("start")?;
+    let (grant_task, _) = prepare("grant")?;
+    let started = app.execute_human_command(&HumanCommand::StartTask {
+        operation_id: "decision-start".into(),
+        task_id: task.clone(),
+        expected_version: version,
+    })?;
+    let granted = app.execute_human_command(&task_access_command(
+        &fixture,
+        &grant_task,
+        "decision-grant",
+    ))?;
+    archive_task_knowledge(&fixture, &entry);
+    assert!(app.scheduler.claim_next()?.is_none());
+
+    let db = fixture.connection();
+    for (id, version) in [(&task, started.version), (&grant_task, granted.version)] {
+        let (reason, message, observed): (String, String, i64) = db.query_row(
+            "SELECT json_extract(detail_json,'$.explanation.reason_code'),
+                    json_extract(detail_json,'$.explanation.primary_blocker.message'),
+                    json_extract(detail_json,'$.explanation.observed_revision.task_version')
+             FROM audit_events WHERE entity_kind='task' AND entity_id=?1
+               AND event_code='decision.explanation.changed' ORDER BY rowid DESC LIMIT 1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(Some(observed), version);
+        assert_eq!(reason, "scheduler.knowledge_hold");
+        assert!(message.contains("archived"), "{message}");
+        let untouched: bool = db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=?1)
+                AND NOT EXISTS(SELECT 1 FROM claims WHERE task_id=?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        assert!(untouched);
+    }
+    let invalidated: bool = db.query_row(
+        "SELECT lifecycle='backlog' AND attention='needs_input' AND version=?2
+            AND NOT EXISTS(SELECT 1 FROM task_start_requests WHERE task_id=?1)
+         FROM tasks WHERE id=?1",
+        params![task, started.version.unwrap() + 1],
+        |row| row.get(0),
+    )?;
+    assert!(invalidated);
+    fixture.assert_scalar("SELECT count(*) FROM automatic_task_starts", 0_i64);
+    fixture.assert_scalar("SELECT count(*) FROM knowledge_manifests", 0_i64);
+    Ok(())
 }
 
 #[test]
@@ -78840,6 +79240,166 @@ fn freeze_fixture_task_knowledge(
     agentpane::knowledge::insert_knowledge_manifest_in(&tx, &manifest).unwrap();
     tx.commit().unwrap();
     serde_json::to_string(&manifest).unwrap()
+}
+
+#[test]
+fn task_knowledge_decision_terminal_preparation_binds_exact_review_and_holds_after_withdrawal(
+) -> anyhow::Result<()> {
+    let (fixture, _paths, plan, task, candidate) = terminal_replan_fixture("decision-terminal");
+    let entry = approve_knowledge_body(
+        &fixture,
+        &plan.project_id,
+        serde_json::json!({
+            "title":"Terminal decision", "statement":"Revisit the reviewed behavior.",
+            "category":"design", "tags":[], "sources":[{"kind":"historical","source":{
+                "kind":"review", "id":"terminal-review", "task_id":task, "attempt_id":plan.attempt_id,
+            }}],
+        }),
+    );
+    let request = |binding: &str| {
+        let mut selection = task_knowledge_selection(&fixture, &entry);
+        selection.decision = agentpane::domain::DecisionUse::V1;
+        task_knowledge_request(
+            &fixture,
+            &plan.project_id,
+            &task,
+            vec![selection],
+            Some((&plan.attempt_id, "terminal_replan", binding)),
+        )
+    };
+    assert!(fixture
+        .store
+        .knowledge_preview(&request("other-result"))
+        .is_err());
+    let exact = request("terminal-result");
+    let preview = fixture.store.knowledge_preview(&exact)?;
+    let command = |review: &str| HumanCommand::PrepareNextRunKnowledge {
+        request: agentpane::domain::PrepareNextRunKnowledge {
+            operation_id: "decision-prepare".into(),
+            project_id: plan.project_id.clone(),
+            task_id: task.clone(),
+            parent_attempt_id: plan.attempt_id.clone(),
+            continuation_kind: "terminal_replan".into(),
+            expected_task_version: exact.expected_consumer_version,
+            expected_preparation_version: None,
+            parent_result_binding_id: "terminal-result".into(),
+            parent_review_binding_id: Some(review.into()),
+            selection: exact.selection.clone(),
+            preview_fingerprint: preview.fingerprint.clone(),
+            action: agentpane::domain::KnowledgePreparationAction::SaveOnly,
+        },
+    };
+    assert!(workflow::execute(&fixture.store, &command("other-review")).is_err());
+    let saved = workflow::execute(&fixture.store, &command("terminal-review"))?;
+    assert_eq!(saved.state, "knowledge_prepared");
+    let evidence = replan_parent_evidence(&fixture, &plan.attempt_id);
+    archive_task_knowledge(&fixture, &entry);
+    let replan = terminal_replan_command(
+        &fixture,
+        &plan,
+        &task,
+        &candidate,
+        "decision-held",
+        serde_json::json!({}),
+    );
+    assert_eq!(
+        workflow::execute(&fixture.store, &replan)?.state,
+        "knowledge_hold"
+    );
+    assert_eq!(replan_parent_evidence(&fixture, &plan.attempt_id), evidence);
+    fixture.assert_scalar("SELECT count(*) FROM rework_intents", 0_i64);
+    Ok(())
+}
+
+#[test]
+fn task_knowledge_decision_continuation_checks_holds_before_the_source() -> anyhow::Result<()> {
+    let (fixture, _paths, plan, task, _) = terminal_replan_fixture("decision-continuation-hold");
+    let repository: String = fixture.scalar("SELECT repository_path FROM projects");
+    let repository = PathBuf::from(repository);
+    let selection = verified_file_decision(&fixture, &plan.project_id, &repository)?;
+    let request = task_knowledge_request(
+        &fixture,
+        &plan.project_id,
+        &task,
+        vec![selection],
+        Some((&plan.attempt_id, "terminal_replan", "terminal-result")),
+    );
+    let preview = fixture.store.knowledge_preview(&request)?;
+    let command = |operation: &str, version: Option<i64>, action: &str| -> HumanCommand {
+        serde_json::from_value(
+            serde_json::json!({"kind":"prepare_next_run_knowledge","request":{
+            "operation_id":operation,"project_id":plan.project_id,"task_id":task,
+            "parent_attempt_id":plan.attempt_id,"continuation_kind":"terminal_replan",
+            "expected_task_version":request.expected_consumer_version,
+            "expected_preparation_version":version,
+            "parent_result_binding_id":"terminal-result","parent_review_binding_id":"terminal-review",
+            "selection":request.selection,"preview_fingerprint":preview.fingerprint,"action":action}}),
+        )
+        .unwrap()
+    };
+    let save = command("decision-prepare", None, "save_only");
+    let saved = workflow::execute(&fixture.store, &save)?;
+    assert_eq!(saved.state, "knowledge_prepared");
+    let preparation: String = fixture.scalar(
+        "SELECT knowledge_preparation_json FROM tasks WHERE knowledge_preparation_json IS NOT NULL",
+    );
+    fixture.assert_scalar(
+        &format!(
+            "SELECT count(*) FROM task_branch_owners WHERE state='owned' AND attempt_id='{}'",
+            plan.attempt_id
+        ),
+        1_i64,
+    );
+    let resume = command("decision-continue", Some(1), "save_and_continue_rework");
+    let assert_target_refused = || {
+        let refused = workflow::execute(&fixture.store, &resume).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("Review target changes before starting more work"),
+            "{refused:#}"
+        );
+    };
+
+    // The new target commit also invalidates the pinned source, so the error shows which ran first.
+    std::fs::write(repository.join("target.txt"), "new base\n")?;
+    commit_workspace_input(&repository, "target.txt", "Advance the target");
+    assert_target_refused();
+
+    std::fs::rename(&repository, repository.with_extension("moved"))?;
+    assert_target_refused();
+    let replayed = workflow::execute(&fixture.store, &save)?;
+    assert_eq!(
+        serde_json::to_value(&replayed)?,
+        serde_json::to_value(&saved)?
+    );
+    let resave = command("decision-unavailable", Some(1), "save_only");
+    let unavailable = workflow::execute(&fixture.store, &resave).unwrap_err();
+    assert!(
+        unavailable.to_string().contains("committed source"),
+        "{unavailable}"
+    );
+    fixture.execute(
+        "INSERT INTO recovery_records(id,state,detail_json,created_at,updated_at)
+         VALUES('database-restore-hold','attention_required','{}','2026-09-25T09:00:00Z','2026-09-25T09:00:00Z')",
+        [],
+    );
+    let held = workflow::execute(&fixture.store, &resume).unwrap_err();
+    assert!(
+        held.to_string()
+            .contains("prepared knowledge continuation is disabled"),
+        "{held}"
+    );
+    assert_eq!(
+        serde_json::to_value(workflow::execute(&fixture.store, &save)?)?,
+        serde_json::to_value(&saved)?
+    );
+    fixture.assert_scalar(
+        "SELECT knowledge_preparation_json FROM tasks WHERE knowledge_preparation_json IS NOT NULL",
+        preparation,
+    );
+    fixture.assert_scalar("SELECT count(*) FROM rework_intents", 0_i64);
+    Ok(())
 }
 
 #[test]

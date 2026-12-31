@@ -507,6 +507,144 @@ fn queue_filters_before_counts_paging_and_waits() -> Result<()> {
 }
 
 #[test]
+fn frozen_decisions_follow_the_shown_attempt_and_require_valid_evidence() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    app.store.lock()?.execute_batch(
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+           VALUES('p','Decisions','/decisions','decisions','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+         INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+           VALUES('t','p','Choose','backlog','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,
+             legacy_migration_required,created_at,updated_at)
+           VALUES('a','t','context','planning','base',1,'held',0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+    )?;
+    let mut device = scope();
+    device.config.projects = vec!["p".into()];
+    device.config.features = vec![Feature::Monitor];
+    let read = |device: &Scope, task: &str| {
+        summary::detail_with_snapshot(
+            &app,
+            device,
+            summary::Detail {
+                project: "p".into(),
+                task: task.into(),
+            },
+            || Ok(ProcessSnapshot::Unavailable),
+        )
+    };
+    assert!(read(&device, "t")?.get("frozenDecisions").is_none());
+    let (entry, manifest) = crate::knowledge::freeze_decision_fixture(&app.store)?;
+    let expected = json!({"status":"FROZEN","count":1,
+        "frozenAt":summary::millis(&manifest.created_at)?});
+    let shown = read(&device, "t")?;
+    assert_eq!(shown["summary"]["attempt"], "a");
+    assert_eq!(shown["frozenDecisions"], expected);
+    for private in [
+        manifest.id.as_str(),
+        entry.id.as_str(),
+        "ChosenPolicy",
+        "OmittedPolicy",
+    ] {
+        assert!(!shown.to_string().contains(private));
+    }
+    let page = summary::queue(
+        &app,
+        &device,
+        summary::Queue {
+            limit: 5,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(page["tasks"][0]["task"], "t");
+    assert!(!page.to_string().contains("frozenDecisions"));
+
+    let mut withdrawn = scope();
+    withdrawn.config.projects = vec!["p".into()];
+    withdrawn.config.features = vec![Feature::Guidance];
+    for refused in [&withdrawn, &scope()] {
+        assert_eq!(
+            failure(read(refused, "t").unwrap_err()),
+            Failure::Unauthorized
+        );
+    }
+    assert_eq!(
+        failure(read(&device, "task").unwrap_err()),
+        Failure::Replaced
+    );
+
+    let rewrite = |column: &str, value: &str| -> Result<()> {
+        let db = app.store.lock()?;
+        let guard: String = db.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='knowledge_manifest_immutable_update'",
+            [],
+            |row| row.get(0),
+        )?;
+        db.execute_batch(&format!(
+            "DROP TRIGGER knowledge_manifest_immutable_update;
+             UPDATE knowledge_manifests SET {column}={value};
+             {guard};"
+        ))?;
+        Ok(())
+    };
+    for (column, invalid) in [
+        ("manifest_hash", "'changed'"),
+        ("created_at", "'missing'"),
+        ("manifest_json", "json_set(manifest_json,'$.unsupported',1)"),
+    ] {
+        let original: String = app.store.lock()?.query_row(
+            &format!("SELECT quote({column}) FROM knowledge_manifests"),
+            [],
+            |row| row.get(0),
+        )?;
+        rewrite(column, invalid)?;
+        let hidden = read(&device, "t")?;
+        assert!(hidden.get("frozenDecisions").is_none(), "{column}");
+        assert_eq!(hidden["summary"], shown["summary"]);
+        rewrite(column, &original)?;
+        assert_eq!(read(&device, "t")?["frozenDecisions"], expected);
+    }
+
+    app.store.lock()?.execute_batch(
+        "INSERT INTO task_workflow_selections(task_id,family,selection_revision,selection_hash,
+             admission_state,workspace_mode,created_at,updated_at)
+           VALUES('t','trip',1,'selection','draft','isolated_worktree','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+         UPDATE attempts SET status='cancelled' WHERE id='a';
+         INSERT INTO trip_progression_decisions(operation_id,task_id,attempt_id,action,gate,detail_json,created_at)
+           VALUES('fresh','t','a','fresh_plan','planning','{}','2026-01-01T00:00:00Z');",
+    )?;
+    for (lifecycle, returned) in [
+        ("in_progress", false),
+        ("backlog", true),
+        ("in_progress", false),
+    ] {
+        app.store
+            .lock()?
+            .execute("UPDATE tasks SET lifecycle=?1 WHERE id='t'", [lifecycle])?;
+        let current = read(&device, "t")?;
+        if returned {
+            assert!(current["summary"]["attempt"].is_null());
+            assert!(current.get("frozenDecisions").is_none());
+        } else {
+            assert_eq!(current["summary"]["attempt"], "a");
+            assert_eq!(current["frozenDecisions"], expected);
+        }
+    }
+
+    app.store.lock()?.execute_batch(
+        "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,
+             legacy_migration_required,created_at,updated_at)
+         VALUES('b','t','next-context','planning','base',1,'held',0,'2026-01-02T00:00:00Z','2026-01-02T00:00:00Z')",
+    )?;
+    let replaced = read(&device, "t")?;
+    assert_eq!(replaced["summary"]["attempt"], "b");
+    assert!(replaced.get("frozenDecisions").is_none());
+    *device.active.write().unwrap() = false;
+    assert_eq!(failure(read(&device, "t").unwrap_err()), Failure::Revoked);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn guidance_replay_edit_conflict_and_ledger_are_bound_to_the_grant() -> Result<()> {
     let (root, app, manager, _) = server_test_application_with_ready_worktree();
     effective(&app, &manager)?;

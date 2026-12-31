@@ -1849,6 +1849,31 @@ fn execute_human_once(
         command_timer.finish(Outcome::Replay);
         return Ok(recorded);
     }
+    let decision_continuation = match command {
+        HumanCommand::SetTaskKnowledge {
+            request,
+            preview_fingerprint,
+            ..
+        } if crate::knowledge::has_decisions(&request.selection) => {
+            ensure!(mobile.is_none(), "Decisions require local human control.");
+            if let crate::domain::KnowledgeConsumer::Task { task_id, .. } = &request.consumer {
+                start::require_editable(&*store.lock()?, task_id)?;
+            }
+            ensure!(
+                store.knowledge_preview(request)?.fingerprint == *preview_fingerprint,
+                "Decision preview changed. Refresh before saving."
+            );
+            None
+        }
+        HumanCommand::PrepareNextRunKnowledge { request }
+            if crate::knowledge::has_decisions(&request.selection) =>
+        {
+            ensure!(mobile.is_none(), "Decisions require local human control.");
+            let preview = prescreen_decision_continuation(store, request)?;
+            Some((preview, &request.preview_fingerprint))
+        }
+        _ => None,
+    };
     if matches!(
         command,
         HumanCommand::AddProject { .. }
@@ -1880,6 +1905,12 @@ fn execute_human_once(
         store.require_execution_unheld("plan revision")?;
     }
     let target_proof = target_admission::human(store, command)?;
+    if let Some((preview, fingerprint)) = decision_continuation {
+        ensure!(
+            store.knowledge_preview(&preview)?.fingerprint == *fingerprint,
+            "Decision preview changed. Refresh before preparing the next run."
+        );
+    }
     if let HumanCommand::HumanReview {
         attempt_id,
         decision,
@@ -2234,11 +2265,9 @@ fn execute_human_once(
             let mut confirmed = request.clone();
             confirmed.expected_consumer_version += 1;
             let confirmation = crate::knowledge::TaskKnowledgeConfirmation {
-                preview_fingerprint: crate::knowledge::knowledge_preview_in(
-                    &transaction,
-                    &confirmed,
-                )?
-                .fingerprint,
+                preview_fingerprint: crate::knowledge::task_preview_fingerprint(
+                    &confirmed, preview,
+                )?,
                 request: confirmed,
             };
             transaction.execute("UPDATE tasks SET knowledge_selection_json=?1,version=version+1,updated_at=?2 WHERE id=?3",
@@ -19876,6 +19905,100 @@ struct SingleAgentCheckDecision<'a> {
     lifetime: crate::domain::CheckAuthorizationLifetime,
 }
 
+pub(crate) fn decision_parent_in(
+    db: &Connection,
+    task: &str,
+    parent: &str,
+    kind: &str,
+    result: &str,
+) -> Result<Option<String>> {
+    use crate::domain::WorkflowFamily;
+    require_supported_attempt_execution(db, parent)?;
+    match (attempt_family(db, parent)?, kind) {
+        (WorkflowFamily::Trip, "trip_rework") => {
+            let exact: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+                 JOIN snapshots s ON s.id=a.accepted_snapshot_id AND s.attempt_id=a.id AND s.complete=1
+                 WHERE a.id=?1 AND t.id=?2 AND s.id=?3 AND t.lifecycle='awaiting_review')",
+                params![parent, task, result], |row| row.get(0),
+            )?;
+            ensure!(exact, "The reviewed snapshot changed. Refresh the task.");
+            Ok(None)
+        }
+        (WorkflowFamily::Trip, "terminal_replan") => {
+            let review =
+                gate::latest_relevant(db, parent, None)?.context("Missing terminal review")?;
+            let current: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM review_requests r JOIN attempts a ON a.id=r.attempt_id
+                 JOIN tasks t ON t.id=a.task_id JOIN snapshots s ON s.attempt_id=a.id
+                   AND s.kind='candidate' AND s.complete=1 AND s.manifest_hash=r.candidate_hash
+                 WHERE r.id=?1 AND a.id=?2 AND t.id=?3 AND r.review_kind IN ('code','final')
+                   AND r.verdict IN ('request_changes','needs_rework') AND a.candidate_hash IS NULL
+                   AND a.status IN ('running','needs_input','held') AND a.phase='needs_input'
+                   AND t.lifecycle IN ('in_progress','validation') AND t.attention IN ('none','needs_input'))",
+                params![review, parent, task], |row| row.get(0),
+            )?;
+            if !current {
+                let preparation = crate::knowledge::next_run_knowledge_in(db, task)?
+                    .context("Missing the terminal review hold.")?;
+                let Some(crate::knowledge::NextRunAuthorization::TerminalReplan {
+                    missing_required_checks: true,
+                    candidate_hash,
+                    snapshot_id,
+                    ..
+                }) = preparation.authorization
+                else {
+                    bail!("The terminal review changed. Refresh the task.")
+                };
+                ensure!(
+                    missing_checks_source(db, parent, &candidate_hash)?
+                        == Some((review.clone(), result.into(), snapshot_id)),
+                    "The reviewed candidate changed. Refresh the task."
+                );
+            }
+            Ok(Some(review))
+        }
+        _ => bail!("Select a supported next-run knowledge continuation."),
+    }
+}
+
+// The source check runs Git, so refuse a held or changed continuation first.
+fn prescreen_decision_continuation(
+    store: &Store,
+    request: &crate::domain::PrepareNextRunKnowledge,
+) -> Result<crate::domain::KnowledgePreviewRequest> {
+    if matches!(
+        request.action,
+        crate::domain::KnowledgePreparationAction::SaveAndContinueRework
+    ) {
+        store.require_execution_unheld("prepared knowledge continuation")?;
+    }
+    let mut connection = store.lock()?;
+    let transaction = connection.transaction()?;
+    require_supported_attempt_execution(&transaction, &request.parent_attempt_id)?;
+    require_workspace_execution_supported(&transaction, &request.task_id)?;
+    target_admission::current(&transaction, &request.parent_attempt_id)?;
+    next_run_preview_request(&transaction, request)
+}
+
+fn next_run_preview_request(
+    db: &Connection,
+    request: &crate::domain::PrepareNextRunKnowledge,
+) -> Result<crate::domain::KnowledgePreviewRequest> {
+    Ok(crate::domain::KnowledgePreviewRequest {
+        project_id: request.project_id.clone(),
+        consumer: crate::domain::KnowledgeConsumer::Task {
+            task_id: request.task_id.clone(),
+            parent_attempt_id: Some(request.parent_attempt_id.clone()),
+            continuation: Some(request.continuation_kind.clone()),
+            parent_binding_id: Some(request.parent_result_binding_id.clone()),
+        },
+        expected_consumer_version: request.expected_task_version,
+        user_text: crate::knowledge::task_knowledge_input_in(db, &request.task_id)?,
+        selection: request.selection.clone(),
+    })
+}
+
 fn prepare_next_run_knowledge(
     store: &Store,
     transaction: &Transaction<'_>,
@@ -19887,7 +20010,7 @@ fn prepare_next_run_knowledge(
     require_supported_attempt_execution(transaction, &request.parent_attempt_id)?;
     require_workspace_execution_supported(transaction, &request.task_id)?;
     target_admission::current(transaction, &request.parent_attempt_id)?;
-    use crate::domain::{KnowledgeConsumer, KnowledgePreparationAction, KnowledgePreviewRequest};
+    use crate::domain::KnowledgePreparationAction;
     use crate::knowledge::{NextRunAuthorization, NextRunKnowledge, TaskKnowledgeConfirmation};
     if serde_json::to_vec(request)?.len() > crate::knowledge::PREVIEW_REQUEST_BYTES {
         bail!("Shorten the input or select fewer entries")
@@ -20043,28 +20166,21 @@ fn prepare_next_run_knowledge(
         }
         _ => bail!("Select a supported next-run knowledge continuation"),
     };
-    let preview_request = KnowledgePreviewRequest {
-        project_id: request.project_id.clone(),
-        consumer: KnowledgeConsumer::Task {
-            task_id: request.task_id.clone(),
-            parent_attempt_id: Some(request.parent_attempt_id.clone()),
-            continuation: Some(request.continuation_kind.clone()),
-            parent_binding_id: Some(request.parent_result_binding_id.clone()),
-        },
-        expected_consumer_version: request.expected_task_version,
-        user_text: crate::knowledge::task_knowledge_input_in(transaction, &request.task_id)?,
-        selection: request.selection.clone(),
-    };
+    let preview_request = next_run_preview_request(transaction, request)?;
     crate::knowledge::validate_task_knowledge_consumer_in(transaction, &preview_request)?;
-    if crate::knowledge::knowledge_preview_in(transaction, &preview_request)?.fingerprint
-        != request.preview_fingerprint
+    let preview = crate::knowledge::knowledge_preview_in(transaction, &preview_request)?;
+    if preview.fingerprint != request.preview_fingerprint
+        || preview
+            .items
+            .iter()
+            .filter_map(|item| item.decision.as_ref())
+            .any(|facts| facts.review_binding_id != request.parent_review_binding_id)
     {
         bail!("Knowledge preview changed; preview and confirm the next run again")
     }
     if let Some(scope) =
         store.require_schedule_preparation_in(transaction, &request.parent_attempt_id)?
     {
-        let preview = crate::knowledge::knowledge_preview_in(transaction, &preview_request)?;
         require_schedule_knowledge_preview(&scope, &preview)?;
     }
     let preparation = NextRunKnowledge {

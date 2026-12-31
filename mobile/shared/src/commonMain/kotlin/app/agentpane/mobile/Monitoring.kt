@@ -168,6 +168,14 @@ internal fun Task.nextStep(features: Set<Feature>, detail: Detail? = null, pendi
     return accessNote?.let { "$action. $it" } ?: action
 }
 
+internal fun FrozenDecisions.historyLabel(now: Long): String {
+    val outcome = when (status) {
+        FrozenDecisionStatus.FROZEN -> if (count == 1) "1 decision included" else "$count decisions included"
+        FrozenDecisionStatus.OMITTED -> "0 decisions included · Selected decisions omitted"
+    }
+    return "$outcome · Saved ${age(frozenAt, now)}"
+}
+
 internal fun ReviewReason.explanation() = when (this) {
     ReviewReason.REVIEWER_EXITED -> "The reviewer stopped without a verdict."
     ReviewReason.DELIVERY_FAILED -> "The review request could not be delivered."
@@ -346,6 +354,12 @@ private fun TeamContent(
         Text(if (macOnly) "Task permissions · Mac only" else "Task permissions · ${detail.permissions.size}")
     }
     links()
+    detail.frozenDecisions?.let { frozen ->
+        Panel("Project decisions for this attempt") {
+            Text(frozen.historyLabel(now))
+            Caption("Saved history only. This does not show delivery or whether the decisions still apply.")
+        }
+    }
     Section("Team · ${detail.team.size}")
     if (detail.team.isEmpty()) Caption("No team activity reported for this attempt.")
     for (member in detail.team) {

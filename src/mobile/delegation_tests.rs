@@ -103,6 +103,14 @@ fn start_preview_does_not_offer_original_folder_or_an_attempted_task() -> Result
 
 #[test]
 fn selected_start_rejects_an_advanced_saved_branch_without_pinning_the_scheduler() -> Result<()> {
+    use crate::domain::{
+        DecisionUse, KnowledgeConsumer, KnowledgeDraftBody, KnowledgeMutation,
+        KnowledgeMutationRequest, KnowledgePreviewRequest, KnowledgeSelection,
+        KnowledgeSourceSelector, KnowledgeUserActor,
+    };
+    use crate::knowledge::{
+        knowledge_preview_in, task_knowledge_input_in, TaskKnowledgeConfirmation,
+    };
     use crate::snapshot::gitlink_tests::git;
     use crate::workspace::{branch, reservation};
 
@@ -162,6 +170,124 @@ fn selected_start_rejects_an_advanced_saved_branch_without_pinning_the_scheduler
         workflow::task_access::start_scope_hash(&db, "draft", 2)?,
         queued
     );
+    let mut monitor = scope();
+    monitor.config.features = vec![Feature::Monitor];
+    let refused = companion::dispatch(
+        &app,
+        &monitor,
+        &|| Ok(()),
+        serde_json::from_value(json!({
+            "mode":"read","project":"project","target":{"kind":"task","task":"draft"},
+            "body":{"feature":"start","payload":{"kind":"inspect"}}
+        }))?,
+    );
+    assert_eq!(failure(refused.unwrap_err()), Failure::Unauthorized);
+    let mutate = |operation: &str, mutation| {
+        app.store.knowledge_mutate(
+            &KnowledgeUserActor {
+                user_id: "user".into(),
+            },
+            &KnowledgeMutationRequest {
+                operation_id: operation.into(),
+                project_id: "project".into(),
+                mutation,
+            },
+        )
+    };
+    let note = mutate(
+        "note",
+        KnowledgeMutation::Draft {
+            entry_id: None,
+            expected_version: None,
+            body: KnowledgeDraftBody {
+                title: "Storage".into(),
+                statement: "Keep state in SQLite".into(),
+                category: "design".into(),
+                tags: vec![],
+                sources: vec![KnowledgeSourceSelector::UserAssertion],
+            },
+        },
+    )?;
+    let note = mutate(
+        "approve",
+        KnowledgeMutation::Approve {
+            entry_id: note.id.clone(),
+            expected_version: note.version,
+            revision_id: note.latest_draft_id.clone().context("draft")?,
+            replaces_revision_id: None,
+        },
+    )?;
+    let revision = note.approved_revision_id.clone().context("revision")?;
+    let observation = app
+        .store
+        .knowledge_freshness("project", &note.id, &revision)?;
+    let mut request = KnowledgePreviewRequest {
+        project_id: "project".into(),
+        consumer: KnowledgeConsumer::Task {
+            task_id: "draft".into(),
+            parent_attempt_id: None,
+            continuation: None,
+            parent_binding_id: None,
+        },
+        expected_consumer_version: 1,
+        user_text: task_knowledge_input_in(&db, "draft")?,
+        selection: vec![KnowledgeSelection {
+            decision: DecisionUse::Ordinary,
+            entry_id: note.id,
+            revision_id: revision,
+            expected_entry_version: note.version,
+            observation_fingerprint: observation.fingerprint,
+            acknowledged_warning: false,
+        }],
+    };
+    let mut record = |decision| -> Result<String> {
+        request.selection[0].decision = decision;
+        Ok(serde_json::to_string(&TaskKnowledgeConfirmation {
+            preview_fingerprint: app.store.knowledge_preview(&request)?.fingerprint,
+            request: request.clone(),
+        })?)
+    };
+    let ordinary = record(DecisionUse::Ordinary)?;
+    let marked = record(DecisionUse::V1)?;
+    let mut stale = vec![current.scope.clone()];
+    for (selected, version) in [(Some(&ordinary), 1), (Some(&marked), 1), (None, 2)] {
+        let tx = db.transaction()?;
+        if let Some(selected) = selected {
+            tx.execute(
+                "UPDATE tasks SET knowledge_selection_json=?1 WHERE id='draft'",
+                [selected],
+            )?;
+            let saved: String = tx.query_row(
+                "SELECT knowledge_selection_json FROM tasks WHERE id='draft'",
+                [],
+                |row| row.get(0),
+            )?;
+            let saved: TaskKnowledgeConfirmation = serde_json::from_str(&saved)?;
+            assert_eq!(
+                knowledge_preview_in(&tx, &saved.request)?.fingerprint,
+                saved.preview_fingerprint
+            );
+        } else {
+            tx.execute("UPDATE tasks SET version=version+1 WHERE id='draft'", [])?;
+        }
+        let saved: i64 = tx.query_row("SELECT version FROM tasks WHERE id='draft'", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(saved, version);
+        let changed = workflow::delegation::review_start(&tx, "draft", saved)?;
+        assert_eq!(changed.starting_branch, current.starting_branch);
+        assert_eq!(changed.starting_commit, current.starting_commit);
+        assert_eq!(changed.task_branch, current.task_branch);
+        for scope in &stale {
+            assert_eq!(
+                failure(workflow::mobile::confirm_start(&changed, scope).unwrap_err()),
+                Failure::Replaced
+            );
+        }
+        workflow::mobile::confirm_start(&changed, &changed.scope)?;
+        stale.push(changed.scope);
+        tx.rollback()?;
+    }
     let confirmed = &current.starting_commit;
     let tx = db.transaction()?;
     let queue = reservation::prepare_reviewed_start(&tx, "draft")?;
