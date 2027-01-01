@@ -313,7 +313,7 @@ private struct QueueRow: View {
 
     var body: some View {
         let step = owner.step(at: now)
-        let next = "Next · " + step.owner.rawValue + " · " + step.next
+        let next = "Next · " + step.owner.displayName + " · " + step.next
         let extra = row.group == .waiting && !status.contains(row.summary) && row.summary != step.reason ? row.summary : nil
         let reason = step.reason.flatMap { status.contains($0) || extra?.contains($0) == true ? nil : $0 }
         let change = row.progress?.lastStep

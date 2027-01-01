@@ -229,11 +229,6 @@ struct DesktopShell: View {
     }
 }
 
-private struct NoticeHeight: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
 @MainActor
 private struct StudioWorkspace: View {
     @ObservedObject var model: DesktopModel
@@ -359,12 +354,14 @@ private struct StudioWorkspace: View {
                 }
             }
             .frame(maxWidth: .infinity)
+            // A preference sent from inside the scroll view can leave it at zero height, so the content reports directly.
             .background(GeometryReader { proxy in
-                Color.clear.preference(key: NoticeHeight.self, value: proxy.size.height)
+                Color.clear
+                    .onAppear { noticeHeight = proxy.size.height }
+                    .onChange(of: proxy.size.height) { noticeHeight = $0 }
             })
         }
         .frame(height: min(noticeHeight, 178))
-        .onPreferenceChange(NoticeHeight.self) { noticeHeight = $0 }
     }
 
     @ViewBuilder private var chatNotices: some View {

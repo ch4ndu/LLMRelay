@@ -180,7 +180,7 @@ private struct TaskPage: View {
         let opensTask = step.next == QueueEntry.openTask
         if opensTask && step.owner == .unknown { return nil }
         let action = opensTask ? step.reason : step.next
-        return ["Next", step.owner.rawValue, action].compactMap { $0 }.joined(separator: " · ")
+        return ["Next", step.owner.displayName, action].compactMap { $0 }.joined(separator: " · ")
     }
 
     private var tabs: some View {

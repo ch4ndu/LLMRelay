@@ -285,6 +285,10 @@ struct QueueEntry: Identifiable {
     }
 }
 
+extension QueueProgress.Owner {
+    var displayName: String { self == .service ? "Argus Prime" : rawValue }
+}
+
 struct QueueFilters: Equatable {
     var search = ""
     var workflow = ""
