@@ -15,8 +15,10 @@ struct MacFixtures {
                 queue()
             } else if arguments == ["watch"] {
                 try watch()
+            } else if arguments == ["reads"] {
+                try readDecisions()
             } else {
-                let usage = "Usage: check-macos-fixtures background | trip-roles | slack <fixture.json> | queue | watch\n"
+                let usage = "Usage: check-macos-fixtures background | trip-roles | slack <fixture.json> | queue | watch | reads\n"
                 FileHandle.standardError.write(Data(usage.utf8))
                 exit(2)
             }
@@ -564,6 +566,45 @@ struct MacFixtures {
         input.discardPending()
         precondition(input.queued == 0 && input.sending == 2 && input.next(in: display, decide: decide) == nil)
         print("Watch fixture passed")
+    }
+
+    private static func readDecisions() throws {
+        let identity = DesktopIdentity(instanceKey: "local", incarnation: "one")
+        let restarted = DesktopIdentity(instanceKey: "local", incarnation: "two")
+        func row(_ state: String) throws -> ReadRequestRow {
+            let value: J = ["request": "r", "label": "ABCD-1234", "state": .string(state),
+                            "requested": ["tasks": false, "search": false, "export": false]]
+            return try JSONDecoder().decode(ReadRequestRow.self, from: JSONEncoder().encode(value))
+        }
+        let cases: [(ApplicationReadRequest, [String], [String])] = [
+            (.allow(request: "r", review: "v", revision: "h"), ["pending"], ["allowed", "expired", "changed"]),
+            (.deny(request: "r"), ["pending"], ["denied", "expired"]),
+            (.stop(request: "r"), ["pending", "allowed"], ["stopped", "expired"])
+        ]
+        for (request, unconfirmed, conclusive) in cases {
+            var sent = UnresolvedReadDecisions()
+            sent.record(.list, code: "", identity: identity)
+            precondition(sent.entries.isEmpty)
+            sent.record(request, code: "ABCD-1234", identity: identity)
+            let original = sent
+            func settled(_ rows: [ReadRequestRow], by service: DesktopIdentity) -> (UnresolvedReadDecisions, [String]) {
+                var checked = original
+                let closed = checked.settle(with: rows, from: service)
+                return (checked, closed)
+            }
+            for state in unconfirmed {
+                let (checked, closed) = settled([try row(state)], by: identity)
+                precondition(checked == original && closed.isEmpty, "\(state) settled a choice")
+            }
+            for state in conclusive {
+                let rows = [try row(state)]
+                let (other, _) = settled(rows, by: restarted), (checked, closed) = settled(rows, by: identity)
+                precondition(other == original && checked.entries.isEmpty && closed.isEmpty, "\(state) was misread")
+            }
+            let (other, unknown) = settled([], by: restarted), (checked, closed) = settled([], by: identity)
+            precondition(other == original && unknown.isEmpty && checked.entries.isEmpty && closed == ["ABCD-1234"])
+        }
+        print("Read decision checks passed")
     }
 
     private static func queue() {

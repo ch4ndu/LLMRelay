@@ -793,6 +793,8 @@ private struct ProjectDetails: View {
                 }.accessibilityElement(children: .contain).accessibilityLabel("Project section")
             }
             Button("Refresh") { model.refresh() }.desktopAction(.secondary).disabled(model.busy || model.showingRefresh)
+            ApplicationReadsButton(model: model, project: project)
+                .id([model.generation.uuidString, project.id])
             if model.task["project_id"] == project["id"] {
                 Button("Return to task") {
                     model.openOverview(.inbox, revision: context.state["revision"].text, project: project.id, task: model.taskID)

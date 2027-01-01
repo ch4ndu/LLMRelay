@@ -16,6 +16,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod projection;
+pub(crate) use projection::DisplayInspections;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -857,17 +860,13 @@ pub(crate) fn tree_inventory(
     Ok((inputs, total))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn inspect_inputs(
-    db: &Connection,
-    task: &str,
-    project: &str,
-    repo: &RepositoryInfo,
-    selected: &str,
-    reference: &str,
-    explicit: bool,
-    live: bool,
-) -> Result<(BTreeMap<String, String>, u64, bool)> {
+#[derive(PartialEq)]
+struct ConfiguredInputs {
+    guides: BTreeSet<String>,
+    watched: BTreeSet<String>,
+}
+
+fn configured_inputs(db: &Connection, task: &str, project: &str) -> Result<ConfiguredInputs> {
     let guides = guidance(db, task, project)?;
     let mut watched = guides.clone();
     let mut checks = db.prepare(
@@ -892,6 +891,21 @@ fn inspect_inputs(
         );
         watched.insert(path);
     }
+    Ok(ConfiguredInputs { guides, watched })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_inputs(
+    db: &Connection,
+    task: &str,
+    project: &str,
+    repo: &RepositoryInfo,
+    selected: &str,
+    reference: &str,
+    explicit: bool,
+    live: bool,
+) -> Result<(BTreeMap<String, String>, u64, bool)> {
+    let ConfiguredInputs { guides, watched } = configured_inputs(db, task, project)?;
     let (mut inputs, bytes) = tree(repo, selected, &watched)?;
     let inputs_changed =
         selected != reference && !explicit && tree(repo, reference, &watched)?.0 != inputs;
@@ -965,6 +979,11 @@ struct Candidate {
 
 pub(crate) struct Inspection {
     task: String,
+    observed: Observed,
+}
+
+/// Checkout evidence that names no task. Only `Inspection` can bind it to one.
+struct Observed {
     project: String,
     branch: String,
     head: String,
@@ -978,35 +997,46 @@ pub(crate) struct Inspection {
 }
 
 impl Inspection {
-    fn bind(mut self, db: &Connection, task: &str) -> Result<Candidate> {
+    fn bind_unchanged(self, db: &Connection, task: &str) -> Result<Candidate> {
+        ensure!(
+            !self.observed.inputs_changed,
+            "Project instructions, scripts or package files changed. Review workspace setup."
+        );
+        self.bind(db, task)
+    }
+
+    fn bind(self, db: &Connection, task: &str) -> Result<Candidate> {
+        let mut observed = self.observed;
         ensure!(
             self.task == task
                 && db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND project_id=?2)",
-                    params![task, self.project],
+                    params![task, observed.project],
                     |r| r.get::<_, bool>(0)
                 )?,
             "The workspace selection changed. Review the task again."
         );
         let policy = policy(db, task)?;
-        self.inputs
+        observed
+            .inputs
             .insert("AgentPane/agents".into(), agents(db, task)?);
-        self.inputs
+        observed
+            .inputs
             .insert("AgentPane/task-policy".into(), policy.clone());
         Ok(Candidate {
             review: Review {
                 input: None,
-                checkout: self.checkout,
-                branch: self.branch,
-                base: self.head,
+                checkout: observed.checkout,
+                branch: observed.branch,
+                base: observed.head,
                 policy,
-                inputs: self.inputs,
-                delivery_copy: !self.copies.is_empty() || !self.commands.is_empty(),
-                copies: self.copies,
-                commands: self.commands,
+                inputs: observed.inputs,
+                delivery_copy: !observed.copies.is_empty() || !observed.commands.is_empty(),
+                copies: observed.copies,
+                commands: observed.commands,
             },
-            free: self.free,
-            required: self.required,
+            free: observed.free,
+            required: observed.required,
         })
     }
 
@@ -1015,7 +1045,7 @@ impl Inspection {
         // must still match the registered inputs before automatic setup.
         ensure!(
             ordinary(tx, task)?
-                && self.free >= self.required
+                && self.observed.free >= self.observed.required
                 && tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM task_starting_branches b
                      JOIN task_workflow_selections s ON s.task_id=b.task_id
@@ -1023,7 +1053,12 @@ impl Inspection {
                      WHERE b.task_id=?1 AND b.branch=?2 AND b.selected_tip=?3 AND s.family='trip'
                        AND (NOT ?4 OR (t.lifecycle='backlog' AND t.ready_at IS NULL
                          AND s.admission_state='draft' AND s.allow_parallel=0)))",
-                    params![task, self.branch, self.head, self.inputs_changed],
+                    params![
+                        task,
+                        self.observed.branch,
+                        self.observed.head,
+                        self.observed.inputs_changed
+                    ],
                     |r| r.get::<_, bool>(0)
                 )?,
             "Review the new task workspace before queuing."
@@ -1075,14 +1110,27 @@ fn candidate(
         })?;
     let (repo, reference) = starting_project(db, &project, task)?;
     let choice = super::branch::selected(db, task, &repo, requested, explicit)?;
-    let inspection = inspect_candidate(
+    inspect_candidate(
         db, task, &project, repo, reference, choice, files, commands, explicit,
-    )?;
+    )?
+    .bind_unchanged(db, task)
+}
+
+fn require_available(
+    db: &Connection,
+    task: &str,
+    repo: &RepositoryInfo,
+    reference: &str,
+    head: &str,
+    explicit: bool,
+) -> Result<Value> {
+    let checkout = checkout_identity(repo)?;
+    super::branch::available(db, repo, task, head)?;
     ensure!(
-        !inspection.inputs_changed,
-        "Project instructions, scripts or package files changed. Review workspace setup."
+        explicit || super::is_ancestor(repo, reference, head)?,
+        "The branch history changed. Review workspace setup before queuing."
     );
-    inspection.bind(db, task)
+    Ok(checkout)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1092,26 +1140,42 @@ fn inspect_candidate(
     project: &str,
     repo: RepositoryInfo,
     reference: String,
-    (branch, head): (String, String),
+    choice: (String, String),
     files: &[String],
     commands: &[String],
     explicit: bool,
 ) -> Result<Inspection> {
-    let checkout = checkout_identity(&repo)?;
-    super::branch::available(db, &repo, task, &head)?;
-    ensure!(
-        explicit || super::is_ancestor(&repo, &reference, &head)?,
-        "The branch history changed. Review workspace setup before queuing."
-    );
+    let checkout = require_available(db, task, &repo, &reference, &choice.1, explicit)?;
+    Ok(Inspection {
+        task: task.to_owned(),
+        observed: observe(
+            db, task, project, &repo, checkout, &reference, choice, files, commands, explicit,
+        )?,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe(
+    db: &Connection,
+    task: &str,
+    project: &str,
+    repo: &RepositoryInfo,
+    checkout: Value,
+    reference: &str,
+    (branch, head): (String, String),
+    files: &[String],
+    commands: &[String],
+    explicit: bool,
+) -> Result<Observed> {
     let mut extra = files.to_vec();
     if !commands.is_empty() {
         extra.push(setup::OUTPUT.into());
     }
     let live = repo.head == head && repo.branch.as_deref() == Some(branch.as_str());
-    check_checkout(&repo, &head, &extra, live)?;
+    check_checkout(repo, &head, &extra, live)?;
     let (mut inputs, size, inputs_changed) =
-        inspect_inputs(db, task, project, &repo, &head, &reference, explicit, live)?;
-    let commit = crate::delivery::round::policy(&repo, storage(db)?)?;
+        inspect_inputs(db, task, project, repo, &head, reference, explicit, live)?;
+    let commit = crate::delivery::round::policy(repo, storage(db)?)?;
     ensure!(!cfg!(target_os="macos") || (files.is_empty() && commands.is_empty()) ||
         Path::new("/usr/bin/sandbox-exec").is_file(),
         "Private setup needs the Mac sandbox for isolated checks. Review the selected files and commands.");
@@ -1129,7 +1193,7 @@ fn inspect_candidate(
         inputs.keys().all(|name| setup::safe_label(name)),
         "A project input name cannot be shown safely. Check the project files and settings."
     );
-    let (copies, script) = setup::inspect_choices(&repo, &head, files, commands, live)?;
+    let (copies, script) = setup::inspect_choices(repo, &head, files, commands, live)?;
     if let Some(script) = script {
         inputs.insert(setup::SCRIPT_INPUT.into(), script);
     }
@@ -1165,8 +1229,7 @@ fn inspect_candidate(
             && super::branch::tip(&after, &branch)? == head,
         "The project changed while reviewing the workspace. Preview again."
     );
-    Ok(Inspection {
-        task: task.to_owned(),
+    Ok(Observed {
         project: project.to_owned(),
         checkout,
         branch,

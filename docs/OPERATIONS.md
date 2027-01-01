@@ -644,6 +644,76 @@ A `--view-only` attachment reads captured output without requesting or renewing 
 
 Attaching does not launch another agent or resume an ended conversation. It stays bound to the exact session generation and transcript epoch; a service restart or replacement requires a new attachment after the appropriate recovery action. A control client renews its input lease while connected and releases it on normal detach. A connection that stops sending requests for 90 seconds is closed and its attachment ownership is released; normal output polling keeps a healthy attachment connected even when the agent is quiet. If ownership is lost, it becomes view-only and does not silently take control again. Output retained after a normal provider exit can drain to an already connected client, but a new live attachment requires a running session. A capture-gap message means older output was removed by bounded retention.
 
+## Share project reads with a local tool
+
+A command or MCP client on this Mac can ask to read one project. You review
+and approve each request in the Mac app. See
+[Shared read authority](SECURITY.md#shared-read-authority) for what is shared
+and what the approval covers.
+
+Install AgentPane in `/Applications` or `~/Applications` and start its
+[background service](#background-service-and-menu-bar). The app, its bundled
+command and the service must come from the same version and use the same data
+folder. Add `--data-dir /absolute/path` after `read` or `mcp` for a folder
+other than the usual one. A copied command, a different build or a foreground
+`agentpane serve` cannot use shared reads.
+
+1. Start a request and leave it running. Leave out any option you don't need.
+   The project name is always included.
+
+   ```sh
+   /Applications/AgentPane.app/Contents/Helpers/agentpane read --tasks --search --export
+   ```
+
+2. In the Mac app, open **Projects**, select the project and choose
+   **Project settings**, then **Read access**. Choose **Refresh** if the
+   request is missing, then **Review**.
+3. Compare the request code with the one your command or tool shows. If they
+   differ or you didn't start the request, choose **Deny request**.
+4. Confirm that the codes match, turn on the parts to share and choose
+   **Review information**. Check the listed information, then choose
+   **Allow reading**.
+5. Enter one JSON request per line in the command.
+
+   ```jsonl
+   {"kind":"status"}
+   {"kind":"read","query":{"operation":"list","category":"tasks"}}
+   {"kind":"read","query":{"operation":"search","category":"tasks","text":"release"}}
+   {"kind":"read","query":{"operation":"export","category":"project"}}
+   ```
+
+Use `detail` with a returned `reference` for one item. Pages hold up to 25
+rows. To continue, repeat the same query with `next_cursor` as its `cursor`.
+
+For a single result, pass the query with `--once`. Approve the request, then
+press Return in the terminal. The command prints one result and exits.
+
+```sh
+/Applications/AgentPane.app/Contents/Helpers/agentpane read --tasks \
+  --once '{"operation":"list","category":"tasks"}'
+```
+
+For an MCP client that starts local servers over standard input and output,
+set the command to the same bundled `agentpane` path with the argument `mcp`.
+The client calls `request_access` and shows you the code. After you approve,
+it can use `read_shared`. `access_status` shows the decision and time left.
+Each server process can make one request. Restart the server to ask again.
+
+A request waits up to 5 minutes. Approved access lasts up to 10 minutes and
+cannot be extended. Up to four requests can be open at once. Choose
+**Stop sharing** to end access sooner. Closing the **Read access** window
+leaves it on.
+
+| If this happens | Do this |
+| --- | --- |
+| Shared reads are unavailable | Check the install location, versions and service. Reopen the app and restart the command after an update. |
+| The request expired, was denied or was stopped | Start a new request. |
+| The shared information changed | Start a new request and review the current information. If you haven't approved yet, refresh and review again. |
+| The command, MCP server or service stopped | Start it again and make a new request. Earlier approval does not carry over. |
+| The Mac app could not confirm your decision | Check the status it shows, or choose **Refresh**. Sharing may be on. Choose **Stop sharing** if you don't want it. AgentPane does not resend the decision. |
+| The Mac app disconnects while **Read access** is open | You can still choose **Close**, but sharing may stay on. After the app reconnects, choose **Refresh** and check the request code. If the window closed, open **Read access** again from **Project settings**. |
+| The information could not be read | The project may exceed the limit of 512 tasks. Request the project name without tasks. |
+
 ## Saved drafts
 
 **Tasks → Ideas** separates unfinished edits on this Mac from ideas saved
@@ -2122,6 +2192,7 @@ absolute data directory as the app. A group’s options can precede the action.
 | `database` | Use `inspect`, `check`, `backup`, `verify` and `restore` for maintenance. Review restore holds before `settle-provider-validation` or `release-hold`. |
 | `restart-preview`, `resume-work` | Check interrupted sessions before requesting a resume. |
 | `attach` | Watch a session and request keyboard control. |
+| `read`, `mcp` | [Request temporary project reads](#share-project-reads-with-a-local-tool) that you approve in the Mac app. |
 | `capability` | Inspect with `list`, `inspect` and `transcript`. Manage sessions via `launch`, `workflow-launch`, `resume`, `interrupt`, `resize` and `record-proof`. Keyboard operations are `acquire-input`, `renew-input`, `takeover-input`, `send-input`, `release-input` and `return-keyboard`. |
 | `workflow` | Configure Single agent with `save-configuration`, `save-profile`, `prepare-admission`, `probe-admission`, `activate-admission` and `set-default`. Manage work with `create-task`, `set-task-workflow`, `authorize-check`, `resume`, `accept` and `request-rework`. |
 | `apply` | Send one human command as JSON. Inspect its contents and target first. |

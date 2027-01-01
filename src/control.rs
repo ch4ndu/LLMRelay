@@ -22,7 +22,13 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, TryAcquireError};
 
+mod application_reads;
 mod connection;
+
+pub(crate) use application_reads::{
+    DesktopRelease, ReaderConnection, ReaderFailure, ReaderReply, ReaderRequest, VerifiedPeer,
+    MAX_READER_REQUEST_BYTES,
+};
 
 // Bounds apply to JSON payload bytes; the newline is framing.
 pub(crate) const MAX_CONTROL_REQUEST_BYTES: usize = 1024 * 1024;
@@ -657,6 +663,9 @@ fn release_attachment_lease(app: &Application, binding: &AttachmentBinding, leas
 impl ConnectionState {
     fn admit_request(&self, negotiated: &Declaration, request: &ControlRequest) -> Result<()> {
         if !control_request_allowed(negotiated.client_kind, request) {
+            if negotiated.client_kind == ClientKind::SharedReader {
+                bail!("Shared readers may only use shared read requests")
+            }
             bail!("Attachment clients may only use attachment requests")
         }
         if (matches!(request, ControlRequest::ChatPlanStatus { .. })
@@ -701,6 +710,11 @@ impl ConnectionState {
             if self.attachment.is_some() {
                 bail!("An attached connection cannot use desktop operations")
             }
+        }
+        let decides_reads = matches!(request, ControlRequest::Desktop { request, .. }
+            if request.path == application_reads::ADMIN_PATH);
+        if decides_reads != negotiated.declares_exactly(protocol::READ_ADMIN_FEATURES) {
+            bail!("Read access decisions require their own read_admin_v1 connection")
         }
         Ok(())
     }
@@ -1432,12 +1446,14 @@ async fn dispatch_desktop(
             ));
         };
         let incarnation = request.incarnation.clone();
-        let response = crate::server::desktop::authenticated(
-            app,
-            &features,
-            request,
-            DesktopPeer(&connection.peer_identity),
-        );
+        let peer = DesktopPeer(&connection.peer_identity);
+        let response = if request.path == application_reads::ADMIN_PATH {
+            // The general desktop route also serves command-line helpers.
+            let actor = VerifiedPeer::mac_app(app, connection.admission.as_ref());
+            crate::server::desktop::decide_reads(app, peer, actor, request)
+        } else {
+            crate::server::desktop::authenticated(app, &features, request, peer)
+        };
         let retained_permit = if work == ControlWork::DesktopState && admission.1.is_none() {
             Some(admission.0)
         } else {
@@ -1464,7 +1480,7 @@ async fn desktop_frame(
     instance_key: String,
     request: DesktopRequest,
     processing: Processing,
-) -> Result<(Vec<u8>, bool)> {
+) -> Result<(Vec<u8>, bool, Option<DesktopRelease>)> {
     let dispatch = dispatch_desktop(
         app,
         connection,
@@ -1474,7 +1490,14 @@ async fn desktop_frame(
         &processing,
     )
     .await?;
-    desktop_reply(app, connection, dispatch, processing.stop).await
+    let release = match &dispatch {
+        DesktopDispatch::Dispatched { response, .. } => {
+            response.extensions().get::<DesktopRelease>().cloned()
+        }
+        DesktopDispatch::Refused(_) => None,
+    };
+    let (frame, ok) = desktop_reply(app, connection, dispatch, processing.stop).await?;
+    Ok((frame, ok, release))
 }
 
 // A buffered body completes on its first poll. A suspended body must not hold worker capacity.
@@ -1720,7 +1743,7 @@ async fn serve_connection(
         let negotiation = hello.and_then(|hello| {
             if !matches!(
                 hello.declaration.client_kind,
-                ClientKind::HumanCli | ClientKind::Attachment
+                ClientKind::HumanCli | ClientKind::Attachment | ClientKind::SharedReader
             ) {
                 return Err(protocol::ProtocolError::new(
                     "wrong_client_kind",
@@ -1737,7 +1760,12 @@ async fn serve_connection(
                     .get("instance_id")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default();
-                let mut descriptor = protocol::Descriptor::new(instance_id.to_owned(), kind);
+                let public_id = if kind == ClientKind::SharedReader {
+                    uuid::Uuid::new_v4().to_string()
+                } else {
+                    instance_id.to_owned()
+                };
+                let mut descriptor = protocol::Descriptor::new(public_id, kind);
                 descriptor.supported_features = declaration.supported_features().to_vec();
                 let mut response = serde_json::json!({"ok":true,"descriptor":descriptor});
                 // Watch verifies the selected service before requesting a PTY.
@@ -1761,6 +1789,18 @@ async fn serve_connection(
                 return Ok(());
             }
         };
+        if negotiated.client_kind == ClientKind::SharedReader {
+            return application_reads::serve_reader(
+                &app,
+                connection.admission.clone(),
+                &mut reader,
+                writer,
+                &mut stop,
+                &mut release,
+                idle_read_deadline,
+            )
+            .await;
+        }
         let desktop = negotiated
             .required_features
             .iter()
@@ -1834,9 +1874,13 @@ async fn serve_connection(
                 )
                 .await
                 {
-                    Ok((frame, ok)) => {
+                    Ok((frame, ok, None)) => {
                         let write = write_control_frame(writer, &frame).await;
                         request_time.written(write.map(|_| ok))?;
+                    }
+                    Ok((frame, ok, Some(release))) => {
+                        let write = release.write(&app, writer, frame).await;
+                        request_time.written(write.map(|sent| sent && ok))?;
                     }
                     Err(error) => {
                         let error = if reusable && error.is::<tokio::task::JoinError>() {
@@ -2773,8 +2817,10 @@ fn dispatch(
 }
 
 fn control_request_allowed(kind: ClientKind, request: &ControlRequest) -> bool {
-    kind != ClientKind::Attachment
-        || matches!(
+    match kind {
+        ClientKind::Browser | ClientKind::HumanCli => true,
+        ClientKind::SharedReader => false,
+        ClientKind::Attachment => matches!(
             request,
             ControlRequest::Attach { .. }
                 | ControlRequest::AttachmentTranscript { .. }
@@ -2785,7 +2831,8 @@ fn control_request_allowed(kind: ClientKind, request: &ControlRequest) -> bool {
                 | ControlRequest::AttachmentDetach { .. }
                 | ControlRequest::CmuxAttachmentFailed { .. }
                 | ControlRequest::CmuxSessionSurfaceFailed { .. }
-        )
+        ),
+    }
 }
 
 fn blocking_control_request(request: &ControlRequest) -> bool {
@@ -2979,10 +3026,18 @@ impl PeerAdmissionProof {
     fn revalidate_after_inventory(&mut self) -> Result<()> {
         self.audit_token.validate_live()
     }
+
+    fn executable_path(&self) -> Result<std::path::PathBuf> {
+        self.audit_token.executable_path()
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 impl PeerAdmissionProof {
+    fn executable_path(&self) -> Result<std::path::PathBuf> {
+        bail!("verifying the control client requires the supported macOS audit-token connector")
+    }
+
     fn revalidate_after_inventory(&mut self) -> Result<()> {
         bail!("verifying the control client requires the supported macOS audit-token connector")
     }
@@ -3041,7 +3096,13 @@ impl AuditToken {
         Ok(pid as u32)
     }
 
-    pub(crate) fn validate_live(mut self) -> Result<()> {
+    pub(crate) fn validate_live(self) -> Result<()> {
+        self.executable_path().map(|_| ())
+    }
+
+    /// The kernel resolves the token's exact process generation, never a reused PID.
+    fn executable_path(mut self) -> Result<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
         let mut path = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         let length = unsafe {
             proc_pidpath_audittoken(&mut self, path.as_mut_ptr().cast(), path.len() as u32)
@@ -3050,7 +3111,10 @@ impl AuditToken {
             return Err(std::io::Error::last_os_error())
                 .context("kernel validation of peer audit token");
         }
-        Ok(())
+        let path = path
+            .get(..length as usize)
+            .context("peer executable path has an unexpected size")?;
+        Ok(std::ffi::OsStr::from_bytes(path).into())
     }
 }
 
@@ -4482,6 +4546,47 @@ mod tests {
             .unwrap_err();
             assert!(error.to_string().contains("audit-token admission proof"));
         }
+        let mut reads = request.clone();
+        if let ControlRequest::Desktop { request, .. } = &mut reads {
+            request.method = "POST".into();
+            request.path = application_reads::ADMIN_PATH.into();
+        }
+        let declare = |client_kind, features: &[&str]| Declaration {
+            generation: protocol::GENERATION,
+            client_kind,
+            required_features: features.iter().map(|f| f.to_string()).collect(),
+        };
+        let admin = declare(ClientKind::HumanCli, protocol::READ_ADMIN_FEATURES);
+        assert!(protocol::validate(&admin, ClientKind::HumanCli).is_ok());
+        connection.admit_request(&admin, &reads)?;
+        assert!(connection.admit_request(&admin, &request).is_err());
+        for missing in protocol::READ_ADMIN_FEATURES {
+            let mut partial = declare(ClientKind::HumanCli, protocol::READ_ADMIN_FEATURES);
+            partial.required_features.retain(|f| f != missing);
+            assert!(connection.admit_request(&partial, &reads).is_err());
+            // Without read_admin_v1 this is an ordinary desktop declaration.
+            assert_eq!(
+                protocol::validate(&partial, ClientKind::HumanCli).is_ok(),
+                *missing == protocol::READ_ADMIN_FEATURE
+            );
+        }
+        for (features, accepted) in [
+            (&["application_reads_v1"][..], true),
+            (&[][..], false),
+            (&["application_reads_v1", "control_requests_v1"][..], false),
+        ] {
+            let reader = declare(ClientKind::SharedReader, features);
+            let validated = protocol::validate(&reader, ClientKind::SharedReader);
+            assert_eq!(validated.is_ok(), accepted);
+        }
+        let reader = declare(
+            ClientKind::SharedReader,
+            ClientKind::SharedReader.features(),
+        );
+        for generic in [&request, &reads] {
+            let refused = connection.admit_request(&reader, generic).unwrap_err();
+            assert!(refused.to_string().contains("Shared readers"));
+        }
         connection.attachment = Some(ConnectionAttachment {
             output: AttachmentOutput::default(),
             binding,
@@ -4817,6 +4922,7 @@ mod tests {
             ControlRequest::Stop { drain: false },
         ] {
             assert!(!control_request_allowed(ClientKind::Attachment, &request));
+            assert!(!control_request_allowed(ClientKind::SharedReader, &request));
             assert!(control_request_allowed(ClientKind::HumanCli, &request));
         }
         assert!(blocking_control_request(&ControlRequest::Status));
@@ -6927,6 +7033,137 @@ mod tests {
         current.set(true);
         assert!(admit_human_control(peer, |_| Ok(true), || Ok(()), |_| Ok(())).is_err());
         crate::supervisor::assert_paired_cmux_generation_contract();
+    }
+
+    #[tokio::test]
+    async fn shared_read_deadlines_are_fixed_and_late_frames_stay_private() -> Result<()> {
+        use super::application_reads::{release_frame, Released};
+        use crate::operations::application_reads::{
+            Access, Audience, ReadQuery, ReadRefusal, ReadState, Registry,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        const CLOCK_FAILED: u64 = u64::MAX;
+        let (root, app, _) = tokio::task::spawn_blocking(control_test_application).await?;
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let source = Arc::clone(&elapsed);
+        let requests = Arc::new(Registry::<()>::with_clock(Box::new(move || {
+            let seconds = source.load(Ordering::SeqCst);
+            (seconds != CLOCK_FAILED).then(|| Duration::from_secs(seconds))
+        })));
+        let access = Access {
+            tasks: true,
+            search: false,
+            export: false,
+        };
+        let at = |seconds| elapsed.store(seconds, Ordering::SeqCst);
+        let state = |id: &str, seconds| {
+            at(seconds);
+            requests.status(id).map(|s| s.state)
+        };
+        let propose = |id: &str| -> Result<_> {
+            let (review, handoff) =
+                requests.propose(&app.store, id, "project".into(), 1, access)?;
+            let token = review["request"]["shared"]["review"]
+                .as_str()
+                .context("review")?;
+            Ok((token.to_owned(), handoff))
+        };
+        let waiting = requests.open(access, Arc::new(()))?;
+        assert_eq!(state(waiting.id(), 299)?, ReadState::Pending);
+        assert_eq!(state(waiting.id(), 300)?, ReadState::Expired);
+
+        let undecided = requests.open(access, Arc::new(()))?;
+        let (review, mac_view) = propose(undecided.id())?;
+        let (server, mut client) = UnixStream::pair()?;
+        let (_, mut writer) = server.into_split();
+        writer.writable().await?;
+        let after_sleep = 30_000;
+        at(after_sleep);
+        let late = release_frame(&mut writer, b"review", &mac_view, || Ok(())).await?;
+        assert_eq!(late, Released::Refused(ReadRefusal::Ended));
+        drop(writer);
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await?;
+        assert!(received.is_empty());
+        let approval = requests.allow(undecided.id(), &review);
+        assert_eq!(approval, Err(ReadRefusal::Ended));
+        assert_eq!(state(undecided.id(), after_sleep)?, ReadState::Expired);
+
+        let list: ReadQuery =
+            serde_json::from_value(serde_json::json!({"operation":"list","category":"tasks"}))?;
+        for (ending, refusal, opened) in [
+            ("stopped", ReadRefusal::Ended, 40_000),
+            ("expired", ReadRefusal::Ended, 50_000),
+            ("changed", ReadRefusal::Changed, 60_000),
+        ] {
+            at(opened);
+            let reader = requests.open(access, Arc::new(()))?;
+            let id = reader.id().to_owned();
+            let read = || requests.read(&app.store, &id, Audience::Reader, &list);
+            let (review, _) = propose(&id)?;
+            assert_eq!(read().err(), Some(ReadRefusal::Pending));
+            at(opened + 60);
+            requests.allow(&id, &review)?;
+            assert_eq!(state(&id, opened + 659)?, ReadState::Allowed);
+            let (answer, handoff) = read()?;
+            let frame = serde_json::to_vec(&answer)?;
+            let (server, mut client) = UnixStream::pair()?;
+            let (_, mut writer) = server.into_split();
+            writer.writable().await?;
+            assert_eq!(handoff.recheck(&app.store), Ok(()));
+            let sent = release_frame(&mut writer, &frame, &handoff, || Ok(())).await?;
+            assert_eq!(sent, Released::Sent);
+            match ending {
+                "stopped" => {
+                    requests.stop(&id)?;
+                    requests.stop(&id)?;
+                }
+                "expired" => {
+                    at(opened + 660);
+                    assert_eq!(handoff.publish(|| ()), Err(refusal));
+                }
+                _ => {
+                    app.store.lock()?.execute(
+                        "UPDATE tasks SET title='Renamed',version=version+1 WHERE id='task'",
+                        [],
+                    )?;
+                }
+            }
+            assert_eq!(handoff.recheck(&app.store), Err(refusal));
+            let late = release_frame(&mut writer, &frame, &handoff, || Ok(())).await?;
+            assert_eq!(late, Released::Refused(refusal));
+            drop(writer);
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await?;
+            assert_eq!(received, frame);
+            drop(reader);
+            assert_eq!(state(&id, opened + 660), Err(ReadRefusal::Ended));
+        }
+
+        let now = 70_000;
+        at(now);
+        let reader = requests.open(access, Arc::new(()))?;
+        let (review, _) = propose(reader.id())?;
+        at(CLOCK_FAILED);
+        let approval = requests.allow(reader.id(), &review);
+        assert_eq!(approval, Err(ReadRefusal::Unavailable));
+        at(now);
+        requests.allow(reader.id(), &review)?;
+        let (_, handoff) = requests.read(&app.store, reader.id(), Audience::Reader, &list)?;
+        for unusable in [CLOCK_FAILED, now - 1] {
+            assert_eq!(state(reader.id(), unusable), Err(ReadRefusal::Unavailable));
+            assert_eq!(handoff.publish(|| ()), Err(ReadRefusal::Unavailable));
+        }
+        requests.stop(reader.id())?;
+        assert_eq!(state(reader.id(), now)?, ReadState::Stopped);
+        at(CLOCK_FAILED - 1);
+        let overflow = requests.open(access, Arc::new(())).err();
+        assert_eq!(overflow, Some(ReadRefusal::Unavailable));
+        tokio::fs::remove_dir(&app.paths.socket_dir).await?;
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
     }
 
     #[test]

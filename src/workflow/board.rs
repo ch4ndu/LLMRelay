@@ -547,7 +547,7 @@ pub(crate) fn page(store: &Store, incarnation: &str, body: Value) -> Result<Page
 }
 
 // Must hide the same archived tasks and agent checks as the full projection.
-const VISIBLE_TASKS: &str = "WITH listed_checks AS MATERIALIZED (
+pub(crate) const VISIBLE_TASKS: &str = "WITH listed_checks AS MATERIALIZED (
         SELECT probe_task_id AS id FROM profile_admissions
         WHERE project_id=?1 AND probe_task_id IS NOT NULL AND (state='activated'
           OR id IN (SELECT id FROM profile_admissions WHERE project_id=?1

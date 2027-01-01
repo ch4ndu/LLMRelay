@@ -18,8 +18,11 @@ use axum::Json;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
+mod application_reads;
 mod inspection;
 mod mobile;
+
+pub(crate) use application_reads::decide_reads;
 
 pub(crate) fn desktop_state(app: &Application, access: Result<()>) -> Result<Value> {
     let verified = app.scheduler.folders.verified(&app.store)?;

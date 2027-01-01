@@ -204,6 +204,9 @@ private final class CommandRunner: Sendable {
                         if request["path"].oneOf("/api/chat/read", "/api/chat/terminal") {
                             data = try TerminalSocket.chatDesktop(request, root: root, identity: identity,
                                                                   cancellation: cancellation, deadline: deadline)
+                        } else if request["path"] == "/desktop/reads" {
+                            data = try TerminalSocket.applicationReads(request, root: root, identity: identity,
+                                                                       cancellation: cancellation, deadline: deadline)
                         } else {
                             data = try self.invoke(root: root, expectedInstanceKey: identity.instanceKey, arguments: ["desktop"],
                                                    input: input, cancellation: cancellation, desktopTimeout: timeout)

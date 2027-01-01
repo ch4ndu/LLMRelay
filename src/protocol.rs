@@ -20,6 +20,16 @@ pub const DESKTOP_TARGET_FEATURE: &str = "desktop_target_v1";
 pub const SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE: &str = "schedule_occurrence_stop_intent_v1";
 pub const SCHEDULE_EXECUTION_AUTHORIZATION_FEATURE: &str = "schedule_execution_authorization_v1";
 
+pub(crate) const APPLICATION_READS_FEATURE: &str = "application_reads_v1";
+pub(crate) const READ_ADMIN_FEATURE: &str = "read_admin_v1";
+/// A connection that decides shared reads declares exactly these features.
+pub(crate) const READ_ADMIN_FEATURES: &[&str] = &[
+    "control_requests_v1",
+    NATIVE_COMPANION_FEATURE,
+    DESKTOP_FEATURE,
+    READ_ADMIN_FEATURE,
+];
+
 pub(crate) const DESKTOP_FEATURES: &[&str] = &[
     "control_requests_v1",
     NATIVE_COMPANION_FEATURE,
@@ -44,6 +54,7 @@ pub enum ClientKind {
     Browser,
     HumanCli,
     Attachment,
+    SharedReader,
 }
 
 impl ClientKind {
@@ -69,6 +80,7 @@ impl ClientKind {
                 NATIVE_COMPANION_FEATURE,
             ],
             Self::Attachment => &["control_requests_v1", "attachment_v1"],
+            Self::SharedReader => &[APPLICATION_READS_FEATURE],
         }
     }
 }
@@ -82,8 +94,17 @@ pub struct Declaration {
 }
 
 impl Declaration {
+    pub(crate) fn declares_exactly(&self, features: &[&str]) -> bool {
+        self.required_features.len() == features.len()
+            && features
+                .iter()
+                .all(|feature| self.required_features.iter().any(|f| f == feature))
+    }
+
     pub(crate) fn supported_features(&self) -> &'static [&'static str] {
-        if self.client_kind == ClientKind::HumanCli
+        if self.client_kind == ClientKind::HumanCli && self.declares_exactly(READ_ADMIN_FEATURES) {
+            READ_ADMIN_FEATURES
+        } else if self.client_kind == ClientKind::HumanCli
             && self.required_features.iter().any(|f| f == DESKTOP_FEATURE)
         {
             DESKTOP_FEATURES
@@ -159,7 +180,8 @@ pub fn validate(value: &Declaration, expected_kind: ClientKind) -> Result<(), Pr
         ));
     }
     let supported = value.supported_features();
-    if value.required_features.len() > 16
+    if (value.client_kind == ClientKind::SharedReader && !value.declares_exactly(supported))
+        || value.required_features.len() > 16
         || value
             .required_features
             .iter()

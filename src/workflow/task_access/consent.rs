@@ -73,6 +73,7 @@ pub(super) fn describe(
     store: &Store,
     task: &TaskDto,
     projection: &mut Value,
+    inspections: &mut reservation::DisplayInspections,
 ) -> Result<()> {
     if task.archived || task.lifecycle != "backlog" {
         return Ok(());
@@ -80,7 +81,7 @@ pub(super) fn describe(
     projection["consent"] = match preferences::choices(db, &task.id) {
         Ok(None) => return Ok(()),
         Ok(Some(choices)) => {
-            let mut review = review(db, store, task, choices)?;
+            let mut review = review(db, store, task, choices, inspections)?;
             review["choices"] = json!(choices);
             review
         }
@@ -94,14 +95,20 @@ fn unavailable(reason: &str) -> Value {
     json!({"state":"unavailable","reason":reason})
 }
 
-fn review(db: &Connection, store: &Store, task: &TaskDto, choices: Choices) -> Result<Value> {
+fn review(
+    db: &Connection,
+    store: &Store,
+    task: &TaskDto,
+    choices: Choices,
+    inspections: &mut reservation::DisplayInspections,
+) -> Result<Value> {
     if choices == Choices::default() {
         return Ok(json!({"state":"not_needed"}));
     }
     if let Some(reason) = refusal(db, &task.id)? {
         return Ok(unavailable(&reason));
     }
-    let Ok(scope) = Scope::load(db, &task.id, task.version + 1) else {
+    let Ok(scope) = Scope::display(db, &task.id, task.version + 1, inspections) else {
         return Ok(unavailable(
             "The workspace could not be verified. Review workspace setup.",
         ));

@@ -1048,13 +1048,43 @@ pub(crate) fn assert_paired_cmux_generation_contract() {
 }
 
 fn validate_cmux_bundle(path: &std::path::Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
     let (home, _, uid) = crate::service::owner_identity()?;
     let system = std::path::PathBuf::from("/Applications/cmux.app/Contents/MacOS/cmux");
     let personal = home.join("Applications/cmux.app/Contents/MacOS/cmux");
     if path != system && path != personal {
         bail!("Unsupported cmux installation path: use /Applications/cmux.app or your home Applications/cmux.app; a PATH executable is not a pairing proof")
     }
+    validate_bundle_path(path, &home, uid, "cmux")
+}
+
+/// Both locations that can hold the AgentPane app used for shared reads.
+pub(crate) fn agentpane_bundles() -> Result<[std::path::PathBuf; 2]> {
+    let (home, _, _) = crate::service::owner_identity()?;
+    Ok([
+        std::path::PathBuf::from("/Applications/AgentPane.app"),
+        home.join("Applications/AgentPane.app"),
+    ])
+}
+
+pub(crate) fn validate_agentpane_image(path: &std::path::Path) -> Result<()> {
+    let (home, _, uid) = crate::service::owner_identity()?;
+    let supported = agentpane_bundles()?.iter().any(|bundle| {
+        path == bundle.join("Contents/MacOS/AgentPane")
+            || path == bundle.join("Contents/Helpers/agentpane")
+    });
+    if !supported {
+        bail!("Shared reads require AgentPane in an Applications folder")
+    }
+    validate_bundle_path(path, &home, uid, "AgentPane")
+}
+
+fn validate_bundle_path(
+    path: &std::path::Path,
+    home: &std::path::Path,
+    uid: u32,
+    name: &str,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let mut current = path;
     loop {
         let metadata = std::fs::symlink_metadata(current)?;
@@ -1070,18 +1100,20 @@ fn validate_cmux_bundle(path: &std::path::Path) -> Result<()> {
             || (metadata.mode() & 0o022 != 0 && !system_container)
             || (current != path && !metadata.is_dir())
         {
-            bail!("cmux bundle path has untrusted ownership or writable components")
+            bail!("{name} bundle path has untrusted ownership or writable components")
         }
         if current == path && !metadata.is_file() {
-            bail!("cmux executable is not a regular file")
+            bail!("{name} executable is not a regular file")
         }
         if current == home || current == std::path::Path::new("/Applications") {
             break;
         }
-        current = current.parent().context("cmux bundle path is incomplete")?;
+        current = current
+            .parent()
+            .with_context(|| format!("{name} bundle path is incomplete"))?;
     }
     if std::fs::canonicalize(path)? != path {
-        bail!("cmux bundle resolves to a different path")
+        bail!("{name} bundle resolves to a different path")
     }
     Ok(())
 }

@@ -143,8 +143,17 @@ final class TerminalSocket: @unchecked Sendable {
         return try attachedDesktop(request, root: root, identity: identity, cancellation: cancellation, deadline: deadline)
     }
 
+    // The service must see the app itself. A bundled command cannot approve shared reads.
+    static func applicationReads(_ request: J, root: String, identity: DesktopIdentity,
+                                 cancellation: Progress, deadline: DispatchTime) throws -> Data {
+        guard request["path"] == "/desktop/reads" else { throw DesktopError.invalid }
+        return try attachedDesktop(request, root: root, identity: identity, cancellation: cancellation, deadline: deadline,
+                                   features: ["control_requests_v1", "native_companion_v1", "native_desktop_v1", "read_admin_v1"])
+    }
+
     private static func attachedDesktop(_ request: J, root: String, identity: DesktopIdentity,
-                                        cancellation: Progress, deadline: DispatchTime) throws -> Data {
+                                        cancellation: Progress, deadline: DispatchTime,
+                                        features: [J] = desktopFeatures) throws -> Data {
         guard root.hasPrefix("/"), root.utf8.count <= 4096, desktopDigest(root) == identity.instanceKey,
               !identity.incarnation.isEmpty, request["incarnation"].text == identity.incarnation else {
             throw DesktopError.changed
@@ -158,7 +167,7 @@ final class TerminalSocket: @unchecked Sendable {
         try socket.checkActive()
         try socket.openSocket(identity.instanceKey)
         cancellation.cancellationHandler = { [weak socket] in socket?.markClosed(interrupt: true) }
-        try socket.negotiate(identity, kind: "human_cli", features: desktopFeatures)
+        try socket.negotiate(identity, kind: "human_cli", features: features)
         try socket.checkActive()
         let reply = try socket.exchange(["kind": "desktop", "instance_key": .string(identity.instanceKey), "request": request])
         try socket.checkActive()
@@ -171,6 +180,9 @@ final class TerminalSocket: @unchecked Sendable {
         let generation: J = 6
         let hello = try exchange(["kind": "hello", "generation": generation, "client_kind": kind,
                                   "required_features": .array(features)])
+        if features.contains("read_admin_v1"), hello["protocol_error"]["reason"] == "missing_required_feature" {
+            throw DesktopError.unsupported
+        }
         let info = hello["descriptor"]
         let supported = info["supported_features"].items
         guard hello["ok"].flag, hello["error"].isNull, hello["protocol_error"].isNull,

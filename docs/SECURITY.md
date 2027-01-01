@@ -354,6 +354,48 @@ work stopped. No root service, global provider setting or automatic trust
 acceptance is introduced. See [background operation](OPERATIONS.md#background-service-and-menu-bar)
 for environment, notification and lifecycle behavior.
 
+## Shared read authority
+
+A local command or MCP client can read one project after you approve it in
+the Mac app. Follow [Share project reads with a local tool](OPERATIONS.md#share-project-reads-with-a-local-tool)
+to make a request. Only the installed Mac app can approve one. The CLI and
+MCP server cannot approve their own requests.
+
+The service checks that the recipient is the `agentpane` command bundled with
+the installed app and that both match the running service. It cannot identify
+the terminal, script or MCP client that started the command. Match the request
+code before you approve. Processes managed by AgentPane cannot receive
+shared reads.
+
+| Choice | What it shares |
+| --- | --- |
+| Always included | The project name and a reference for use in these reads. |
+| Tasks | Titles, status, priority, references and dependencies between shared tasks. |
+| Search | Searches of the shared project name and, with Tasks, task titles. |
+| Structured export | The same fields in a labeled JSON format, one page at a time. |
+
+Each optional choice starts off. You can share less than the tool requested,
+never more. Search and export need separate approval and add no fields.
+Archived tasks and AgentPane's own agent checks are left out, along with
+dependencies on them. Task descriptions, chats, reports, files, repository
+paths and credentials are not included. Names and titles can still contain
+private text, so read them before you approve.
+
+Approval covers one project and one live connection. It grants no changes,
+tool permissions or access to other projects. Another command, a restarted
+MCP server or a restarted service needs its own approval, even from the same
+tool. Requests and approvals are not saved.
+
+Access ends when you choose **Stop sharing**, when it expires or when the
+connection closes. The service also checks the reviewed information before
+releasing each result. If the project or a shared task, status, priority or
+dependency changed, it refuses the read and ends access. Replacing the app or
+service also ends access.
+
+Ending access stops new results. It cannot recall text already released. The
+tool can keep or copy that text and may send it to its AI provider. Text you
+copy from an export in the Mac app also stays wherever you paste it.
+
 ## Functional qualification and local authority
 
 New Codex and Claude preparations use the explicit `functional-v2` contract.

@@ -6719,6 +6719,26 @@ final class DesktopModel: ObservableObject {
         return page
     }
 
+    // Read access decisions never enter the saved request journal.
+    func applicationReads(_ request: ApplicationReadRequest, project reviewed: J) async throws -> ApplicationReadReply {
+        guard let client, !state.isNull, !readOnly, project.matches(reviewed, "id", "version") else {
+            throw ApplicationReadRefusal(message: "Nothing was sent because the project or service changed. Refresh and review it again.")
+        }
+        let origin = generation, epoch = selectionEpoch
+        func stillCurrent() -> Bool {
+            generation == origin && selectionEpoch == epoch && self.client?.identity == client.identity && !readOnly &&
+                project.matches(reviewed, "id", "version") && !Task.isCancelled
+        }
+        do {
+            let reply = try await client.applicationReads(request)
+            guard stillCurrent() else { throw CancellationError() }
+            return reply
+        } catch {
+            guard stillCurrent() else { throw CancellationError() }
+            throw error
+        }
+    }
+
     func read(_ path: String, body: J? = nil) async throws -> J {
         guard let client, !state.isNull, !readOnly else { throw DesktopError.unavailable }
         let origin = binding

@@ -3,6 +3,7 @@
 use super::{json_hash, json_rows, task_family};
 use crate::domain::{OperationResult, Provider, WorkflowFamily};
 use crate::provider_compatibility::BundleSet;
+use crate::workspace::reservation::DisplayInspections;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
@@ -81,6 +82,46 @@ impl Scope {
         manual_start: bool,
         source: WorkspaceSource<'_>,
     ) -> Result<Self> {
+        // Pending Start compares stored inputs. The scheduler checks the live branch
+        // and dependency evidence together so drift holds only this task.
+        let live = matches!(source, WorkspaceSource::Review(_));
+        Self::assemble(
+            db,
+            task,
+            ready_version,
+            manual_start,
+            live,
+            || match source {
+                WorkspaceSource::Review(Some(review)) => {
+                    Ok((review.scope()?, Some(review.base.clone())))
+                }
+                WorkspaceSource::Review(None) | WorkspaceSource::PendingStart => {
+                    crate::workspace::reservation::scope(db, task, manual_start)
+                }
+            },
+        )
+    }
+
+    /// The scope as shown to a person. Every authorization reads its own through `build`.
+    fn display(
+        db: &Connection,
+        task: &str,
+        ready_version: i64,
+        inspections: &mut DisplayInspections,
+    ) -> Result<Self> {
+        Self::assemble(db, task, ready_version, false, true, || {
+            inspections.scope(db, task)
+        })
+    }
+
+    fn assemble(
+        db: &Connection,
+        task: &str,
+        ready_version: i64,
+        manual_start: bool,
+        live: bool,
+        inspect_workspace: impl FnOnce() -> Result<(String, Option<String>)>,
+    ) -> Result<Self> {
         // Exclude mutable progress and queue metadata. Changes to the request,
         // checked team, verification commands or source checkout invalidate access.
         let identity: String = db.query_row(
@@ -144,17 +185,8 @@ impl Scope {
             },
             task,
         )?;
-        let (workspace, inspected_base) = match source {
-            WorkspaceSource::Review(Some(review)) => (review.scope()?, Some(review.base.clone())),
-            WorkspaceSource::Review(None) | WorkspaceSource::PendingStart => {
-                crate::workspace::reservation::scope(db, task, manual_start)?
-            }
-        };
-        // Pending Start compares stored inputs. The scheduler checks the live branch
-        // and dependency evidence together so drift holds only this task.
-        if matches!(source, WorkspaceSource::Review(_))
-            && crate::delivery::dependencies::required(db, task)?
-        {
+        let (workspace, inspected_base) = inspect_workspace()?;
+        if live && crate::delivery::dependencies::required(db, task)? {
             let root:String=db.query_row("SELECT repository_path FROM projects p JOIN tasks t ON t.project_id=p.id WHERE t.id=?1",
                 [task],|r|r.get(0))?;
             let repo = crate::workspace::inspect_for_registration(std::path::Path::new(&root))?;
@@ -271,10 +303,11 @@ pub(super) fn projection(
     db: &Connection,
     store: &crate::store::Store,
     task: &crate::domain::TaskDto,
+    inspections: &mut DisplayInspections,
 ) -> Result<Value> {
-    let mut access = access_projection(db, store, task)?;
+    let mut access = access_projection(db, store, task, inspections)?;
     status::describe(db, store, &task.id, &mut access)?;
-    consent::describe(db, store, task, &mut access)?;
+    consent::describe(db, store, task, &mut access, inspections)?;
     Ok(access)
 }
 
@@ -282,6 +315,7 @@ fn access_projection(
     db: &Connection,
     store: &crate::store::Store,
     task: &crate::domain::TaskDto,
+    inspections: &mut DisplayInspections,
 ) -> Result<Value> {
     let grant: Option<(String,String,Option<String>)> = db.query_row(
         "SELECT id,state,attempt_id FROM task_access_grants WHERE task_id=?1 ORDER BY rowid DESC LIMIT 1",
@@ -327,7 +361,7 @@ fn access_projection(
     if let Some(reason) = super::checkout_authorization_problem(db, &task.id)? {
         return Ok(json!({"state":"unavailable","reason":reason}));
     }
-    let scope = match Scope::load(db, &task.id, task.version + 1) {
+    let scope = match Scope::display(db, &task.id, task.version + 1, inspections) {
         Ok(scope) => scope,
         Err(_) => {
             return Ok(
@@ -1233,4 +1267,172 @@ fn task_access_rechecks_an_old_writer_activation_before_granting() {
     assert!(scope.needs_preparation(&bundles));
     scope.agents[0]["version"] = json!("2.1.351 (Claude Code)");
     assert!(!scope.needs_preparation(&bundles));
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    use crate::domain::{TaskAccessChoices, TaskAccessCommands};
+    use crate::store::Store;
+    use crate::workspace::{branch, inspect_for_registration};
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    const COVERED: TaskAccessCommands = TaskAccessCommands::Covered;
+
+    fn git(repo: &Path, args: &[&str]) -> Result<()> {
+        let status = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(repo)
+            .args(args)
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?}");
+        Ok(())
+    }
+
+    fn commit(repo: &Path, file: &str) -> Result<()> {
+        std::fs::write(repo.join(file), file)?;
+        git(repo, &["add", file])?;
+        git(repo, &["commit", "-qm", file])
+    }
+
+    fn drafts(tasks: &[(&str, &str)]) -> Result<(PathBuf, Store)> {
+        let root = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("agentpane-display-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("state"))?;
+        std::fs::create_dir_all(root.join("artifacts/worktrees"))?;
+        let store = Store::open(&root.join("state/agentpane.sqlite3"))?;
+        let db = store.lock()?;
+        let (definition, _) = crate::workflow::ensure_single_agent_definition(&db, "2026-01-01")?;
+        let choices = serde_json::to_string(&TaskAccessChoices {
+            commands: COVERED,
+            ..Default::default()
+        })?;
+        for (project, task) in tasks {
+            let path = root.join(project);
+            if !path.exists() {
+                std::fs::create_dir(&path)?;
+                git(&path, &["init", "-q", "-b", "main"])?;
+                git(&path, &["config", "user.name", "Fixture"])?;
+                git(&path, &["config", "user.email", "fixture@example.invalid"])?;
+                commit(&path, "tracked.txt")?;
+                let repo = inspect_for_registration(&path)?;
+                db.execute(
+                    "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+                     VALUES(?1,?1,?2,?3,?4,'2026-01-01','2026-01-01')",
+                    params![project, path.to_str(), repo.identity, repo.head],
+                )?;
+                branch::register(&db, project, branch::registration_input(&repo)?)?;
+            }
+            db.execute(
+                "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+                 VALUES(?1,?2,?1,'backlog','2026-01-01','2026-01-01')",
+                [task, project],
+            )?;
+            db.execute(
+                "INSERT INTO task_workflow_selections(task_id,family,definition_id,workspace_mode,selection_revision,
+                     selection_hash,admission_state,created_at,updated_at)
+                 VALUES(?1,'single_agent',?2,'isolated_worktree',1,'hash','draft','2026-01-01','2026-01-01')",
+                params![task, definition],
+            )?;
+            db.execute(
+                "INSERT INTO task_access_choices(task_id,choices_json) VALUES(?1,?2)",
+                params![task, choices],
+            )?;
+            let head = inspect_for_registration(&path)?.head;
+            branch::record(&db, task, "main", &head)?;
+        }
+        drop(db);
+        Ok((root, store))
+    }
+
+    fn check(db: &Connection, task: &str, shared: &mut DisplayInspections) -> Option<Scope> {
+        let fields = |scope: &Result<Scope>| match scope {
+            Ok(s) => Ok(json!([s.hash, s.folder, s.attempt, s.agents, s.checks])),
+            Err(error) => Err(error.to_string()),
+        };
+        let shown = Scope::display(db, task, 2, shared);
+        assert_eq!(fields(&shown), fields(&Scope::load(db, task, 2)), "{task}");
+        shown.ok()
+    }
+
+    #[test]
+    fn displayed_drafts_share_one_inspection_per_project() -> Result<()> {
+        let tasks = [("p", "p1"), ("q", "q1"), ("p", "p2"), ("q", "q2")];
+        let (root, store) = drafts(&tasks)?;
+        let db = store.lock()?;
+        let bundles = BundleSet::embedded();
+        let choices = TaskAccessChoices {
+            commands: COVERED,
+            ..Default::default()
+        };
+        let mut shared = DisplayInspections::default();
+        let mut distinct = BTreeSet::new();
+        for (_, task) in tasks {
+            let mut shown = check(&db, task, &mut shared).context("The draft was refused")?;
+            let mut full = Scope::load(&db, task, 2)?;
+            for scope in [&mut shown, &mut full] {
+                scope.agents = vec![
+                    json!({"provider":"claude","role":"single_agent","version":"2.1.351 (Claude Code)"}),
+                ];
+            }
+            let terms = |scope: &Scope| terms::Terms::review(&db, &bundles, task, scope, choices);
+            let reviewed = terms(&shown)?.scope_hash;
+            assert_eq!(reviewed, terms(&full)?.scope_hash);
+            distinct.extend([shown.hash, shown.folder, reviewed]);
+        }
+        assert_eq!((shared.observed, distinct.len()), (2, 12));
+        let mut next = DisplayInspections::default();
+        check(&db, "p1", &mut next);
+        assert_eq!(next.observed, 1);
+        drop(db);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn displayed_drafts_inspect_again_when_their_evidence_differs() -> Result<()> {
+        let (root, store) = drafts(&[("p", "a"), ("p", "b"), ("p", "c"), ("q", "d"), ("q", "e")])?;
+        let (p, q) = (root.join("p"), root.join("q"));
+        git(&p, &["branch", &branch::task_name("b")])?;
+        let state = crate::workflow::state_with_chat(&store, Some((Ok(()), &[])))?.0;
+        let db = store.lock()?;
+        assert_eq!(state.tasks.len(), 5);
+        for task in &state.tasks {
+            let alone = projection(&db, &store, task, &mut DisplayInspections::default())?;
+            assert_eq!(task.task_access, alone);
+            let expected = if task.id == "b" {
+                "unavailable"
+            } else {
+                "needs_preparation"
+            };
+            assert_eq!(alone["consent"]["state"], expected, "{}", task.id);
+        }
+
+        let mut shared = DisplayInspections::default();
+        assert!(check(&db, "a", &mut shared).is_some());
+        assert!(check(&db, "b", &mut shared).is_none());
+        assert_eq!(shared.observed, 1);
+        git(&p, &["branch", "other"])?;
+        let head = inspect_for_registration(&p)?.head;
+        branch::record(&db, "c", "other", &head)?;
+        assert!(check(&db, "c", &mut shared).is_some());
+        assert_eq!(shared.observed, 2);
+        commit(&p, "later.txt")?;
+        assert!(check(&db, "a", &mut shared).is_some());
+        assert_eq!(shared.observed, 3);
+        db.execute("UPDATE tasks SET attention='blocked' WHERE id='a'", [])?;
+        assert!(check(&db, "a", &mut shared).is_some());
+        assert_eq!(shared.observed, 3);
+
+        std::fs::write(q.join("AGENTS.md"), "Local guide")?;
+        for task in ["d", "e"] {
+            check(&db, task, &mut shared);
+        }
+        assert_eq!(shared.observed, 5);
+        drop(db);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock, Weak};
 
+pub(crate) mod application_reads;
 mod context_delivery;
 mod mobile;
 mod permission_owner;
@@ -89,6 +90,7 @@ pub struct Application {
     pub supervisor: Supervisor,
     pub(crate) chats: Arc<crate::chat::Runtime>,
     pub(crate) mobile: Arc<crate::mobile::Runtime>,
+    pub(crate) application_reads: Arc<application_reads::ApplicationReads>,
     pub(crate) delivery_runner: Arc<Mutex<Option<crate::delivery::Active>>>,
     pub hooks: HookAssets,
     pub diagnostics: DiagnosticSink,
@@ -485,6 +487,7 @@ impl Application {
             store,
             supervisor,
             chats: Arc::default(),
+            application_reads: Arc::default(),
             delivery_runner: Arc::default(),
             hooks,
             diagnostics,

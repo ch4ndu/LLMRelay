@@ -1456,6 +1456,142 @@ pub(crate) fn acquire_startup(
     Ok(lock)
 }
 
+/// The observed file behind a running image. Any later write, replacement or
+/// permission change alters these fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImageFile {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    size: u64,
+    mode: u32,
+    owner: u32,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl ImageFile {
+    fn from_metadata(path: &Path, metadata: &fs::Metadata) -> Result<Self> {
+        if !metadata.is_file() || metadata.mode() & 0o111 == 0 || metadata.len() > EXECUTABLE_LIMIT
+        {
+            bail!("Installed program is not a bounded executable file")
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            mode: metadata.mode(),
+            owner: metadata.uid(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    fn observe(path: &Path) -> Result<Self> {
+        Self::from_metadata(path, &fs::symlink_metadata(path)?)
+    }
+
+    fn digest(&self) -> Result<String> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&self.path)?;
+        let mut digest = Sha256::new();
+        let same_file = Self::from_metadata(&self.path, &file.metadata()?)? == *self;
+        std::io::copy(&mut (&file).take(EXECUTABLE_LIMIT + 1), &mut digest)?;
+        if !same_file
+            || Self::from_metadata(&self.path, &file.metadata()?)? != *self
+            || Self::observe(&self.path)? != *self
+        {
+            bail!("Installed program changed while it was checked")
+        }
+        Ok(hex::encode(digest.finalize()))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// A file changed after launch may no longer be the image that is running.
+    pub(crate) fn predates(&self, started: (i64, i64)) -> bool {
+        self.changed <= started
+    }
+}
+
+/// Ties one installed app bundle to this running service generation.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ApplicationBinding {
+    pub(crate) app: ImageFile,
+    pub(crate) helper: ImageFile,
+    service: ImageFile,
+    generation: String,
+}
+
+impl ApplicationBinding {
+    pub(crate) fn establish(paths: &InstancePaths, image: &Path) -> Result<Self> {
+        require_macos()?;
+        let bundle = crate::supervisor::agentpane_bundles()?
+            .into_iter()
+            .find(|bundle| image.starts_with(bundle))
+            .context("Shared reads require AgentPane in an Applications folder")?;
+        let app = bundle.join("Contents/MacOS/AgentPane");
+        let helper = bundle.join("Contents/Helpers/agentpane");
+        for path in [&app, &helper] {
+            crate::supervisor::validate_agentpane_image(path)?;
+        }
+        let layout = Layout::new(paths)?;
+        let manifest = layout
+            .read_manifest()?
+            .context("Shared reads require the installed background service")?;
+        let executable = layout.executable(&manifest);
+        let until = Instant::now() + Duration::from_secs(3);
+        if fs::canonicalize(std::env::current_exe()?)? != executable
+            || !matches!(
+                layout.loaded_job_before(&manifest, Some(until))?,
+                Some(LaunchJob::Active(Some(pid))) if pid == std::process::id()
+            )
+        {
+            bail!("Shared reads require the installed background service")
+        }
+        let binding = Self {
+            app: ImageFile::observe(&app)?,
+            helper: ImageFile::observe(&helper)?,
+            service: ImageFile::observe(&executable)?,
+            generation: manifest.generation.clone(),
+        };
+        let installed = &manifest.files[0].hash;
+        if binding.helper.digest()? != *installed || binding.service.digest()? != *installed {
+            bail!("The app and background service versions differ")
+        }
+        binding.revalidate(paths)?;
+        Ok(binding)
+    }
+
+    pub(crate) fn revalidate(&self, paths: &InstancePaths) -> Result<()> {
+        for file in [&self.app, &self.helper] {
+            crate::supervisor::validate_agentpane_image(&file.path)?;
+        }
+        for file in [&self.app, &self.helper, &self.service] {
+            if ImageFile::observe(&file.path)? != *file {
+                bail!("The installed app or service changed")
+            }
+        }
+        let layout = Layout::new(paths)?;
+        let manifest = layout
+            .read_manifest()?
+            .context("The background service was removed")?;
+        if layout.pending.try_exists()?
+            || manifest.generation != self.generation
+            || !manifest.desired_running
+            || layout.executable(&manifest) != self.service.path
+        {
+            bail!("The background service is stopping or was replaced")
+        }
+        Ok(())
+    }
+}
+
 fn system_text_encoding(value: &str, uid: u32) -> bool {
     let mut parts = value.split(':');
     let mut number = || {

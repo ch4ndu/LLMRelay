@@ -8259,6 +8259,7 @@ fn project_state(
         })
         .collect();
     let mut retired_workspaces = HashSet::new();
+    let mut inspections = crate::workspace::reservation::DisplayInspections::default();
     for task in &mut tasks {
         if let Some(starts) = &permission_starts {
             task.permission_waiting =
@@ -8285,7 +8286,7 @@ fn project_state(
         }
         // Neither compact desktop reply exposes the grant or its approval preview.
         if !poll {
-            task.task_access = task_access::projection(&connection, store, task)?;
+            task.task_access = task_access::projection(&connection, store, task, &mut inspections)?;
         }
     }
     let workspace_plans = crate::workspace::reservation::projection(&connection, &tasks)?;

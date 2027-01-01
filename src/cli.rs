@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+mod application_reads;
 mod workflow_command;
 
 use workflow_command::run_workflow;
@@ -60,6 +61,10 @@ enum Command {
     Workflow(WorkflowArgs),
     /// Show workspace state or recovery details for one task.
     State(StateArgs),
+    /// Ask to read one shared project from this terminal.
+    Read(application_reads::ReadArgs),
+    /// Serve approved project reads to a local MCP client.
+    Mcp(application_reads::McpArgs),
     /// Run one scheduling pass.
     Scheduler(SchedulerArgs),
     /// Freeze or verify attempt snapshots.
@@ -1640,6 +1645,8 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Apply(args) => run_apply(args).await,
         Command::Progression(args) => run_progression(args).await,
         Command::Workflow(args) => run_workflow(args).await,
+        Command::Read(args) => application_reads::read(args).await,
+        Command::Mcp(args) => application_reads::mcp(args).await,
         Command::State(args) => {
             let request = match args.task {
                 Some(task_id) => ControlRequest::TaskRecoveryBindings { task_id },
