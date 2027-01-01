@@ -645,22 +645,15 @@ private struct ChatDisplay: View {
     }
 
     @ViewBuilder private var messageControls: some View {
-        if !model.state["chat"]["available"].flag {
-            Text(verbatim: model.state["chat"].chatUnavailableReason)
-        } else if row["keyboard_available"].flag {
-            Group {
-                if terminal.sendingMessage {
-                    Text("Sending message…")
-                } else if terminal.awaitingReply {
-                    Text("Waiting for Claude’s reply…")
-                } else if !terminal.ready || terminal.more || (!model.terminalOwner.isEmpty && !terminal.hasComposer) {
-                    Text("Waiting for the latest live output…")
-                } else if terminal.hasComposer {
-                    Text("Type or paste up to 16 KiB. Send may use paid credits. Escape disconnects and clears unsent text.")
-                } else {
-                    Text("Review the latest output, then connect to write a message. Only Send submits text.")
-                }
-            }.font(studio.secondary)
+        let messagesAvailable = model.state["chat"]["available"].flag && row["keyboard_available"].flag
+        if messagesAvailable || !model.state["chat"]["available"].flag || terminal.connecting {
+            // Both texts always size this row. A height change while connecting could resize the terminal and refuse the check.
+            ZStack(alignment: .topLeading) {
+                instruction.statusVisible(!terminal.connecting)
+                Text("Checking this terminal…").font(studio.secondary).statusVisible(terminal.connecting)
+            }
+        }
+        if messagesAvailable {
             if terminal.hasComposer {
                 HStack(alignment: .bottom) {
                     ChatComposer(terminal: terminal, editable: terminal.editorEnabled)
@@ -675,6 +668,33 @@ private struct ChatDisplay: View {
         if terminal.attached {
             Text("Disconnect to manage the recording or close the chat.").font(studio.secondary)
         }
+    }
+
+    @ViewBuilder private var instruction: some View {
+        if !model.state["chat"]["available"].flag {
+            Text(verbatim: model.state["chat"].chatUnavailableReason)
+        } else {
+            Group {
+                if terminal.sendingMessage {
+                    Text("Sending message…")
+                } else if terminal.awaitingReply {
+                    Text("Waiting for Claude’s reply…")
+                } else if !terminal.ready || terminal.more ||
+                            (!model.terminalOwner.isEmpty && !terminal.connecting && !terminal.hasComposer) {
+                    Text("Waiting for the latest live output…")
+                } else if terminal.hasComposer {
+                    Text("Type or paste up to 16 KiB. Send may use paid credits. Escape disconnects and clears unsent text.")
+                } else {
+                    Text("Review the latest output, then connect to write a message. Only Send submits text.")
+                }
+            }.font(studio.secondary)
+        }
+    }
+}
+
+private extension View {
+    func statusVisible(_ visible: Bool) -> some View {
+        opacity(visible ? 1 : 0).allowsHitTesting(visible).accessibilityHidden(!visible)
     }
 }
 

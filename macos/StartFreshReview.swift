@@ -347,6 +347,7 @@ private struct FolderPreview: View {
 
 @MainActor
 private struct SeparateFolderPreview: View {
+    @EnvironmentObject private var preferences: MacPreferences
     let session: FolderReviewSession
     let receipt: FolderReceipt
     let folder: URL
@@ -396,7 +397,7 @@ private struct SeparateFolderPreview: View {
     private func open(_ url: URL, new: Bool) {
         guard session.separateFolder == folder, url.deletingLastPathComponent().path == WorkspaceFolders.instances.path,
               url.path != receipt.source, url.path != receipt.default_root,
-              new ? url == folder : UserDefaults.standard.string(forKey: "root." + desktopDigest(url.path)) == url.path else {
+              new ? url == folder : preferences.store.string(forKey: "root." + desktopDigest(url.path)) == url.path else {
             error = "Choose a different Argus Prime workspace you previously opened in Instances."
             return
         }

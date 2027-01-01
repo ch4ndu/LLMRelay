@@ -94,9 +94,9 @@ private extension WorkspaceTicket {
     }
 }
 
+@MainActor
 struct AwayHistory {
-    let defaults: UserDefaults
-    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+    let defaults: MacSettings
 
     func scope(_ identity: DesktopIdentity, _ project: J) -> String {
         // A service restart may change its boot ID. The data folder and the

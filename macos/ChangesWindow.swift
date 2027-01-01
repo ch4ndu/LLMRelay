@@ -204,6 +204,32 @@ final class SavedComparison: ObservableObject {
         return comparison
     }
 
+    fileprivate static func retire(_ identity: DesktopIdentity) {
+        let session = [identity.instanceKey, identity.incarnation]
+        for (key, reference) in active where key.starts(with: session) {
+            active[key] = nil
+            reference.value?.retire()
+        }
+    }
+
+    fileprivate func retire() {
+        selectedRead?.cancel()
+        selectedRead = nil
+        history?.retire()
+        history = nil
+        selection = nil
+        progress = nil
+        reviewSummary = ReviewSummary()
+        summaryIssue = ""
+        listing = .null
+        error = ""
+        unverified.removeAll()
+        editingFeedback = false
+        showingDelivery = false
+        windowSheetOpen = false
+        workspaceSheetOpen = false
+    }
+
     var files: [J] { listing["files"].items }
     var changedFiles: [J] { files.filter { !$0.unchangedSetup } }
     var selectedFile: Int64? { selection?.index }
@@ -229,7 +255,7 @@ final class SavedComparison: ObservableObject {
               model.terminalOwner.isEmpty, !model.busy, model.confirmation == nil, model.pending == nil,
               selection?.path == Data(item["path"].text.utf8), selectedFile == item.indexForDiff,
               files.contains(item) else { return }
-        progress?.setViewed(value, index: item.indexForDiff)
+        progress?.setViewed(value, index: item.indexForDiff, defaults: model.preferences.store)
     }
 
     func setHistory(_ enabled: Bool, model: DesktopModel) {
@@ -341,7 +367,8 @@ final class SavedComparison: ObservableObject {
                      zip(files, page["files"].items).allSatisfy({ $0["path"].text.utf8.elementsEqual($1["path"].text.utf8) }))
                 else { throw DesktopError.invalid }
                 if progress == nil {
-                    let restored = await ReviewProgress.restore(key: target.key, previous: previous, listing: page)
+                    let restored = await ReviewProgress.restore(key: target.key, previous: previous, listing: page,
+                                                                defaults: model.preferences.store)
                     guard !Task.isCancelled, target.isCurrent(model) else { return }
                     progress = restored
                 }
@@ -808,12 +835,32 @@ private struct AcceptedReceipt: View {
     }
 }
 
+extension NSWindow {
+    func retire() {
+        delegate = nil
+        // A closed window can stay in NSApp.windows and match a later lookup.
+        identifier = nil
+        endSheets()
+        contentViewController = nil
+        close()
+    }
+
+    private func endSheets() {
+        for sheet in sheets {
+            sheet.endSheets()
+            endSheet(sheet)
+            sheet.orderOut(nil)
+        }
+    }
+}
+
 @MainActor
 final class ChangesWindow: NSObject, NSWindowDelegate {
     static private var open: [[String]: ChangesWindow] = [:]
     private let window: NSWindow
     private let key: [String]
     private let comparison: SavedComparison
+    private weak var model: DesktopModel?
 
     static var editing: NSWindow? {
         open.values.first(where: { $0.window.attachedSheet != nil })?.window
@@ -841,7 +888,17 @@ final class ChangesWindow: NSObject, NSWindowDelegate {
         open[target.key]?.window.close()
     }
 
-    static func showWorkspace() {
+    static func retire(_ model: DesktopModel, identity: DesktopIdentity?) {
+        for (key, controller) in open where controller.model === model {
+            open[key] = nil
+            controller.comparison.retire()
+            controller.window.retire()
+        }
+        if let identity { SavedComparison.retire(identity) }
+    }
+
+    static func showWorkspace(for model: DesktopModel) {
+        guard !model.retired else { return }
         if let workspace = NSApp.windows.first(where: { $0.identifier?.rawValue == "AgentPaneWorkspace" }) {
             if workspace.isMiniaturized { workspace.deminiaturize(nil) }
             workspace.makeKeyAndOrderFront(nil)
@@ -850,6 +907,7 @@ final class ChangesWindow: NSObject, NSWindowDelegate {
 
     private init(model: DesktopModel, comparison: SavedComparison) {
         self.comparison = comparison
+        self.model = model
         let target = comparison.target
         key = target.key
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 790),
@@ -859,8 +917,13 @@ final class ChangesWindow: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.title = "Changes — \(target.title)"
+        if let label = model.windowLabel {
+            window.title = label + " · " + window.title
+            window.isRestorable = false
+        }
         window.collectionBehavior.insert(.fullScreenPrimary)
-        window.contentViewController = NSHostingController(rootView: ComparisonRange(model: model, original: comparison).studioRoot())
+        let root = ComparisonRange(model: model, original: comparison).studioRoot().sessionPreferences(model.preferences)
+        window.contentViewController = NSHostingController(rootView: root)
         window.contentMinSize = NSSize(width: 860, height: 490)
         let screen = window.screen?.visibleFrame.size ?? NSSize(width: 1200, height: 800)
         window.setContentSize(NSSize(width: max(860, min(screen.width - 30, 1200)),
@@ -936,7 +999,7 @@ struct ComparisonRange: View {
                                 model.openOverview(.history, revision: model.binding.revision, project: target.key[2], task: target.key[3])
                                 guard model.page == .history, model.projectID == target.key[2], model.taskID == target.key[3] else { return }
                                 model.historySection = .activity
-                                ChangesWindow.showWorkspace()
+                                ChangesWindow.showWorkspace(for: model)
                             }.disabled(model.busy || model.confirmation != nil || !model.terminalOwner.isEmpty)
                         }.padding(studio.inset)
                     } else {
@@ -992,7 +1055,7 @@ private struct ChangesView: View {
     @State private var content: J = .null
     @State private var fileError = ""
     @State private var showSkipped = false
-    @AppStorage("diff.filesWidth") private var filesWidth: Double?
+    @MacSetting("diff.filesWidth") private var filesWidth: Double?
     @State private var filesHidden = false
     @State private var narrowFiles = false
     @State private var showDetails = false
@@ -1478,7 +1541,7 @@ private struct ChangesView: View {
             !DecisionContext(model, page: model.page).showsResultDecision {
             model.openOverview(.decisions, revision: model.state["revision"].text, project: target.key[2], task: task)
         }
-        ChangesWindow.showWorkspace()
+        ChangesWindow.showWorkspace(for: model)
         guard model.taskID == task, [.inbox, .decisions].contains(model.page) else { return }
         let context = DecisionContext(model, page: model.page)
         if context.current, context.showsResultDecision, context.targetMatches, ChangeTarget(context)?.key == target.key,
@@ -1731,13 +1794,13 @@ struct ReviewBudget: View {
 
 struct CopyReviewText: View {
     let title, text: String
-    @State private var copied = false
+    @WindowPreferences private var preferences: MacPreferences
+    @State private var copied: String?
 
     var body: some View {
-        Button(copied ? "Copied" : title) {
-            NSPasteboard.general.clearContents()
-            copied = NSPasteboard.general.setString(text, forType: .string)
-        }.desktopAction(.navigation).onChange(of: text) { _ in copied = false }
+        Button(copied ?? title) {
+            copied = preferences.copy(text)
+        }.desktopAction(.navigation).onChange(of: text) { _ in copied = nil }
     }
 }
 

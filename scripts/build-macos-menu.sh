@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 # Only verify.sh writes the receipt after its complete matrix succeeds.
-python3 - "$root" "${1:-compile}" "${2:-}" <<'PY'
+python3 -B - "$root" "${1:-compile}" "${2:-}" <<'PY'
 import hashlib, json, os, pathlib, plistlib, platform, shutil, subprocess, sys, tempfile, time
 root = pathlib.Path(sys.argv[1]).resolve()
 mode = sys.argv[2]
@@ -127,7 +127,13 @@ if mode == 'prepare':
     started_path.write_text(json.dumps({'root': str(root), 'started_at': time.time(),
         'source': source, 'build_configuration': build_config}, sort_keys=True))
 elif mode == 'compile':
+    import runpy
     checked_verification_start()
+    helper = root / 'scripts/macos_sources.py'
+    if helper.parent.is_symlink() or helper.is_symlink() or not helper.is_file():
+        raise SystemExit('Expected regular scripts/macos_sources.py')
+    # Read the checked source directly. The receipt excludes Python bytecode.
+    _, swift_paths = runpy.run_path(str(helper))['swift_inputs']('production')
     with tempfile.TemporaryDirectory(dir=receipt_path.parent, prefix='terminal-') as output:
         check = str(pathlib.Path(output) / 'check-terminal')
         subprocess.run(['/usr/bin/xcrun', 'swiftc', '-swift-version', '5', '-target', build_config['swift_target'],
@@ -137,7 +143,7 @@ elif mode == 'compile':
     app_executable.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(['/usr/bin/xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library', '-target', build_config['swift_target'],
         '-O', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'UserNotifications', '-framework', 'CryptoKit',
-        *map(str, sorted((root / 'macos').glob('*.swift'))), '-o', str(app_executable)], check=True)
+        *(str(root / path) for path in swift_paths), '-o', str(app_executable)], check=True)
     bundled_cli.parent.mkdir(exist_ok=True)
     shutil.copy2(release_cli, bundled_cli)
     shutil.copy2(root / 'macos/Info.plist', plist)

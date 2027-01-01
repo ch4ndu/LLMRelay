@@ -1,399 +1,22 @@
 import AppKit
 import Foundation
 import SwiftUI
-import UserNotifications
 import Combine
-import Darwin
 
-private struct InstanceIdentity: Decodable {
-    let instance_key: String
-    let data_dir: String
-    let diagnostics: String
-    let bundled_executable_sha256: String?
-
-    var bundledSHA256: String? { bundled_executable_sha256?.lowercased() }
-
-    func decodeStatus(_ data: Data) throws -> ServiceStatus {
-        var status = try JSONDecoder().decode(ServiceStatus.self, from: data)
-        guard status.instance_key == instance_key, status.data_dir.utf8.elementsEqual(data_dir.utf8) else {
-            throw WorkspaceProblem.changed
-        }
-        guard status.online == (status.incarnation != nil),
-              !status.online || status.incarnation.flatMap(UUID.init(uuidString:)) != nil,
-              status.installed == (status.generation != nil),
-              status.installed == (status.installed_executable_sha256 != nil),
-              status.has_workspace_data != nil else { throw WorkspaceProblem.invalid }
-        status.bundledSHA256 = bundledSHA256
-        return status
-    }
-
-    // Resolve remains authoritative. A change to the usual selector must
-    // interrupt reads of the old folder, never retarget an open workspace.
-    func checkUsualFolder() throws {
-        let instances = WorkspaceFolders.instances
-        let fd = Darwin.open(instances.appendingPathComponent("current").path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        let name: String
-        if fd < 0 {
-            guard errno == ENOENT else { throw WorkspaceProblem.usualFolderChanged }
-            name = "Default"
-        } else {
-            defer { Darwin.close(fd) }
-            var info = stat()
-            var bytes = [UInt8](repeating: 0, count: 37)
-            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
-                  info.st_mode & 0o077 == 0, info.st_size == 36, Darwin.read(fd, &bytes, 37) == 36,
-                  let id = UUID(uuidString: String(decoding: bytes.prefix(36), as: UTF8.self)) else {
-                throw WorkspaceProblem.usualFolderChanged
-            }
-            name = id.uuidString.lowercased()
-            var directory = stat()
-            guard lstat(instances.appendingPathComponent(name).path, &directory) == 0,
-                  directory.st_mode & S_IFMT == S_IFDIR, directory.st_uid == geteuid(),
-                  directory.st_mode & 0o077 == 0 else { throw WorkspaceProblem.usualFolderChanged }
-        }
-        let path = instances.appendingPathComponent(name).resolvingSymlinksInPath().path
-        guard data_dir.utf8.elementsEqual(path.utf8) else { throw WorkspaceProblem.usualFolderChanged }
-    }
-}
-private enum MenuError: LocalizedError {
+enum MenuError: LocalizedError {
     case message(String, loginRecovery: Bool = false)
     var errorDescription: String? { if case .message(let text, _) = self { return text }; return nil }
 }
 
-private final class CommandRunner: Sendable {
-    private let queue = DispatchQueue(label: "com.agentpane.menu.commands")
-    private let desktopQueue = OperationQueue()
-    private let executable: URL
-    init() throws {
-        let url = BundledCLI.url
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw MenuError.message("Argus Prime can’t safely open its bundled service. Reinstall the app.")
-        }
-        executable = url
-        desktopQueue.maxConcurrentOperationCount = 3
-    }
-
-    func resolve(root: String, expectedInstanceKey: String?,
-                 completion: @escaping @MainActor @Sendable (Result<InstanceIdentity, Error>) -> Void) {
-        schedule(duringShutdown: false, operation: {
-            let data = try self.invoke(root: root, expectedInstanceKey: expectedInstanceKey, arguments: ["resolve"])
-            return try JSONDecoder().decode(InstanceIdentity.self, from: data)
-        }, completion: completion)
-    }
-
-    func run<Value: Sendable>(_ identity: InstanceIdentity, selection: FolderSelection, arguments: [String],
-                              decode: @escaping @Sendable (Data) throws -> Value,
-                              completion: @escaping @MainActor @Sendable (Result<Value, Error>) -> Void) {
-        schedule(duringShutdown: arguments == ["quit"], operation: {
-            try decode(self.invoke(root: identity.data_dir, expectedInstanceKey: identity.instance_key,
-                                   arguments: arguments, usualFolder: selection == .usual ? identity : nil))
-        }, completion: completion)
-    }
-
-    func backgroundControl(_ identity: InstanceIdentity) -> BackgroundControl {
-        BackgroundControl(root: identity.data_dir, instanceKey: identity.instance_key)
-    }
-
-    func backgroundInstallation(_ identity: InstanceIdentity) -> BackgroundInstallation {
-        BackgroundInstallation(root: identity.data_dir, instanceKey: identity.instance_key) { arguments, cancellation in
-            guard arguments == ["installation"] || arguments == ["installation", "--missing-endpoint"] else {
-                throw WorkspaceProblem.invalid
-            }
-            return try self.invoke(root: identity.data_dir, expectedInstanceKey: identity.instance_key,
-                                   arguments: arguments, cancellation: cancellation)
-        }
-    }
-
-    func recheck(_ identity: InstanceIdentity, selection: FolderSelection,
-                 completion: @escaping @MainActor @Sendable (Result<ServiceStatus, Error>) -> Void) {
-        schedule(duringShutdown: false, operation: {
-            if selection == .usual { try identity.checkUsualFolder() }
-            let data = try self.invoke(root: identity.data_dir, expectedInstanceKey: identity.instance_key, arguments: ["status"])
-            if selection == .usual { try identity.checkUsualFolder() }
-            return try identity.decodeStatus(data)
-        }, completion: completion)
-    }
-
-    func folders(_ command: FolderCommand, source: InstanceIdentity, selection: FolderSelection,
-                 journal: DesktopJournal, pending: SavedMutation?, checkRequest: Bool,
-                 completion: @escaping @MainActor @Sendable (Result<FolderReport, Error>) -> Void) {
-        schedule(duringShutdown: false, operation: {
-            let root = command.recoverySource ?? source.data_dir
-            if command.recoverySource != nil {
-                guard selection == .usual, command.operationID != nil, source.data_dir == command.destination,
-                      [.recover, .retry, .cancel].contains(command.action) else { throw DesktopError.changed }
-            }
-            let key = command.recoverySource == nil ? source.instance_key : desktopDigest(root)
-            let journals = try journal.workspaceJournals(key, expected: pending, checkRequest: checkRequest)
-            guard command.journals == nil || command.journals == journals else { throw DesktopError.stale }
-            let arguments = command.arguments(selection: selection, journals: journals)
-            // Recovery can legitimately name the source after the new default was published.
-            let newChange = command.changesState && command.operationID == nil
-            let data = try self.invoke(root: root, expectedInstanceKey: key, arguments: arguments,
-                                       usualFolder: selection == .usual && newChange ? source : nil)
-            return try command.decode(data, source: root, key: key, selection: selection, journals: journals)
-        }, completion: completion)
-    }
-
-    typealias StopPreview = (impact: StopImpact, chats: Int?, status: ServiceStatus)
-
-    func previewStop(_ identity: InstanceIdentity, selection: FolderSelection,
-                     completion: @escaping @MainActor @Sendable (Result<StopPreview, Error>) -> Void) {
-        schedule(duringShutdown: true, operation: {
-            if selection == .usual { try identity.checkUsualFolder() }
-            let preview = Result { try self.stopImpact(identity) }
-            // A failed preview normally permits a Stop with unknown impact.
-            // A changed selection must take precedence even on that path.
-            if selection == .usual { try identity.checkUsualFolder() }
-            return try preview.get()
-        }, completion: completion)
-    }
-
-    private func stopImpact(_ identity: InstanceIdentity) throws -> StopPreview {
-        let key = identity.instance_key, root = identity.data_dir
-        let data = try invoke(root: root, expectedInstanceKey: key, arguments: ["status"])
-        let status = try JSONDecoder().decode(ServiceStatus.self, from: data)
-        guard status.instance_key == key, status.data_dir == root else { throw WorkspaceProblem.changed }
-        if !status.online { return (status.desired_running ? .unknown : .idle, nil, status) }
-        guard let boot = status.incarnation else { throw WorkspaceProblem.changed }
-        let snapshot = try invoke(root: root, expectedInstanceKey: key, arguments: ["workspace"])
-        let impact = try WorkspaceSnapshot.decode(snapshot, instanceKey: key, incarnation: boot).stopImpact
-        // Closing the window releases the desktop snapshot while the service can still own chats.
-        let client = desktopClient(root: root, identity: DesktopIdentity(instanceKey: key, incarnation: boot))
-        let request = DesktopRequest(path: "/api/state", body: nil)
-        let payload = try request.encoded(for: client.identity)
-        guard let response = try? invoke(root: root, expectedInstanceKey: key, arguments: ["desktop"], input: payload),
-              let state = try? client.decode(response, for: request) else { return (impact, nil, status) }
-        return (impact, state.fields["chat"]?.chatActiveCount, status)
-    }
-
-    private func schedule<Value: Sendable>(duringShutdown: Bool, operation: @escaping @Sendable () throws -> Value,
-                                           completion: @escaping @MainActor @Sendable (Result<Value, Error>) -> Void) {
-        queue.async {
-            let result = Result { try operation() }
-            if duringShutdown {
-                // AppKit spins a nested run loop while waiting for the termination
-                // reply. A quit invoked on the main queue can block that queue.
-                RunLoop.main.perform(inModes: [.common, .modalPanel]) {
-                    MainActor.assumeIsolated { completion(result) }
-                }
-            } else {
-                DispatchQueue.main.async { completion(result) }
-            }
-        }
-    }
-
-    func desktopClient(root: String, identity: DesktopIdentity) -> NativeClient {
-        NativeClient(identity: identity) { input, timeout in
-            try await self.desktop(root: root, identity: identity, input: input, timeout: timeout)
-        }
-    }
-
-    private func desktop(root: String, identity: DesktopIdentity, input: Data, timeout: TimeInterval) async throws -> Data {
-        let cancellation = Progress(totalUnitCount: 1)
-        let deadline = DispatchTime.now() + timeout
-        return try await withTaskCancellationHandler(operation: {
-            try await withCheckedThrowingContinuation { continuation in
-                desktopQueue.addOperation {
-                    do {
-                        guard !cancellation.isCancelled else { throw CancellationError() }
-                        let request = try JSONDecoder().decode(J.self, from: input)
-                        let data: Data
-                        // Cursors and attachment bindings belong to the app's process identity.
-                        if request["path"].oneOf("/api/chat/read", "/api/chat/terminal") {
-                            data = try TerminalSocket.chatDesktop(request, root: root, identity: identity,
-                                                                  cancellation: cancellation, deadline: deadline)
-                        } else if request["path"] == "/desktop/reads" {
-                            data = try TerminalSocket.applicationReads(request, root: root, identity: identity,
-                                                                       cancellation: cancellation, deadline: deadline)
-                        } else {
-                            data = try self.invoke(root: root, expectedInstanceKey: identity.instanceKey, arguments: ["desktop"],
-                                                   input: input, cancellation: cancellation, desktopTimeout: timeout)
-                        }
-                        continuation.resume(returning: data)
-                    } catch let error as DesktopError {
-                        continuation.resume(throwing: error)
-                    } catch is CancellationError {
-                        continuation.resume(throwing: CancellationError())
-                    } catch {
-                        continuation.resume(throwing: DesktopError.unavailable)
-                    }
-                }
-            }
-        }, onCancel: { cancellation.cancel() })
-    }
-
-    private func invoke(root: String, expectedInstanceKey: String?, arguments: [String], usualFolder: InstanceIdentity? = nil,
-                        input: Data? = nil, cancellation: Progress? = nil, desktopTimeout: TimeInterval = 15) throws -> Data {
-        if cancellation?.isCancelled == true { throw CancellationError() }
-        let desktop = arguments == ["desktop"]
-        let switching = arguments.first == "switch-workspace"
-        let guardArguments = expectedInstanceKey.map { ["--expected-instance-key", $0] } ?? []
-        let serviceArguments = guardArguments + arguments
-        let useDefault = root.isEmpty && arguments == ["resolve"]
-        guard useDefault || root.hasPrefix("/"), root.utf8.count <= 4096,
-              expectedInstanceKey != nil || arguments == ["resolve"], desktop == (input != nil),
-              (input?.count ?? 0) <= 1024 * 1024 - 4096,
-              serviceArguments.count <= (switching ? 17 : 12), serviceArguments.allSatisfy({ $0.utf8.count <= 4096 }) else {
-            throw MenuError.message("Check the selected data folder and try again.")
-        }
-        let process = Process()
-        let output = Pipe(), errors = Pipe()
-        process.executableURL = executable
-        process.arguments = (useDefault ? ["service"] : ["service", "--data-dir", root]) + serviceArguments
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        process.environment = ["HOME": home, "USER": NSUserName(), "LOGNAME": NSUserName(),
-            "PATH": "/opt/homebrew/bin:/usr/local/bin:\(home)/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-            "TMPDIR": "/private/tmp"]
-        process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-        let pipe = input.map { _ in Pipe() }
-        if let pipe { process.standardInput = pipe } else { process.standardInput = FileHandle.nullDevice }
-        process.standardOutput = output
-        process.standardError = errors
-        try usualFolder?.checkUsualFolder()
-        try process.run()
-        var writer = pipe?.fileHandleForWriting
-        defer {
-            try? writer?.close()
-            if process.isRunning {
-                process.terminate()
-                let until = ProcessInfo.processInfo.systemUptime + 0.3
-                while process.isRunning && ProcessInfo.processInfo.systemUptime < until { usleep(10_000) }
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                process.waitUntilExit()
-            }
-            try? output.fileHandleForReading.close()
-            try? errors.fileHandleForReading.close()
-        }
-        var handles = [output.fileHandleForReading, errors.fileHandleForReading]
-        if let writer {
-            // The CLI may refuse negotiation before it reads any input.
-            guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw DesktopError.unavailable }
-            handles.append(writer)
-        }
-        for handle in handles {
-            let flags = fcntl(handle.fileDescriptor, F_GETFL)
-            guard flags >= 0, fcntl(handle.fileDescriptor, F_SETFL, flags | O_NONBLOCK) >= 0 else {
-                throw MenuError.message("Couldn’t read the service response safely. Refresh status before trying again.")
-            }
-        }
-        let timeout: TimeInterval
-        switch arguments.first {
-        case "start": timeout = 55
-        case "quit": timeout = 45
-        case "desktop": timeout = desktopTimeout
-        case "switch-workspace":
-            if !arguments.contains("--confirm") { timeout = 30 }
-            else if arguments.contains("review-delete") { timeout = 65 }
-            else if arguments.contains("clear-passes") || arguments.contains("cancel") { timeout = 90 }
-            else { timeout = 210 } // A single confirmation can drain, restart and clean up.
-        default: timeout = 15
-        }
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        let workspace = arguments == ["workspace"]
-        let serviceLimit = switching ? 1024 * 1024 : 128 * 1024
-        let outputLimit = desktop ? NativeClient.responseLimit + 1 : (workspace ? WorkspaceSnapshot.maxBytes + 1 : serviceLimit)
-        var written = 0
-        var stdout = Data(), stderr = Data()
-        func readAvailable(_ handle: FileHandle, _ data: inout Data, limit: Int) throws {
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let count = Darwin.read(handle.fileDescriptor, &buffer, buffer.count)
-                if count == 0 { return }
-                if count < 0 {
-                    if errno == EINTR { continue }
-                    if errno == EAGAIN || errno == EWOULDBLOCK { return }
-                    throw MenuError.message("Couldn’t read the response. Refresh status before trying again.")
-                }
-                data.append(contentsOf: buffer.prefix(count))
-                if data.count > limit {
-                    if desktop { throw DesktopError.tooLarge }
-                    if workspace && handle === output.fileHandleForReading { throw WorkspaceProblem.tooLarge }
-                    throw MenuError.message("The command response exceeded the desktop size limit.")
-                }
-            }
-        }
-        repeat {
-            if cancellation?.isCancelled == true { throw CancellationError() }
-            if let input, let handle = writer {
-                let count = input.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Int in
-                    Darwin.write(handle.fileDescriptor, bytes.baseAddress?.advanced(by: written), input.count - written)
-                }
-                if count > 0 { written += count }
-                if count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
-                    throw DesktopError.unavailable
-                }
-                if written == input.count {
-                    try handle.close()
-                    writer = nil
-                }
-            }
-            try readAvailable(output.fileHandleForReading, &stdout, limit: outputLimit)
-            try readAvailable(errors.fileHandleForReading, &stderr, limit: 16 * 1024)
-            if !process.isRunning { break }
-            if ProcessInfo.processInfo.systemUptime >= deadline {
-                if desktop { throw DesktopError.unavailable }
-                if arguments == ["quit"] {
-                    throw MenuError.message("Shutdown is unconfirmed. Refresh service status. Argus Prime won’t send another Stop automatically.")
-                }
-                throw MenuError.message("The service took too long. Refresh status and check whether the change went through before trying again.")
-            }
-            usleep(10_000)
-        } while true
-        process.waitUntilExit()
-        try readAvailable(output.fileHandleForReading, &stdout, limit: outputLimit)
-        try readAvailable(errors.fileHandleForReading, &stderr, limit: 16 * 1024)
-        guard process.terminationStatus == 0 else {
-            let detail = String(data: stderr, encoding: .utf8) ?? "No diagnostic details were returned."
-            if desktop {
-                if detail.contains("instance changed") || detail.contains("service changed")
-                    || detail.contains("different instance") { throw DesktopError.changed }
-                if detail.contains("Protocol negotiation timed out") { throw DesktopError.unavailable }
-                if detail.contains("negotiation") || detail.contains("native_desktop_v1")
-                    || detail.contains("protocol descriptor") { throw DesktopError.unsupported }
-                throw DesktopError.unavailable
-            }
-            if arguments == ["resolve"], detail.hasPrefix("agentpane: This folder contains an earlier database at ") {
-                throw MenuError.message("Argus Prime can’t migrate the earlier database in this folder. Reopen Argus Prime with --data-dir and a new folder to keep your existing data intact.")
-            }
-            if detail.contains("The selected instance changed.")
-                || detail.contains("Desktop response belongs to a different instance") {
-                throw WorkspaceProblem.changed
-            }
-            if detail.contains("Protocol negotiation refused")
-                || detail.contains("incompatible protocol descriptor")
-                || detail.contains("requires native_companion_v1 negotiation") {
-                throw WorkspaceProblem.protocolRefused
-            }
-            if workspace {
-                if detail.contains("Workspace exceeds the 8 MiB limit") { throw WorkspaceProblem.tooLarge }
-                if detail.contains("does not support the native workspace") { throw WorkspaceProblem.incompatible }
-            }
-            if workspace { throw WorkspaceProblem.failed }
-            if arguments.first == "install" || arguments.first == "start" {
-                let failure = InstallationFailure(detail)
-                if arguments.first == "install" || failure.incompatibleVersion != nil { throw failure }
-                if let message = ServiceStatus.startRecoveryMessage(detail) {
-                    throw MenuError.message(message, loginRecovery: true)
-                }
-            }
-            throw MenuError.message("The service couldn’t finish this request. Refresh status and check the diagnostics folder.")
-        }
-        guard written == (input?.count ?? 0) else { throw DesktopError.unavailable }
-        return stdout
-    }
-}
-
 @MainActor
-private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate,
-                                    NSMenuItemValidation, UNUserNotificationCenterDelegate {
-    private let workspace = WorkspaceModel()
-    private let desktop = DesktopModel()
+final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate,
+                            NSMenuItemValidation {
+    private let workspace: WorkspaceModel
+    private let desktop: DesktopModel
     private var window: NSWindow?
     private var control: BackgroundControl?
     private var selectionGeneration = UUID()
-    private var installation: BackgroundInstallation?
+    private var installation: (any InstallationObserver)?
     private var installationRequest: UUID?
     private var forceInstallation = true
     private var reading = false
@@ -406,11 +29,14 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private var openedStatus: ServiceStatus?
     private var menuObservation: AnyCancellable?
     private var appearanceObservation: AnyCancellable?
-    private var appearance = StudioPreferences.shared.appearance
+    private var appearance: StudioAppearance
     private var artworkWarning: String?
     private var menuSymbol: (brand: StudioBrand, stopping: Bool, attention: Bool)?
     private var menuLabel: String?
-    private var runner: CommandRunner?
+    private let source: MenuSource
+    private var bound: BoundWorkspace?
+    private var canRefresh: Bool { runner != nil || bound?.isCurrent(for: desktop) == true }
+    private var runner: (any MenuCommands)?
     private var identity: InstanceIdentity?
     private var selectedRoot = ""
     private var checkedFolderRecovery = false
@@ -418,7 +44,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private var recoveryContext: (source: InstanceIdentity, command: FolderCommand)?
     private var status: ServiceStatus? { workspace.status }
     private var busy: Bool { workspace.busy }
-    private var shuttingDown: Bool { workspace.shutdown != nil }
+    private var retired = false
+    private var shuttingDown: Bool { retired || workspace.shutdown != nil }
     private var timer: Timer?
     private var failures = 0
     private var attentionCount = 0
@@ -435,11 +62,27 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private var reconciliationRequest = UUID()
     private var pendingActivations: [[String: String]] = []
     private var waitingActivation: DesktopActivation?
-    private let center = UNUserNotificationCenter.current()
+    private var alerts: (any MenuAlerts)? { source.alerts }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    init(preferences: MacPreferences, journal: any DesktopJournal,
+         admission: @escaping DesktopAdmission, makeWatchConnection: @escaping WatchConnectionFactory,
+         source: MenuSource) {
+        self.source = source
+        workspace = WorkspaceModel(slack: source.slack)
+        desktop = DesktopModel(preferences: preferences, journal: journal, admission: admission,
+                               makeWatchConnection: makeWatchConnection)
+        appearance = preferences.appearance
+        super.init()
+        workspace.runningLabel = source.label?.status
+        desktop.windowLabel = source.label?.name
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) { startMenuSession() }
+
+    func startMenuSession() {
+        guard item == nil, !retired else { return }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        appearanceObservation = StudioPreferences.shared.$appearance.removeDuplicates().sink { [weak self] choice in
+        appearanceObservation = desktop.preferences.$appearance.removeDuplicates().sink { [weak self] choice in
             guard let self else { return }
             self.appearance = choice
             self.artworkWarning = AppIcon.apply(choice)
@@ -449,7 +92,15 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             .sink { [weak self] _ in
                 DispatchQueue.main.async { [weak self] in self?.rebuildMenu() }
             }
-        center.delegate = self
+        alerts?.register { [weak self] activation in
+            guard let self, !self.shuttingDown else { return }
+            self.desktop.beginAlert()
+            // The next poll may come after the person has moved on.
+            var activation = activation
+            activation["navigation"] = self.desktop.navigationID.uuidString
+            self.pendingActivations.append(activation)
+            if self.identity != nil { self.poll() }
+        }
         for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
                      NSWorkspace.sessionDidResignActiveNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(
@@ -461,17 +112,28 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         )
         installMainMenu()
         do {
-            runner = try CommandRunner()
-            let arguments = CommandLine.arguments
-            for (index, argument) in arguments.enumerated() where argument == "--data-dir" || argument.hasPrefix("--data-dir=") {
-                let folder = argument == "--data-dir"
-                    ? (arguments.dropFirst(index + 1).first ?? "")
-                    : String(argument.dropFirst("--data-dir=".count))
-                guard !workspace.explicitFolder, folder.hasPrefix("/") else {
-                    throw MenuError.message("Open Argus Prime with one absolute data folder path.")
+            switch source {
+            case .service(_, _, let makeRunner):
+                let commands = try makeRunner(desktop)
+                runner = commands
+                try commands.readLaunchFolders { folder in
+                    guard !workspace.explicitFolder, folder.hasPrefix("/") else {
+                        throw MenuError.message("Open Argus Prime with one absolute data folder path.")
+                    }
+                    selectedRoot = folder
+                    workspace.explicitFolder = true
                 }
-                selectedRoot = folder
-                workspace.explicitFolder = true
+            case .bound(_, _, let bind):
+                let observation = try bind(desktop)
+                bound = observation
+                // A bound snapshot has no selected data folder or verified service endpoint.
+                workspace.slack.connect(observation.status.instance_key)
+                // Bound sessions have no periodic poll to recover after display sleep or user switching.
+                for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+                    NSWorkspace.shared.notificationCenter.addObserver(
+                        self, selector: #selector(resumeBoundPoll(_:)), name: name, object: nil
+                    )
+                }
             }
         } catch {
             runner = nil
@@ -480,6 +142,40 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
         rebuildMenu()
         showWorkspace()
+    }
+
+    func report(_ message: String) { notice = message }
+
+    // Discards this session without saving. A replacement needs its own controller.
+    func retire() {
+        guard !retired else { return }
+        retired = true
+        cancelReads()
+        generation += 1
+        selectionGeneration = UUID()
+        menuObservation = nil
+        appearanceObservation = nil
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        let identity = desktop.identity
+        desktop.retire()
+        ChangesWindow.retire(desktop, identity: identity)
+        window?.retire()
+        window = nil
+        bound = nil
+        desktopSources = nil
+        pendingActivations.removeAll()
+        waitingActivation = nil
+        workspace.slack.connect(nil)
+        workspace.folderReview = nil
+        workspace.pendingDeletionReview = nil
+        workspace.status = nil
+        workspace.notice = ""
+        workspace.clear()
+        if let item {
+            item.menu = nil
+            NSStatusBar.system.removeStatusItem(item)
+        }
+        item = nil
     }
 
     private func installMainMenu() {
@@ -535,7 +231,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if window == nil {
             let root = DesktopShell(model: desktop, workspace: workspace) { [weak self] in self?.send($0) }
             let window = NSWindow(contentViewController: NSHostingController(rootView: root))
-            window.title = "Argus Prime"
+            window.title = ["Argus Prime", source.label?.name].compactMap { $0 }.joined(separator: " — ")
             window.identifier = NSUserInterfaceItemIdentifier("AgentPaneWorkspace")
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.titleVisibility = .hidden
@@ -545,10 +241,19 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             window.isRestorable = false
             window.tabbingMode = .disallowed
             window.delegate = self
+            if let label = source.label {
+                let badge = NSTextField(labelWithString: label.badge)
+                badge.toolTip = label.fullRevision
+                badge.sizeToFit()
+                let accessory = NSTitlebarAccessoryViewController()
+                accessory.layoutAttribute = .right
+                accessory.view = badge
+                window.addTitlebarAccessoryViewController(accessory)
+            }
             window.center()
             self.window = window
         }
-        NSApp.activate(ignoringOtherApps: true)
+        if case .service = source { NSApp.activate(ignoringOtherApps: true) }
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
     }
@@ -558,7 +263,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private var findTarget: DesktopFindField.Anchor? {
-        guard let active = NSApp.keyWindow else { return nil }
+        guard !retired, let active = NSApp.keyWindow else { return nil }
         if active === window, busy || shuttingDown || desktop.busy || desktop.readOnly || desktop.confirmation != nil ||
             !desktop.terminalOwner.isEmpty { return nil }
         return DesktopFindField.target(in: active)
@@ -566,7 +271,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(find) { return findTarget != nil }
-        if menuItem.action == #selector(refresh) { return runner != nil && !busy && !shuttingDown }
+        if menuItem.action == #selector(refresh) { return canRefresh && !busy && !shuttingDown }
         return !shuttingDown
     }
 
@@ -609,6 +314,11 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         interruptPolling()
         refresh()
     }
+    @objc private func resumeBoundPoll(_ notification: Notification) {
+        guard !shuttingDown, !busy, desktop.awaitingServicePoll, workspaceVisible,
+              bound?.isCurrent(for: desktop) == true else { return }
+        refresh()
+    }
     private func interruptPolling() {
         attention.interrupt()
         desktopSources = nil
@@ -640,6 +350,12 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
               workspace.folderReview == nil, workspace.pendingDeletionReview == nil else { return }
         generation += 1
         declineActivation()
+        if case .bound = source {
+            // Reopening reuses the issued client. Suspending it would retire its generation.
+            cancelReads()
+            forceWorkspace = false
+            return
+        }
         desktop.suspend()
         forceWorkspace = false
         if case .usualFolderChanged? = workspace.problem { return }
@@ -647,10 +363,11 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private var preferenceKey: String? { identity.map { "notifications.\($0.instance_key)" } }
-    private var notificationsEnabled: Bool { preferenceKey.map { UserDefaults.standard.bool(forKey: $0) } ?? false }
+    private var notificationsEnabled: Bool { preferenceKey.map { desktop.preferences.store.bool(forKey: $0) } ?? false }
 
     private func send(_ action: WorkspaceAction) {
         guard !shuttingDown else { return }
+        if case .bound = source, action != .refresh { return }
         switch action {
         case .refresh: refresh()
         case .stop: stop()
@@ -880,7 +597,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         selectedRoot = identity.data_dir
         workspace.path = identity.data_dir
         workspace.clear()
-        UserDefaults.standard.set(identity.data_dir, forKey: "root.\(identity.instance_key)")
+        desktop.preferences.store.set(identity.data_dir, forKey: "root.\(identity.instance_key)")
         loadLedger()
         reconcileNotifications()
         checkNotificationAccess()
@@ -965,18 +682,23 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func schedulePoll() {
         timer?.invalidate()
-        let delay = min(60.0, 5.0 * pow(2.0, Double(failures)))
+        guard let runner else { return }
         let request = readGeneration
-        timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            DispatchQueue.main.async { [weak self] in
-                guard let self, request == self.readGeneration else { return }
-                self.poll()
-            }
+        timer = runner.schedulePoll(failures: failures) { [weak self] in
+            guard let self, request == self.readGeneration else { return }
+            self.poll()
         }
     }
 
     private func poll() {
         guard !shuttingDown, !busy, !reading else { return }
+        if case .bound = source {
+            guard let bound, workspaceVisible, bound.isCurrent(for: desktop) else { return }
+            reading = true
+            applyStatus(bound.status, previous: status)
+            consume(bound.attention)
+            return
+        }
         guard identity != nil else { resolveInstance(); return }
         timer?.invalidate()
         readGeneration = UUID()
@@ -1002,14 +724,23 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func read(_ request: BackgroundControl.Request,
                       then receive: @escaping @MainActor @Sendable (BackgroundControl.Reply) -> Void) {
-        guard let control, let identity else { return }
+        if let bound {
+            guard reading, case .workspace(let boot) = request,
+                  boot == bound.workspace.incarnation, bound.isCurrent(for: desktop) else {
+                reading = false
+                return
+            }
+            receive(.workspace(bound.workspace))
+            return
+        }
+        guard let control, let identity, let runner else { return }
         let token = readGeneration
         let explicit = workspace.explicitFolder
         control.read(request) { [weak self] reply in
             guard let self, self.readGeneration == token, self.reading else { return }
             if explicit { receive(reply); return }
             DispatchQueue.global(qos: .utility).async {
-                let selected = (try? identity.checkUsualFolder()) != nil
+                let selected = (try? runner.checkUsualFolder(identity)) != nil
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.readGeneration == token, self.reading else { return }
                     guard selected else {
@@ -1131,15 +862,14 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         let force = forceInstallation
         forceInstallation = false
         if previous == nil { holdInstallation("Checking installation…") }
-        installation.read(missingEndpoint: live == nil, force: force, verifying: { [weak self] in
+        installation.observe(live: live, bundledSHA256: identity.bundledSHA256, force: force, verifying: { [weak self] in
             guard let self, self.installationRequest == token else { return }
             self.holdInstallation("Checking installation…")
         }) { [weak self] result in
             guard let self, self.installationRequest == token, self.workspace.live == live else { return }
             self.installationRequest = nil
             switch result {
-            case .success(let facts):
-                let next = facts.status(live: live, bundledSHA256: identity.bundledSHA256)
+            case .success(let next):
                 self.applyStatus(next, previous: previous)
                 if live == nil { self.finishPoll() }
                 else { self.rebuildMenu() }
@@ -1209,15 +939,23 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         let visible = workspaceVisible
         let force = visible && (forceWorkspace || degraded || decision == .truncated)
         if visible || desktop.preparation != nil {
-            guard let identity, let runner else { readFailed(.changed); return }
-            let target = DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot)
-            let client = runner.desktopClient(root: identity.data_dir, identity: target)
             let observation = visible ? TargetObservation(digest: snapshot.target_observation) : nil
-            desktop.connect(client, revision: snapshot.revision, force: force || (visible && desktopSources != sources),
-                            targetObservation: observation,
-                            displayStamp: visible && snapshot.state == "complete" ? snapshot.display_stamp : nil)
+            let refresh = force || (visible && desktopSources != sources)
+            if let bound {
+                guard bound.connect(desktop, force: refresh, observation: observation) else {
+                    reading = false
+                    return
+                }
+            } else {
+                guard let identity, let runner else { readFailed(.changed); return }
+                let target = DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot)
+                let client = runner.desktopClient(root: identity.data_dir, identity: target)
+                desktop.connect(client, revision: snapshot.revision, force: refresh, targetObservation: observation,
+                                displayStamp: visible && snapshot.state == "complete" ? snapshot.display_stamp : nil)
+            }
             if visible { desktopSources = snapshot.state == "complete" ? sources : nil }
-            if let activation = waitingActivation, activation.identity == target && visible {
+            if let activation = waitingActivation, let identity, visible,
+               activation.identity == DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot) {
                 waitingActivation = nil
                 desktop.activate(activation)
             } else { declineActivation() }
@@ -1283,7 +1021,12 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 enabled: desktop.terminalOwner.isEmpty, needsRunner: true)
         }
         rows.append(.separator)
-        row(identity?.data_dir ?? selectedRoot, nil, enabled: false)
+        if let label = source.label {
+            row(label.name + " · " + label.revision, nil, enabled: false)
+            row(label.fullRevision, nil, enabled: false)
+        } else {
+            row(identity?.data_dir ?? selectedRoot, nil, enabled: false)
+        }
         row(workspace.serviceLabel, nil, enabled: false)
         if status?.needsUpdate == true, status?.online == true {
             row("Stop the service when work is idle, then choose Update service.", nil, enabled: false)
@@ -1316,8 +1059,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             enabled: identity != nil && !busy)
         if workspace.notificationsDenied { row("Notification settings…", #selector(notificationSettings)) }
         row("Show diagnostics folder", #selector(showDiagnostics), enabled: identity != nil)
-        row("Refresh status", #selector(refresh), enabled: runner != nil && !busy)
-        row("Quit Argus Prime and stop service", #selector(quit), needsRunner: true)
+        row("Refresh status", #selector(refresh), enabled: canRefresh && !busy)
+        row(source.label.map { "Quit " + $0.name } ?? "Quit Argus Prime and stop service", #selector(quit), needsRunner: true)
         updateMenuIcon()
         guard rows != menuRows else { return }
         menuRows = rows
@@ -1337,7 +1080,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private func updateMenuIcon() {
         let stopping = workspace.observed == .draining || workspace.shutdown == .stopping
         let running = workspace.observed == .running && !stopping
-        let label = "Argus Prime · " + (stopping ? "Stopping" : running ? attentionLabel : workspace.serviceLabel)
+        let prefix = source.label.map { $0.status + " · " } ?? ""
+        let label = "Argus Prime · " + prefix + (stopping ? "Stopping" : running ? attentionLabel : workspace.serviceLabel)
         let needsAttention = running && attentionCount > 0
         let symbolChanged = menuSymbol?.brand != appearance.brand || menuSymbol?.stopping != stopping ||
             menuSymbol?.attention != needsAttention
@@ -1347,7 +1091,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             item.button?.image = AppIcon.menuSymbol(appearance, stopping: stopping, needsAttention: needsAttention)
         }
         menuLabel = label
-        item.button?.title = item.button?.image == nil ? label : ""
+        item.button?.title = item.button?.image == nil ? label : source.label?.name ?? ""
+        if source.label != nil { item.button?.imagePosition = .imageLeading }
         item.button?.toolTip = label
         item.button?.setAccessibilityLabel(label)
     }
@@ -1355,6 +1100,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     func menuWillOpen(_ menu: NSMenu) { openedStatus = status }
 
     private func menuAction(_ action: WorkspaceAction) {
+        guard case .service = source else { return }
         guard let openedStatus, openedStatus == status else {
             notice = "The service status changed. Open the menu again to review it."
             return
@@ -1379,7 +1125,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func begin(_ action: WorkspaceAction) {
-        guard !busy, !workspace.settingUp, !shuttingDown, !desktop.busy, desktop.confirmation == nil,
+        guard runner != nil, !busy, !workspace.settingUp, !shuttingDown, !desktop.busy, desktop.confirmation == nil,
               let identity, let shown = status, shown.instance_key == identity.instance_key,
               shown.data_dir == selectedRoot, allowed(action), desktop.flushForms() else { return }
         cancelReads()
@@ -1521,6 +1267,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     @objc private func stop() {
+        guard case .service = source else { return }
         if let editing = ChangesWindow.editing { editing.makeKeyAndOrderFront(nil); return }
         guard workspace.canStop, !busy, !workspace.settingUp, !shuttingDown, !desktop.busy,
               desktop.confirmation == nil, desktop.flushForms(),
@@ -1539,16 +1286,22 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         poll()
     }
     @objc private func showDiagnostics() {
-        guard let identity else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: identity.diagnostics)])
+        guard let runner, let identity else { return }
+        runner.showDiagnostics(identity)
     }
     @objc private func showChats() {
         guard !shuttingDown, !busy, !desktop.busy, desktop.confirmation == nil, desktop.terminalOwner.isEmpty else { return }
         presentWorkspace()
+        if case .bound = source, desktop.deferChatUntilRecovered() {
+            // An outstanding read already completes the recovery.
+            if workspaceVisible, desktop.awaitingServicePoll || !desktop.refreshing { refresh() }
+            return
+        }
         if desktop.page != .chat { desktop.showChats(project: "") }
     }
 
     @objc private func quit() {
+        guard !retired else { return }
         NSApplication.shared.terminate(nil)
     }
 
@@ -1563,6 +1316,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             notice = "Wait for the current action to finish, then quit again."
             return .terminateCancel
         }
+        if case .bound = source { return .terminateNow }
         guard desktop.flushForms() else { presentWorkspace(); return .terminateCancel }
         guard let runner, let identity else {
             return confirmAppOnlyQuit("Argus Prime couldn’t identify the selected service") ? .terminateNow : .terminateCancel
@@ -1581,7 +1335,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         return alert.runModal() == .alertSecondButtonReturn
     }
 
-    private func requestShutdown(_ runner: CommandRunner, _ identity: InstanceIdentity, terminating sender: NSApplication?) {
+    private func requestShutdown(_ runner: any MenuCommands, _ identity: InstanceIdentity, terminating sender: NSApplication?) {
         desktop.chatKeyboard?.handBack()
         cancelReads()
         workspace.slack.invalidate(reset: false)
@@ -1692,7 +1446,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
-    private func stopService(_ runner: CommandRunner, _ identity: InstanceIdentity, terminating sender: NSApplication?) {
+    private func stopService(_ runner: any MenuCommands, _ identity: InstanceIdentity, terminating sender: NSApplication?) {
         workspace.shutdown = .stopping
         notice = ""
         rebuildMenu()
@@ -1746,39 +1500,36 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func checkNotificationAccess() {
-        guard let key = preferenceKey, authorizationRequest == nil else { return }
+        guard let alerts, let key = preferenceKey, authorizationRequest == nil else { return }
         let selection = selectionGeneration
         let request = UUID()
         settingsRequest = request
         authorization = nil
-        center.getNotificationSettings { [weak self] settings in
-            let denied = settings.authorizationStatus == .denied
-            let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.selectionGeneration == selection, self.preferenceKey == key,
-                      self.settingsRequest == request, !self.shuttingDown else { return }
-                if !allowed || self.needsAuthorizationBaseline {
-                    if self.attention.gap() { self.persistLedger() }
-                }
-                self.needsAuthorizationBaseline = !allowed
-                self.authorization = allowed
-                self.workspace.notificationsDenied = denied
-                self.rebuildMenu()
-                if self.notificationsEnabled { self.poll() }
+        alerts.checkAccess { [weak self] access in
+            guard let self, self.selectionGeneration == selection, self.preferenceKey == key,
+                  self.settingsRequest == request, !self.shuttingDown else { return }
+            let allowed = access == .authorized || access == .provisional
+            if !allowed || self.needsAuthorizationBaseline {
+                if self.attention.gap() { self.persistLedger() }
             }
+            self.needsAuthorizationBaseline = !allowed
+            self.authorization = allowed
+            self.workspace.notificationsDenied = access == .denied
+            self.rebuildMenu()
+            if self.notificationsEnabled { self.poll() }
         }
     }
 
     @objc private func notificationSettings() {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications"),
-              NSWorkspace.shared.open(url) else {
+        guard let alerts else { return }
+        guard alerts.openSettings() else {
             notice = "Open Notifications in System Settings or System Preferences and allow alerts for Argus Prime."
             return
         }
     }
 
     @objc private func toggleNotifications() {
-        guard let key = preferenceKey, !busy, !shuttingDown, authorizationRequest == nil else { return }
+        guard let alerts, let key = preferenceKey, !busy, !shuttingDown, authorizationRequest == nil else { return }
         let selection = selectionGeneration
         let request = UUID()
         settingsRequest = request
@@ -1786,59 +1537,31 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         needsAuthorizationBaseline = true
         if attention.gap() { persistLedger() }
         if notificationsEnabled {
-            UserDefaults.standard.set(false, forKey: key); rebuildMenu(); return
+            desktop.preferences.store.set(false, forKey: key)
+            rebuildMenu()
+            return
         }
         authorizationRequest = request
-        center.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, error in
-            let failed = error != nil
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.selectionGeneration == selection, self.preferenceKey == key,
-                      self.authorizationRequest == request else { return }
-                self.authorizationRequest = nil
-                guard !self.shuttingDown else { return }
-                UserDefaults.standard.set(allowed && !failed, forKey: key)
-                self.attention.gap()
-                self.persistLedger()
-                self.workspace.notificationsDenied = !allowed && !failed
-                self.notice = allowed ? "Notifications enabled for new items." : ""
-                if failed { self.notice = "macOS could not finish the notification request." }
-                self.rebuildMenu()
-                self.checkNotificationAccess()
-            }
+        alerts.requestAccess { [weak self] allowed, failed in
+            guard let self, self.selectionGeneration == selection, self.preferenceKey == key,
+                  self.authorizationRequest == request else { return }
+            self.authorizationRequest = nil
+            guard !self.shuttingDown else { return }
+            self.desktop.preferences.store.set(allowed && !failed, forKey: key)
+            self.attention.gap()
+            self.persistLedger()
+            self.workspace.notificationsDenied = !allowed && !failed
+            self.notice = allowed ? "Notifications enabled for new items." : ""
+            if failed { self.notice = "macOS could not finish the notification request." }
+            self.rebuildMenu()
+            self.checkNotificationAccess()
         }
-    }
-
-    private func ledgerURL() throws -> URL {
-        guard let identity else { throw MenuError.message("Choose a workspace first.") }
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        var directory = home
-        for component in ["Library", "Application Support"] {
-            directory.appendPathComponent(component, isDirectory: true)
-            if !FileManager.default.fileExists(atPath: directory.path) {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            }
-            let attrs = try FileManager.default.attributesOfItem(atPath: directory.path)
-            guard attrs[.type] as? FileAttributeType == .typeDirectory,
-                  (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid() else {
-                throw MenuError.message("Notification storage has unexpected ownership or is a link.")
-            }
-        }
-        let folder = try DesktopJournal(root: directory).menuDirectory(for: identity.instance_key)
-        return folder.appendingPathComponent("ledger.json")
     }
 
     private func loadLedger() {
+        guard let alerts else { return }
         do {
-            let url = try ledgerURL()
-            if FileManager.default.fileExists(atPath: url.path) {
-                let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-                guard attrs[.type] as? FileAttributeType == .typeRegular,
-                      (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
-                      ((attrs[.size] as? NSNumber)?.intValue ?? Int.max) <= 1024 * 1024 else {
-                    throw MenuError.message("Notification history cannot be safely read. Delivery is disabled for this launch.")
-                }
-                let ledger = try JSONDecoder().decode(BackgroundAttention.Ledger.self, from: Data(contentsOf: url))
-                guard ledger.entries.count <= 512 else { throw MenuError.message("Notification history exceeds its bound.") }
+            if let ledger = try alerts.loadLedger(for: identity?.instance_key) {
                 attention = BackgroundAttention(ledger: ledger)
             }
             ledgerReady = true
@@ -1846,17 +1569,9 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     @discardableResult private func persistLedger() -> Bool {
-        guard ledgerReady else { return false }
+        guard ledgerReady, let alerts else { return false }
         do {
-            let url = try ledgerURL()
-            try JSONEncoder().encode(attention.ledger).write(to: url, options: [.atomic])
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            let file = try FileHandle(forWritingTo: url)
-            try file.synchronize(); try file.close()
-            let fd = Darwin.open(url.deletingLastPathComponent().path, O_RDONLY)
-            guard fd >= 0 else { throw MenuError.message("Notification history directory cannot be synced.") }
-            defer { Darwin.close(fd) }
-            guard fsync(fd) == 0 else { throw MenuError.message("Notification history could not be saved durably.") }
+            try alerts.persist(attention.ledger, for: identity?.instance_key)
             return true
         } catch { ledgerReady = false; notice = "Couldn’t save notification history. Alerts are off until you reopen Argus Prime."; return false }
     }
@@ -1865,64 +1580,26 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         let selection = selectionGeneration
         let request = UUID()
         reconciliationRequest = request
-        center.getPendingNotificationRequests { [weak self] pending in
-            let pendingIDs = pending.map(\.identifier)
-            UNUserNotificationCenter.current().getDeliveredNotifications { [weak self] delivered in
-                let ids = Set(pendingIDs + delivered.map { $0.request.identifier })
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.selectionGeneration == selection,
-                          self.reconciliationRequest == request, !self.shuttingDown else { return }
-                    self.attention.reconcile(ids)
-                    self.persistLedger()
-                }
-            }
+        alerts?.requestIDs { [weak self] ids in
+            guard let self, self.selectionGeneration == selection,
+                  self.reconciliationRequest == request, !self.shuttingDown else { return }
+            self.attention.reconcile(ids)
+            self.persistLedger()
         }
     }
 
     private func deliver(_ delivery: BackgroundAttention.Delivery) {
-        guard let identity, notificationsEnabled, authorization == true,
+        guard let alerts, let identity, notificationsEnabled, authorization == true,
               workspace.live?.incarnation == delivery.incarnation else {
             if attention.complete(delivery, accepted: false) { persistLedger() }
             return
         }
         let selection = selectionGeneration
-        let content = UNMutableNotificationContent()
-        content.title = "Argus Prime needs your attention"
-        content.body = "Open Argus Prime to review the current item. No action has been approved."
-        content.sound = .default
-        content.userInfo = ["instance_key": identity.instance_key, "attention_id": delivery.attention,
-                            "episode_key": delivery.episode]
-        center.add(UNNotificationRequest(identifier: delivery.requestID, content: content, trigger: nil)) { [weak self] error in
-            let accepted = error == nil
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.selectionGeneration == selection,
-                      self.attention.complete(delivery, accepted: accepted) else { return }
-                self.persistLedger()
-            }
+        alerts.deliver(delivery, instance: identity.instance_key) { [weak self] accepted in
+            guard let self, self.selectionGeneration == selection,
+                  self.attention.complete(delivery, accepted: accepted) else { return }
+            self.persistLedger()
         }
-    }
-
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { completionHandler(); return }
-        let request = response.notification.request
-        let info = request.content.userInfo
-        let activation: [String: String] = ["instance_key", "attention_id", "episode_key"].reduce(into: ["request": request.identifier]) {
-            values, key in values[key] = info[key] as? String
-        }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !self.shuttingDown else { return }
-            self.desktop.beginAlert()
-            // The next poll may come after the person has moved on.
-            var activation = activation
-            activation["navigation"] = self.desktop.navigationID.uuidString
-            self.pendingActivations.append(activation)
-            if self.identity != nil { self.poll() }
-        }
-        completionHandler()
-    }
-
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .sound])
     }
 
     private func declineActivation() {
@@ -1932,6 +1609,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func openActivation(_ activation: [String: String]) {
+        guard alerts != nil else { return }
         // The person has moved on since this tap, so it can't take the window or their newer click.
         guard activation["navigation"] == desktop.navigationID.uuidString else { return }
         desktop.beginAlert()
@@ -1955,15 +1633,10 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 }
 
-#if !AGENTPANE_SLACK_FIXTURE
-@main
-private struct MenuMain {
-    @MainActor static func main() {
-        let application = NSApplication.shared
-        let controller = MenuController()
-        application.delegate = controller
-        application.setActivationPolicy(.regular)
-        withExtendedLifetime(controller) { application.run() }
-    }
+@MainActor
+func makeMenuDelegate(preferences: MacPreferences, journal: any DesktopJournal,
+                      admission: @escaping DesktopAdmission, makeWatchConnection: @escaping WatchConnectionFactory,
+                      source: MenuSource) -> MenuController {
+    MenuController(preferences: preferences, journal: journal, admission: admission,
+                   makeWatchConnection: makeWatchConnection, source: source)
 }
-#endif

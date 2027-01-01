@@ -327,7 +327,13 @@ struct CopyRecoveryDetails: View {
 
 @MainActor
 final class WorkspaceModel: ObservableObject {
-    let slack = SlackAlerts()
+    let slack: SlackAlerts
+
+    init(slack: SlackAlerts) {
+        self.slack = slack
+    }
+
+    var runningLabel: String?
     @Published var path = "" {
         didSet {
             if startupErrorExpanded && !path.utf8.elementsEqual(oldValue.utf8) { startupErrorExpanded = false }
@@ -401,6 +407,7 @@ final class WorkspaceModel: ObservableObject {
         }
         if incompatibleDatabase { return "Incompatible workspace" }
         if justInstalled && status?.canStart == true && status?.desired_running == false { return "Installed · Ready to start" }
+        if observed == .running, let runningLabel { return runningLabel }
         return status?.label ?? (problem == nil ? "Connecting" : "Unavailable")
     }
     @Published private(set) var snapshot: WorkspaceSnapshot?

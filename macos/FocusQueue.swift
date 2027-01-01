@@ -510,10 +510,10 @@ struct FocusQueue: View {
     let connected: Bool
     @Environment(\.studio) private var studio
     @State private var sidebarHidden = false
-    @AppStorage("queue.sidebar.width.comfortable") private var comfortableWidth: Double?
-    @AppStorage("queue.sidebar.width.trim") private var trimWidth: Double?
-    @AppStorage("queue.sidebar.width.compact") private var compactWidth: Double?
-    @AppStorage("queue.sidebar.width.dense") private var denseWidth: Double?
+    @MacSetting("queue.sidebar.width.comfortable") private var comfortableWidth: Double?
+    @MacSetting("queue.sidebar.width.trim") private var trimWidth: Double?
+    @MacSetting("queue.sidebar.width.compact") private var compactWidth: Double?
+    @MacSetting("queue.sidebar.width.dense") private var denseWidth: Double?
 
     private var savedWidth: Binding<Double?> {
         switch studio.density {
@@ -677,8 +677,7 @@ private struct QueueDetail: View {
                         Button("Task settings") { open(.tickets) }
                         Button("History") { open(.history) }
                         Button("Copy task ID") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(row.taskID, forType: .string)
+                            model.preferences.copy(row.taskID)
                         }
                     }.fixedSize().disabled(!model.terminalOwner.isEmpty)
                 }

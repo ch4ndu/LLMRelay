@@ -1813,7 +1813,7 @@ private struct TicketEditor: View {
     @State private var fullAccess = false
     @State private var permissions: TaskChoices?
     @State private var branches = LocalBranches()
-    @State private var copied = false
+    @State private var copied: String?
 
     private var defaultChoices: TaskChoices { draft.project.defaultChoices(single: draft.workflow.single) }
     private var initialChoices: TaskChoices { draft.edit == .fields ? draft.task.savedChoices ?? .usual : defaultChoices }
@@ -1870,11 +1870,10 @@ private struct TicketEditor: View {
             Divider()
             HStack {
                 Button("Copy") {
-                    NSPasteboard.general.clearContents()
-                    copied = NSPasteboard.general.setString(text, forType: .string)
-                    if !copied { model.showError("Couldn’t copy the edits. Select the text and try again.") }
+                    copied = model.preferences.copy(text, confirmation: "Copied task text")
+                    if copied == nil { model.showError("Couldn’t copy the edits. Select the text and try again.") }
                 }.desktopAction(.secondary).disabled(text.isEmpty)
-                if copied { Text("Copied task text").foregroundColor(.secondary) }
+                if let copied { Text(verbatim: copied).foregroundColor(.secondary) }
                 Spacer()
                 Button("Finish later", action: finishRecovery)
                     .keyboardShortcut(.cancelAction).desktopAction(.primary)

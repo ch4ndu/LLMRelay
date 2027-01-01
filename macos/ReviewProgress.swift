@@ -15,16 +15,18 @@ struct ReviewProgress {
     private(set) var viewed: Set<Int64>
     private(set) var sessionOnly = false
 
-    static func restore(key: [String], previous: String?, listing: J) async -> Self {
-        Self(key: key, previous: previous, baseline: listing["baseline"].text, files: listing["files"].items)
+    @MainActor static func restore(key: [String], previous: String?, listing: J, defaults: MacSettings) async -> Self {
+        await Self(key: key, previous: previous, listing: listing, saved: defaults.data(forKey: preference))
     }
 
-    init(key: [String], previous: String?, baseline: String, files: [J], defaults: UserDefaults = .standard) {
+    private init(key: [String], previous: String?, listing: J, saved: Data?) async {
+        let baseline = listing["baseline"].text
+        let files = listing["files"].items
         // ChangeTarget.key[1] binds live requests to one host boot. Reading marks survive restarts.
         let durableKey = key.enumerated().compactMap { $0.offset == 1 ? nil : $0.element }
         let identity = Self.digest(durableKey + [previous == nil ? "all" : "since", previous ?? "", baseline])
         comparison = identity
-        let marks = Set(Self.entries(defaults).first { $0.comparison == identity }?.marks ?? [])
+        let marks = Set(Self.entries(saved).first { $0.comparison == identity }?.marks ?? [])
         var ids = [Int64: Data]()
         for file in files.prefix(256) where !file.unchangedSetup {
             let index = file.indexForDiff
@@ -34,10 +36,10 @@ struct ReviewProgress {
         viewed = Set(ids.compactMap { marks.contains($0.value) ? $0.key : nil })
     }
 
-    mutating func setViewed(_ value: Bool, index: Int64, defaults: UserDefaults = .standard) {
+    @MainActor mutating func setViewed(_ value: Bool, index: Int64, defaults: MacSettings) {
         guard files[index] != nil, viewed.contains(index) != value else { return }
         if value { viewed.insert(index) } else { viewed.remove(index) }
-        var entries = Self.entries(defaults).filter { $0.comparison != comparison }
+        var entries = Self.entries(defaults.data(forKey: Self.preference)).filter { $0.comparison != comparison }
         if !viewed.isEmpty {
             entries.append(Entry(comparison: comparison, marks: viewed.compactMap { files[$0] }))
         }
@@ -49,8 +51,8 @@ struct ReviewProgress {
         sessionOnly = defaults.data(forKey: Self.preference) != data
     }
 
-    private static func entries(_ defaults: UserDefaults) -> [Entry] {
-        guard let data = defaults.data(forKey: preference), data.count <= 512 * 1024,
+    private static func entries(_ data: Data?) -> [Entry] {
+        guard let data, data.count <= 512 * 1024,
               let entries = try? PropertyListDecoder().decode([Entry].self, from: data),
               entries.count <= 32, Set(entries.map(\.comparison)).count == entries.count else { return [] }
         return entries.filter {

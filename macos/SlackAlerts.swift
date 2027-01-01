@@ -77,10 +77,13 @@ final class SlackAlerts: ObservableObject {
     @Published private(set) var unavailable = false
     @Published private(set) var delay = ""
 
-    private let defaults: UserDefaults
-    private let store: any SlackSecretStore
-    private let post: (URL, String) async -> SlackOutcome
-    private let now: () -> Date
+    private let defaults: MacSettings
+    private struct Delivery {
+        let store: any SlackSecretStore
+        let post: (URL, String) async -> SlackOutcome
+        let now: () -> Date
+    }
+    private let delivery: Delivery?
     private var boot: String?
     private var revision: String?
     private var sourceIDs = Set<String>()
@@ -100,13 +103,16 @@ final class SlackAlerts: ObservableObject {
     private var retired: [String] = []
     private var pending: [String: Pending] = [:]
 
-    init(defaults: UserDefaults = .standard, store: any SlackSecretStore = SlackKeychain.shared,
-         post: @escaping (URL, String) async -> SlackOutcome = SlackWebhook.send,
-         now: @escaping () -> Date = Date.init) {
+    init(defaults: MacSettings, store: any SlackSecretStore,
+         post: @escaping (URL, String) async -> SlackOutcome,
+         now: @escaping () -> Date) {
         self.defaults = defaults
-        self.store = store
-        self.post = post
-        self.now = now
+        delivery = Delivery(store: store, post: post, now: now)
+    }
+
+    init(settingsOnly defaults: MacSettings) {
+        self.defaults = defaults
+        delivery = nil
     }
 
     func connect(_ instance: String?) {
@@ -116,14 +122,21 @@ final class SlackAlerts: ObservableObject {
         boot = nil
         unavailable = false
         status = ""
-        preferences = instance.flatMap { defaults.data(forKey: "slack.\($0)") }
+        var saved = instance.flatMap { defaults.data(forKey: "slack.\($0)") }
             .flatMap { try? JSONDecoder().decode(SlackPreferences.self, from: $0) } ?? SlackPreferences()
+        if delivery == nil {
+            saved.configured = false
+            saved.enabled = false
+            saved.reconnectNeeded = false
+        }
+        preferences = saved
     }
 
     func edit(_ change: (inout SlackPreferences) -> Void) {
         guard instance != nil, !editingConnection else { return }
         var updated = preferences
         change(&updated)
+        guard delivery != nil || (!updated.configured && !updated.enabled && !updated.reconnectNeeded) else { return }
         updated.enabled = updated.enabled && updated.configured && !reconnectNeeded
         guard updated != preferences else { return }
         invalidate(reset: !updated.enabled)
@@ -160,6 +173,7 @@ final class SlackAlerts: ObservableObject {
     }
 
     func save(_ text: String) {
+        guard delivery != nil else { return }
         guard let url = SlackWebhook.parse(text) else {
             status = "Paste the complete incoming webhook URL from Slack. Check for extra spaces."
             return
@@ -183,7 +197,7 @@ final class SlackAlerts: ObservableObject {
 
     private func changeConnection(_ message: String, removing: Bool = false,
                                   perform: @escaping (any SlackSecretStore, String) async throws -> Void) {
-        guard let instance, !editingConnection else { return }
+        guard let delivery, let instance, !editingConnection else { return }
         invalidate()
         preferences.enabled = false
         // Keep Remove available if the app exits before Keychain reports the outcome.
@@ -196,7 +210,7 @@ final class SlackAlerts: ObservableObject {
         Task {
             defer { editingConnection = false }
             do {
-                try await perform(store, instance)
+                try await perform(delivery.store, instance)
                 // Keychain can finish after a folder switch or service restart.
                 // Reconcile only the original folder and leave its alerts off.
                 var updated = disabled
@@ -222,17 +236,18 @@ final class SlackAlerts: ObservableObject {
     }
 
     private var enabled: Bool {
-        preferences.enabled && preferences.configured && !reconnectNeeded && !editingConnection
+        delivery != nil && preferences.enabled && preferences.configured && !reconnectNeeded && !editingConnection
             && !preferences.projects.isEmpty && !preferences.kinds.isEmpty
     }
 
     func wantsSnapshot(boot: String, revision: String, sources: Set<String> = []) -> Bool {
+        guard let delivery else { return false }
         if self.boot != boot {
             if self.boot != nil { invalidate() }
             self.boot = boot
         }
         guard enabled, !boot.isEmpty else { return false }
-        let date = now()
+        let date = delivery.now()
         // Timed observations can change at the same revision. A status refresh
         // can displace the queued read, so only observe can restore the revision.
         if sourceIDs != sources || self.revision != revision {
@@ -266,7 +281,7 @@ final class SlackAlerts: ObservableObject {
     }
 
     func observe(_ snapshot: WorkspaceSnapshot?, token: UUID) {
-        guard token == readToken, enabled else { return }
+        guard let delivery, token == readToken, enabled else { return }
         guard let snapshot, snapshot.instance_key == instance, snapshot.incarnation == boot,
               let version = UInt64(snapshot.revision), version >= latestRevision,
               let events = snapshot.notificationWaits else {
@@ -277,7 +292,7 @@ final class SlackAlerts: ObservableObject {
         unavailable = false
         latestRevision = version
         revision = snapshot.revision
-        let date = now()
+        let date = delivery.now()
         let selected = events.filter(preferences.includes)
         let ids = Set(selected.map(\.id))
         let removed = Set(preferences.projects.keys).subtracting(snapshot.projectByID.keys)
@@ -306,8 +321,8 @@ final class SlackAlerts: ObservableObject {
     }
 
     func test() {
-        guard preferences.configured, !reconnectNeeded, !editingConnection, !busy else { return }
-        guard now() >= nextPost else {
+        guard let delivery, preferences.configured, !reconnectNeeded, !editingConnection, !busy else { return }
+        guard delivery.now() >= nextPost else {
             status = "Slack is limiting messages. Wait until \(nextPost.formatted()) before testing again."
             return
         }
@@ -315,20 +330,20 @@ final class SlackAlerts: ObservableObject {
     }
 
     private func send(_ text: String, batch: [Pending]) {
-        guard let instance else { return }
+        guard let delivery, let instance else { return }
         let context = configuration
         let read = readToken
         let version = revision
         let sources = sourceIDs
         let choices = preferences
-        let observed = now()
+        let observed = delivery.now()
         sending = true
         operation = Task {
             defer { sending = false; operation = nil }
             do {
-                let url = try await store.read(instance, interactive: false)
+                let url = try await delivery.store.read(instance, interactive: false)
                 guard configuration == context, !Task.isCancelled else { return }
-                let date = now()
+                let date = delivery.now()
                 if !batch.isEmpty {
                     guard read == readToken, !unavailable, let version, version == revision,
                           UInt64(version) == latestRevision, sources == sourceIDs, preferences == choices,
@@ -342,10 +357,10 @@ final class SlackAlerts: ObservableObject {
                 // after cancellation. Only a definite rate refusal may requeue it.
                 for entry in batch { pending.removeValue(forKey: entry.event.id) }
                 nextPost = date.addingTimeInterval(1)
-                let result = await post(url, text)
+                let result = await delivery.post(url, text)
                 // A settings edit cancels the batch, but Slack's delay still applies.
                 if case .rateLimited(let seconds) = result {
-                    nextPost = max(nextPost, now().addingTimeInterval(seconds))
+                    nextPost = max(nextPost, delivery.now().addingTimeInterval(seconds))
                 }
                 guard configuration == context, !Task.isCancelled else { return }
                 switch result {

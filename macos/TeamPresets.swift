@@ -31,8 +31,9 @@ struct TeamPreset: Codable, Identifiable, Equatable {
     }
 }
 
+@MainActor
 struct PresetLibrary: DynamicProperty {
-    @AppStorage("taskdeck.teamPresets.v1") private var encoded = Data()
+    @MacSetting("taskdeck.teamPresets.v1") private var encoded = Data()
 
     private var all: [TeamPreset]? {
         if encoded.isEmpty { return [] }

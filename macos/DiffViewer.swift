@@ -280,13 +280,13 @@ struct DiffViewer: View {
     let moveRequest: DiffMove?
     @Binding var search: String
 
-    @AppStorage("diff.split") private var explicitSplit: Bool?
-    @AppStorage("diff.ignoreWhitespace") private var ignoreWhitespace = false
-    @AppStorage("diff.wrap") private var wrap = true
-    @AppStorage("diff.context") private var context = 3
-    @AppStorage("diff.fontSize") private var fontSize: Int?
-    @AppStorage("diff.accessibleColors") private var accessibleColors = false
-    @AppStorage("diff.syntax") private var syntax = true
+    @MacSetting("diff.split") private var explicitSplit: Bool?
+    @MacSetting("diff.ignoreWhitespace") private var ignoreWhitespace = false
+    @MacSetting("diff.wrap") private var wrap = true
+    @MacSetting("diff.context") private var context = 3
+    @MacSetting("diff.fontSize") private var fontSize: Int?
+    @MacSetting("diff.accessibleColors") private var accessibleColors = false
+    @MacSetting("diff.syntax") private var syntax = true
     @FocusState private var searching: Bool
     @State private var selected: Int?
     @State private var selectedLine: ComparisonSelection.Anchor?

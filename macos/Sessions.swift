@@ -136,12 +136,12 @@ struct AgentSession: Identifiable {
             && (session["launch"]["actor"].isNull || session["launch"]["actor"] == session["role"])
     }
 
-    func permitsWatchInput(in state: J, identity: DesktopIdentity?) -> Bool {
+    @MainActor func permitsWatchInput(in state: J, identity: DesktopIdentity?, store: MacSettings) -> Bool {
         session.acceptsTerminalInput && session["capture_state"] == "capturing"
-            && terminalFolder(identity) != nil && state.terminalPermission(for: session) == nil
+            && terminalFolder(identity, store: store) != nil && state.terminalPermission(for: session) == nil
     }
 
-    func terminalFolder(_ identity: DesktopIdentity?) -> String? {
+    @MainActor func terminalFolder(_ identity: DesktopIdentity?, store: MacSettings) -> String? {
         let process = session["process_identity"]
         guard live, session.promptMatchesCurrentRun,
               [id, session.epoch, session["role_generation_id"].text].allSatisfy({ UUID(uuidString: $0) != nil }),
@@ -149,7 +149,7 @@ struct AgentSession: Identifiable {
               process.containsText("native_start_marker", "observed_started_at") else { return nil }
         guard session["provider"] == "agy" else { return session["launch"]["cwd"].text }
         // AGY starts in the service's per-session folder. Its launch cwd is the separate checkout.
-        guard let key = identity?.instanceKey, let root = UserDefaults.standard.string(forKey: "root.\(key)"),
+        guard let key = identity?.instanceKey, let root = store.string(forKey: "root.\(key)"),
               root.hasPrefix("/"), desktopDigest(root) == key else { return nil }
         return URL(fileURLWithPath: root, isDirectory: true)
             .appendingPathComponent("run/agy", isDirectory: true).appendingPathComponent(id, isDirectory: true).path
@@ -918,7 +918,7 @@ private final class WatchConnections: ObservableObject {
         let scope = SessionScope(model)
         let session = scope.state.row("active_sessions", run.sessionID)
         let agent = scope.agent(session)
-        guard scope.watchBinding(for: agent) == run, agent.terminalFolder(scope.identity) != nil else {
+        guard scope.watchBinding(for: agent) == run, agent.terminalFolder(scope.identity, store: model.preferences.store) != nil else {
             return "Can’t verify this session or its folder. Check again before typing."
         }
         guard scope.state.terminalPermission(for: session) == nil else {
@@ -945,7 +945,7 @@ struct WatchDeck: View {
     @State private var expanded: WatchBinding?
     @State private var oneColumn = false
     @State private var headerHeight: CGFloat = 0
-    @AppStorage("terminal.fontSize") private var fontSize: Int?
+    @MacSetting("terminal.fontSize") private var fontSize: Int?
 
     init(scope: SessionScope, agents: [AgentSession], details: @escaping (String) -> Void) {
         self.model = scope.model
@@ -1313,7 +1313,7 @@ private struct WatchPane: View {
                 if terminal.run.manager, terminal.run.interactive, agent.session["launch"]["argv"].items.first == "internal-codex-trip" {
                     DesktopHelp("Talk to the Manager", "Press Return to send the Manager a message. This can change the work and use credits. Use Argus Prime to stop work or approve a request.")
                 }
-                if agent.session["provider"] == "agy", let folder = agent.terminalFolder(model.identity) {
+                if agent.session["provider"] == "agy", let folder = agent.terminalFolder(model.identity, store: model.preferences.store) {
                     DesktopHelp("Antigravity folder trust",
                                 "Check the folder before trusting it. This session starts in \(folder). If tools are missing, type /mcp, wait for the role tools, press Escape, then choose Finish typing.")
                 }
@@ -1787,7 +1787,7 @@ private struct SetupWatchGuide: View {
                     }.desktopAction(.secondary).disabled(!scope.model.terminalOwner.isEmpty)
                 }
             }
-            if let folder = agent.terminalFolder(scope.identity) {
+            if let folder = agent.terminalFolder(scope.identity, store: scope.model.preferences.store) {
                 Text(verbatim: "Expected terminal folder · " + folder).textSelection(.enabled)
                 if folder != session["launch"]["cwd"].text {
                     Text(verbatim: "Test checkout · " + session["launch"]["cwd"].text).textSelection(.enabled)
@@ -1855,7 +1855,8 @@ private struct SessionAccess: View {
                 Text(verbatim: "\(input["kind"].label.capitalized) · No confirmation since \(input["since"].localTime). Check the saved output before sending more.")
             }
             if running {
-                if let folder = agent.terminalFolder(scope.identity), scope.current, scope.sessionID == agent.id {
+                if let folder = agent.terminalFolder(scope.identity, store: scope.model.preferences.store),
+                   scope.current, scope.sessionID == agent.id {
                     if agy { startup }
                     if !agy || (checked == key && stage.canAttach) {
                         instructions(folder)
@@ -2147,7 +2148,8 @@ private struct TerminalAccess: View {
     }
 
     private func request(_ kind: String, _ title: String, _ action: String = "") {
-        guard scope.current, scope.sessionID == agent.id, agent.terminalFolder(scope.identity) == folder else {
+        guard scope.current, scope.sessionID == agent.id,
+              agent.terminalFolder(scope.identity, store: scope.model.preferences.store) == folder else {
             scope.model.showError(DesktopError.stale.localizedDescription)
             return
         }

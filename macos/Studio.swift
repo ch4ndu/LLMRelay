@@ -43,28 +43,6 @@ struct StudioAppearance: Equatable {
     }
 }
 
-final class StudioPreferences: ObservableObject {
-    static let shared = StudioPreferences()
-    @Published private(set) var appearance = StudioPreferences.savedAppearance()
-
-    private init() {}
-
-    private static func savedAppearance() -> StudioAppearance {
-        // Only persisted app choices count as evidence of an earlier installation.
-        let domain = Bundle.main.bundleIdentifier.flatMap { UserDefaults.standard.persistentDomain(forName: $0) }
-        return StudioAppearance(domain ?? [:])
-    }
-
-    @MainActor func select(brand: StudioBrand) { save(brand.rawValue, key: "workspaceBrand") }
-    @MainActor func select(palette: StudioPalette) { save(palette.rawValue, key: "workspacePalette") }
-    @MainActor func select(icon: AppIcon) { save(icon.rawValue, key: "workspaceIcon") }
-
-    @MainActor private func save(_ value: String, key: String) {
-        UserDefaults.standard.set(value, forKey: key)
-        appearance = Self.savedAppearance()
-    }
-}
-
 enum StudioPalette: String, CaseIterable {
     case honey = "Honey and slate"
     case clay = "Clay and sage"
@@ -104,6 +82,17 @@ struct StudioColors {
     var navText: Color { muted }
     var active: Color { soft }
     var heading: Color { text }
+}
+
+extension StudioColors {
+    static let folio: StudioColors = {
+        let canvas = rgb(0x000000), fill = rgb(0x100f0e), warm = rgb(0x251a14)
+        let accent = rgb(0xefad83), green = rgb(0x9cccb3), yellow = rgb(0xefc47c)
+        return StudioColors(canvas: canvas, text: rgb(0xe8e6e3), muted: rgb(0xafaaa6), paper: fill, stroke: rgb(0x302a26),
+                            accent: accent, ink: canvas, soft: warm,
+                            good: green, goodFill: green.opacity(0.09), warning: yellow, warningFill: warm, bad: rgb(0xff9d92),
+                            decision: warm, running: green, selection: accent, decisionDot: nil)
+    }()
 
     init(_ dark: Bool, decision: Int, accent: Int, running: Int, canvas: Int, amber: Bool = false) {
         self.decision = rgb(decision)
@@ -162,14 +151,37 @@ struct StudioMetrics {
     let queueSidebarBounds: ClosedRange<CGFloat>
 }
 
+enum StudioReading {
+    case folio13, folio15
+
+    var textMetrics: StudioMetrics {
+        switch self {
+        case .folio13: return StudioDensity.compact.metrics
+        case .folio15: return StudioDensity.comfortable.metrics
+        }
+    }
+}
+
 struct StudioStyle {
     let appearance: StudioAppearance
+    let reading: StudioReading?
     let colors: StudioColors
     let density: StudioDensity
     let increased: Bool
     let textScale: CGFloat
 
+    init(appearance: StudioAppearance, reading: StudioReading?, density: StudioDensity, dark: Bool,
+         increased: Bool, textScale: CGFloat) {
+        self.appearance = appearance
+        self.reading = reading
+        colors = reading == nil ? appearance.colors(dark: dark) : .folio
+        self.density = density
+        self.increased = increased
+        self.textScale = textScale
+    }
+
     var metrics: StudioMetrics { density.metrics }
+    var textMetrics: StudioMetrics { reading?.textMetrics ?? metrics }
     var border: Color { increased ? colors.muted : colors.stroke }
     var muted: Color { increased ? colors.text : colors.muted }
     var row: CGFloat { metrics.buttonHeight }
@@ -178,12 +190,12 @@ struct StudioStyle {
     var inset: CGFloat { metrics.inset }
     var controlInset: CGFloat { (gap + inset) / 2 }
     var radius: CGFloat { metrics.radius }
-    var bodySize: CGFloat { metrics.bodySize * textScale }
-    var codeSize: CGFloat { metrics.codeSize * textScale }
-    var codeLineHeight: CGFloat { metrics.codeLineHeight * textScale }
+    var bodySize: CGFloat { textMetrics.bodySize * textScale }
+    var codeSize: CGFloat { textMetrics.codeSize * textScale }
+    var codeLineHeight: CGFloat { textMetrics.codeLineHeight * textScale }
     var body: Font { .system(size: bodySize) }
-    var secondary: Font { .system(size: metrics.secondarySize * textScale) }
-    var title: Font { .system(size: metrics.titleSize * textScale, weight: .bold) }
+    var secondary: Font { .system(size: textMetrics.secondarySize * textScale) }
+    var title: Font { .system(size: textMetrics.titleSize * textScale, weight: .bold) }
     var code: Font { .system(size: codeSize, design: .monospaced) }
 
     @MainActor func styleCodeView(_ view: NSTextView) {
@@ -201,9 +213,8 @@ struct StudioStyle {
 }
 
 private enum StudioKey: EnvironmentKey {
-    private static let initial = StudioAppearance([:])
-    static let defaultValue = StudioStyle(appearance: initial, colors: initial.colors(dark: false),
-                                          density: .compact, increased: false, textScale: 1)
+    static let defaultValue = StudioStyle(appearance: StudioAppearance([:]), reading: nil, density: .compact,
+                                          dark: false, increased: false, textScale: 1)
 }
 
 extension EnvironmentValues {
@@ -214,21 +225,20 @@ extension EnvironmentValues {
 }
 
 private struct StudioRoot: ViewModifier {
-    @ObservedObject private var preferences = StudioPreferences.shared
-    @AppStorage("workspaceSpacing") private var spacing: String?
-    @AppStorage("workspaceAppearance") private var appearance = "system"
+    @WindowPreferences private var preferences: MacPreferences
+    @MacSetting("workspaceSpacing") private var spacing: String?
+    @MacSetting("workspaceAppearance") private var appearance = "system"
     @ScaledMetric(relativeTo: .body) private var textScale: CGFloat = 1
     @Environment(\.colorScheme) private var system
     @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
-        let scheme = appearance == "dark" ? ColorScheme.dark : appearance == "light" ? .light : system
-        let choice = preferences.appearance
-        let colors = choice.colors(dark: scheme == .dark)
-        let style = StudioStyle(appearance: choice, colors: colors, density: StudioDensity(preference: spacing),
-                                increased: contrast == .increased, textScale: max(1, textScale))
+        let reading = preferences.reading
+        let scheme = reading != nil || appearance == "dark" ? ColorScheme.dark : appearance == "light" ? .light : system
+        let style = StudioStyle(appearance: preferences.appearance, reading: reading, density: StudioDensity(preference: spacing),
+                                dark: scheme == .dark, increased: contrast == .increased, textScale: max(1, textScale))
         content.environment(\.studio, style).environment(\.colorScheme, scheme)
-            .font(style.body).accentColor(colors.accent).background(colors.canvas)
+            .font(style.body).accentColor(style.colors.accent).background(style.colors.canvas)
     }
 }
 

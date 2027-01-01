@@ -279,8 +279,7 @@ struct BackgroundFixture {
         while !(await ready()) { try await Task.sleep(nanoseconds: 1_000_000) }
     }
 
-    @MainActor private static func verifyFullReads(_ service: BoardService, _ client: NativeClient, _ root: URL) async throws {
-        let model = DesktopModel(journal: DesktopJournal(root: root))
+    @MainActor private static func verifyFullReads(_ service: BoardService, _ client: NativeClient, _ model: DesktopModel) async throws {
         let changed = "v1:" + desktopDigest("changed"), replaced: J = ["id": "new", "status": "running", "phase": "planning"]
         func poll(_ revision: String, _ stamp: String?) {
             model.connect(client, revision: revision, targetObservation: TargetObservation(digest: nil), displayStamp: stamp)
@@ -294,6 +293,7 @@ struct BackgroundFixture {
         await service.advance(to: 84)
         poll("84", BoardService.stamp)
         try await settle { loaded("84") }
+        precondition(model.storageAvailable, "The journal refused the fixture's private storage")
         model.filterWorkspace("a")
 
         guard let ticket = model.workspaceTickets.first else { preconditionFailure() }
@@ -423,20 +423,32 @@ struct BackgroundFixture {
 
     @MainActor private static func verifyBoardSwitches() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("agentpane-board-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let privateFolder: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: privateFolder)
         defer { try? FileManager.default.removeItem(at: root) }
+        // The journal creates its own folders, but expects Application Support to exist.
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("Library/Application Support"),
+                                                withIntermediateDirectories: true, attributes: privateFolder)
+        let suite = root.lastPathComponent
+        guard let defaults = UserDefaults(suiteName: suite) else { throw DesktopError.storage }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = MacPreferences(store: defaults, copyText: { _, _ in nil })
+        @MainActor func makeModel() -> DesktopModel {
+            DesktopModel(preferences: preferences, journal: LiveJournal(home: root), admission: { _, _ in },
+                         makeWatchConnection: { nil })
+        }
         let service = BoardService()
         let client = NativeClient(identity: service.identity) { data, _ in try await service.reply(data) }
-        defer { UserDefaults.standard.removeObject(forKey: "workspaceProject." + service.identity.instanceKey) }
-        try await verifyFullReads(service, client, root)
+        try await verifyFullReads(service, client, makeModel())
         let cases: [(home: String, away: String, late: Result<Void, Error>, changes: Bool)] =
             [("a", "b", .success(()), true), ("b", "a", .failure(DesktopError.unavailable), false)]
         for (home, away, late, changes) in cases {
             await service.advance(to: 82)
-            let model = DesktopModel(journal: DesktopJournal(root: root))
+            let model = makeModel()
             func loaded(_ revision: String) -> Bool { !model.refreshing && model.state["revision"].text == revision }
             model.connect(client, revision: "82", displayStamp: BoardService.stamp)
             try await settle { loaded("82") }
+            precondition(model.storageAvailable, "The journal refused the fixture's private storage")
             model.filterWorkspace(home)
             model.boardCardAppeared("task-" + home)
 
@@ -792,8 +804,16 @@ struct BackgroundFixture {
         let saved = try SavedMutation(identity: identity, revision: "7", projectID: "", taskID: "", request: command,
                                       title: "private", detail: "private", snapshot: state)
         let bytes = try JSONEncoder().encode(saved)
-        let decoded = try JSONDecoder().decode(SavedMutation.self, from: bytes)
+        let decoded = try SavedMutation.decodeJournal(bytes, key: identity.instanceKey)
         precondition(decoded == saved && decoded.request == nil && decoded.permissionInspection?.request == "a")
+        let generation = Data("\"journalGeneration\":\(saved.journalGeneration)".utf8)
+        guard let field = bytes.range(of: generation) else { preconditionFailure() }
+        var floating = bytes
+        floating.insert(contentsOf: ".0".utf8, at: field.upperBound)
+        do {
+            _ = try SavedMutation.decodeJournal(floating, key: identity.instanceKey)
+            preconditionFailure()
+        } catch DesktopError.storage {}
         var record = try JSONDecoder().decode(J.self, from: bytes).fields
         let legacy = try JSONEncoder().encode(record.filter { $0.key != "ticketReview" })
         guard try JSONDecoder().decode(SavedMutation.self, from: legacy).permissionInspection == nil else { preconditionFailure() }

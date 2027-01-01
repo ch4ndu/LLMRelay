@@ -1,5 +1,19 @@
 import Foundation
 
+private actor InstallationSecrets: SlackSecretStore {
+    func read(_ instance: String, interactive: Bool) async throws -> URL {
+        preconditionFailure("Installation checks must not read Slack secrets")
+    }
+
+    func save(_ url: URL, instance: String) async throws {
+        preconditionFailure("Installation checks must not save Slack secrets")
+    }
+
+    func remove(_ instance: String) async throws {
+        preconditionFailure("Installation checks must not remove Slack secrets")
+    }
+}
+
 @MainActor
 func verifyBackgroundInstallation() async throws {
     verifyAppearanceRestoration()
@@ -84,7 +98,21 @@ func verifyBackgroundInstallation() async throws {
     }
     defer { policy.cancel() }
 
-    let workspace = WorkspaceModel()
+    let suite = "agentpane.installation." + UUID().uuidString
+    guard let defaults = UserDefaults(suiteName: suite) else {
+        throw DesktopError.storage
+    }
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let slack = SlackAlerts(
+        defaults: defaults,
+        store: InstallationSecrets(),
+        post: { _, _ in
+            preconditionFailure("Installation checks must not post to Slack")
+        },
+        now: { Date(timeIntervalSince1970: 1_000) }
+    )
+    let workspace = WorkspaceModel(slack: slack)
     workspace.path = root
     let live = BackgroundControl.Status(instanceKey: key, dataDir: root, incarnation: UUID().uuidString, draining: false)
     workspace.live = live

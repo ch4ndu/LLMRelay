@@ -182,9 +182,9 @@ struct FocusSettings: View {
 private struct FocusAppearance: View {
     @Environment(\.studio) private var studio
     @Environment(\.colorScheme) private var scheme
-    @AppStorage("workspaceSpacing") private var spacing: String?
-    @AppStorage("workspaceAppearance") private var mode = "system"
-    private let preferences = StudioPreferences.shared
+    @MacSetting("workspaceSpacing") private var spacing: String?
+    @MacSetting("workspaceAppearance") private var mode = "system"
+    @EnvironmentObject private var preferences: MacPreferences
 
     private var density: Binding<StudioDensity> {
         Binding(get: { StudioDensity(preference: spacing) }, set: { spacing = $0.rawValue })

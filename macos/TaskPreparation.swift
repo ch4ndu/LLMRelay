@@ -1051,7 +1051,7 @@ final class TaskPreparation: ObservableObject {
                         model.showError("Implementer settings checked. Review replacement access in Watch before choosing Change provider.")
                     } else if self.projectSetup {
                         let key = ProjectSetupDraft.key(project: scope.project, identity: self.identity)
-                        UserDefaults.standard.removeObject(forKey: key)
+                        model.preferences.store.removeObject(forKey: key)
                         model.preparation = nil
                     } else { self.block("Couldn’t verify this task. Check the agent settings.") }
                 case .writer: self.block("Refresh the project and check your agent selection.")

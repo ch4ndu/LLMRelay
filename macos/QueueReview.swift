@@ -290,9 +290,9 @@ struct QueueReview<Heading: View, Details: View>: View {
 @MainActor
 private struct QueueDiffPreview: View {
     @Environment(\.studio) private var studio
-    @AppStorage("diff.fontSize") private var fontSize: Int?
-    @AppStorage("diff.syntax") private var syntax = true
-    @AppStorage("diff.accessibleColors") private var accessibleColors = false
+    @MacSetting("diff.fontSize") private var fontSize: Int?
+    @MacSetting("diff.syntax") private var syntax = true
+    @MacSetting("diff.accessibleColors") private var accessibleColors = false
     let item: J
     let excerpt: ReviewExcerpt
     let counts: ReviewLineCounts?

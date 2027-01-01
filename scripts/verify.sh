@@ -16,9 +16,20 @@ case "$#:${1:-}" in
         cargo check --locked
         python3 -B scripts/test_groups.py run quick
         if [ "$host_os" = Darwin ]; then
-            /usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -typecheck \
-                -j 4 -enable-batch-mode -driver-batch-count 16 \
-                -target "$(uname -m)-apple-macosx12.0" macos/*.swift
+            arch=$(uname -m)
+            python3 -B - "$arch-apple-macosx12.0" <<'PY'
+import os, runpy, sys
+from pathlib import Path
+
+helper = Path('scripts/macos_sources.py')
+if helper.parent.is_symlink() or helper.is_symlink() or not helper.is_file():
+    raise SystemExit('Expected regular scripts/macos_sources.py')
+_, swift_paths = runpy.run_path(str(helper))['swift_inputs']('production')
+xcrun = '/usr/bin/xcrun'
+os.execv(xcrun, [xcrun, 'swiftc', '-swift-version', '5', '-parse-as-library', '-typecheck',
+    '-j', '4', '-enable-batch-mode', '-driver-batch-count', '16',
+    '-target', sys.argv[1], *swift_paths])
+PY
         fi
         echo "AgentPane development checks passed. Release verification is separate."
         exit 0 ;;

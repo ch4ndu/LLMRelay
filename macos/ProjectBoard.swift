@@ -384,8 +384,7 @@ struct ProjectBoard: View {
                             .buttonStyle(.plain).accessibilityHint("Open task details")
                             .contextMenu {
                                 Button("Copy task ID") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(ticket.id, forType: .string)
+                                    model.preferences.copy(ticket.id)
                                 }
                             }
                             .onAppear { model.boardCardAppeared(ticket.id) }

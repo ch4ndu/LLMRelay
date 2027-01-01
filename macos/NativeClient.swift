@@ -365,6 +365,7 @@ enum TaskStartAction: String {
 }
 
 struct DesktopRequest: Codable, Equatable {
+    static let inputLimit = 1024 * 1024 - 4096 // Reserve space for the CLI's control envelope.
     let path: String
     let body: J?
 
@@ -811,8 +812,7 @@ struct DesktopRequest: Codable, Equatable {
             if path == "/api/ledger/lessons", !body.validLessonQuery { throw DesktopError.invalid }
         }
         let data = try encoder.encode(envelope)
-        // Reserve space for the CLI's control envelope.
-        guard data.count <= 1024 * 1024 - 4096 else { throw DesktopError.tooLarge }
+        guard data.count <= Self.inputLimit else { throw DesktopError.tooLarge }
         return data
     }
 }
@@ -1404,7 +1404,7 @@ struct NativeClient: Sendable {
         else { throw DesktopError.stale }
     }
 
-    func send(_ request: DesktopRequest) async throws -> J {
+    fileprivate func send(_ request: DesktopRequest) async throws -> J {
         guard !request.isTargetReview else { throw DesktopError.unsupported }
         return try await sendReviewed(request)
     }
@@ -3469,7 +3469,7 @@ private extension DesktopRequest {
     }
 }
 
-fileprivate enum FormJournalPhase: String, Codable {
+enum FormJournalPhase: String, Codable {
     case preparing, refused, confirmed
 }
 
@@ -3582,7 +3582,7 @@ struct PermissionInspection: Codable, Equatable {
 }
 
 // Inspect only envelope keys before decoding a request or repairing a form transition.
-private struct JournalHeader: Decodable {
+struct JournalHeader: Decodable {
     enum Kind { case pending, forms }
     static let current = 6
     let kind: Kind
@@ -3666,7 +3666,7 @@ struct SavedMutation: Codable, Equatable {
     let id: UUID
     let savedAt: Int64?
     fileprivate(set) var formID: UUID?
-    fileprivate var formPhase: FormJournalPhase?
+    var formPhase: FormJournalPhase?
     let identity: DesktopIdentity
     fileprivate(set) var revision: String
     let projectID: String
@@ -3695,7 +3695,7 @@ struct SavedMutation: Codable, Equatable {
         return source
     }
 
-    fileprivate var planThread: J? {
+    var planThread: J? {
         if let command = request?.planCommand { return command["thread"] }
         let source = planSource
         return source.isNull ? nil : source["thread"]
@@ -4301,10 +4301,10 @@ struct DesktopForm: Codable, Equatable, Identifiable {
     let id: UUID
     let scope: Scope
     fileprivate(set) var fields: J = .null
-    fileprivate(set) var intent: UUID?
+    var intent: UUID?
     fileprivate var stamp = UUID()
 
-    fileprivate var uncheckedIdeas: DesktopForm? {
+    var uncheckedIdeas: DesktopForm? {
         guard scope.kind == .idea else { return nil }
         let remaining = fields["rows"].items.filter { !$0["selected"].flag }
         guard !remaining.isEmpty else { return nil }
@@ -4314,12 +4314,12 @@ struct DesktopForm: Codable, Equatable, Identifiable {
         return copy
     }
 
-    fileprivate func hasTaskEdits(project: String, task: String, version: Int64?) -> Bool {
+    func hasTaskEdits(project: String, task: String, version: Int64?) -> Bool {
         scope.kind == .ticket && scope.projectID == project && !task.isEmpty && scope.taskID == task &&
             (intent != nil || (!fields.isNull && scope.taskVersion == version))
     }
 
-    fileprivate func matches(_ request: DesktopRequest) -> Bool {
+    func matches(_ request: DesktopRequest) -> Bool {
         guard let body = request.body, request.recovery == .resend else { return false }
         let command = request.kind == "workflow" ? body["command"] : body
         let project = command["project_id"].text == scope.projectID
@@ -4365,14 +4365,14 @@ enum DesktopFormStatus: Equatable {
     case unsaved, saving, saved, failed, stale, uncertain
 }
 
-private struct DesktopForms: Codable {
+struct DesktopForms: Codable {
     enum CodingKeys: String, CodingKey {
         case journalGeneration, version = "formsVersion", records
     }
 
     let journalGeneration: Int
     let version: Int
-    var records: [DesktopForm] = []
+    private(set) var records: [DesktopForm] = []
 
     init() {
         journalGeneration = JournalHeader.current
@@ -4386,196 +4386,58 @@ private struct DesktopForms: Codable {
         version = JournalHeader.current
         records = try fields.decode([DesktopForm].self, forKey: .records)
     }
+
+    func validate(for key: String) throws {
+        var ids = Set<UUID>()
+        guard records.count <= 100, records.allSatisfy({ form in
+            let scope = form.scope
+            let validOwner = scope.kind == .idea
+                ? scope == DesktopForm.Scope.ideas(scope.identity)
+                : !scope.projectID.isEmpty && !scope.repository.isEmpty && !scope.path.isEmpty
+            return ids.insert(form.id).inserted && scope.identity.instanceKey == key
+                && !scope.identity.incarnation.isEmpty && validOwner && scope.projectVersion >= 0 && scope.kind.accepts(form.fields)
+                && ((scope.kind == .review) == (scope.reviewedResult != nil))
+        }) else { throw DesktopError.storage }
+    }
+
+    mutating func replace(id: UUID, previous: DesktopForm?, next: DesktopForm?, writing: DesktopForm?) throws {
+        let current = records.first { $0.id == id }
+        guard current == previous || (writing != nil && current == writing) else { throw DesktopError.stale }
+        records.removeAll { $0.id == id }
+        if let next {
+            guard records.count < 100, next.scope.kind.accepts(next.fields) else { throw DesktopError.storage }
+            if next.scope.kind == .review && records.contains(where: { $0.scope.sameReview(as: next.scope) }) {
+                throw DesktopError.stale
+            }
+            records.insert(next, at: 0)
+        }
+    }
+
+    // A new task can change projects before it has an operation or task ID.
+    // Replace its draft atomically without leaving copies in each project.
+    static func checkTaskMove(_ previous: DesktopForm, to next: DesktopForm) throws {
+        guard previous.id == next.id, previous.intent == nil, next.intent == nil,
+              previous.scope.identity == next.scope.identity,
+              previous.scope.kind == .ticket, next.scope.kind == .ticket,
+              previous.scope.taskID.isEmpty, next.scope.taskID.isEmpty,
+              previous.fields["edit"] == "create", next.fields["edit"] == "create",
+              next.fields["ledgerReference"].isNull, next.scope.kind.accepts(next.fields)
+        else { throw DesktopError.stale }
+    }
+
+    static func resumedReview(_ previous: DesktopForm, in scope: DesktopForm.Scope) throws -> DesktopForm {
+        guard previous.intent == nil, previous.scope.sameReview(as: scope) else { throw DesktopError.stale }
+        return DesktopForm(id: previous.id, scope: scope, fields: previous.fields)
+    }
+
+    mutating func move(_ previous: DesktopForm, to next: DesktopForm) throws {
+        guard let index = records.firstIndex(of: previous) else { throw DesktopError.stale }
+        records[index] = next
+    }
 }
 
-struct DesktopJournal: Sendable {
-    private static let queue = DispatchQueue(label: "com.agentpane.desktop.recovery")
-    private static let limit = 2 * 1024 * 1024
-    private let root: URL
-
-    init(root: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")) {
-        self.root = root
-    }
-
-    func evidenceLinks(for result: EvidenceResult, replacing previous: EvidenceLinks? = nil,
-                       with next: EvidenceLinks? = nil) async throws -> EvidenceLinks {
-        try await access(result.identity.instanceKey) { directory in
-            let name = "evidence-\(result.id).json"
-            let current: EvidenceLinks
-            if let bytes = try self.readFile(directory, name: name) {
-                current = try JSONDecoder().decode(EvidenceLinks.self, from: bytes)
-                guard current.valid(for: result) else { throw DesktopError.storage }
-            } else {
-                current = EvidenceLinks(result: result.id)
-            }
-            guard let next else { return current }
-            guard previous == current, next.valid(for: result) else { throw DesktopError.stale }
-            try self.writeFile(next, directory: directory, name: name)
-            return next
-        }
-    }
-
-    func load(_ key: String, checkForms: Bool = false, finishTransitions: Bool = true) async throws -> SavedMutation? {
-        try await access(key) { directory in
-            let files = try self.journalFiles(in: directory)
-            guard files.retainedGeneration == nil else { throw DesktopError.olderJournal }
-            let record = try files.pending.map { try self.decodeRequest($0, key: key) }
-            if checkForms, let forms = files.forms { _ = try self.decodeForms(forms, in: directory) }
-            if finishTransitions, let record, record.formPhase != nil {
-                // A prior rename may have succeeded just before a failed sync.
-                try self.sync(directory)
-                try self.finishFormTransition(record, in: directory)
-                return nil
-            }
-            return record
-        }
-    }
-
-    func save(_ record: SavedMutation, form: DesktopForm? = nil, accessVersion reviewedTaskVersion: Int64? = nil) async throws {
-        if let inspection = record.permissionInspection {
-            guard form == nil, record.formID == nil, inspection.revision == record.revision else { throw DesktopError.storage }
-        }
-        try await access(record.identity.instanceKey) { directory in
-            guard try self.current(directory, key: record.identity.instanceKey) == nil else { throw DesktopError.pending }
-            guard record.formID == form?.id, record.formPhase == nil else { throw DesktopError.storage }
-            let forms = try self.forms(in: directory)
-            if record.planThread != nil, let command = record.request?.ideaCommand, command["idea_id"].present {
-                guard !forms.records.contains(where: { $0.containsIdea(command["idea_id"].text) }) else {
-                    throw DesktopError.stale
-                }
-            }
-            // Inspection-only commands omit their payload. Check their reviewed version under the same lock as the forms.
-            let queuesSaved = record.request?.kind == "make_ready" || record.request?.startAction == .start
-            if let version = queuesSaved ? record.request?.body?["expected_version"].number : reviewedTaskVersion {
-                guard !forms.records.contains(where: {
-                    $0.hasTaskEdits(project: record.projectID, task: record.taskID, version: version)
-                }) else { throw DesktopError.stale }
-            }
-            if var marked = form {
-                guard marked.intent == nil, marked.scope.identity == record.identity,
-                      marked.scope.projectID == record.projectID,
-                      let request = record.request, marked.matches(request),
-                      forms.records.contains(marked) else { throw DesktopError.stale }
-                // Only the final replacement publishes a sendable request. A
-                // preparing record proves the sender never left this lock.
-                var preparing = record
-                preparing.formPhase = .preparing
-                try self.write(preparing, directory: directory)
-                marked.intent = record.id
-                try self.replaceForm(in: directory, previous: form, next: marked)
-            }
-            try self.write(record, directory: directory)
-        }
-    }
-
-    private func write(_ record: SavedMutation, directory: URL) throws {
-        try writeFile(record, directory: directory, name: "pending.json")
-        guard try current(directory, key: record.identity.instanceKey) == record else { throw DesktopError.storage }
-    }
-
-    private func writeFile<Value: Encodable>(_ record: Value, directory: URL, name: String) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        let bytes = try encoder.encode(record)
-        guard bytes.count <= Self.limit else { throw DesktopError.tooLarge }
-        let destination = directory.appendingPathComponent(name)
-        let staging = directory.appendingPathComponent(UUID().uuidString)
-        let fd = Darwin.open(staging.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw DesktopError.storage }
-        defer { Darwin.close(fd); Darwin.unlink(staging.path) }
-        try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: bytes)
-        guard fsync(fd) == 0, Darwin.rename(staging.path, destination.path) == 0,
-              try readFile(directory, name: name) == bytes else { throw DesktopError.storage }
-        try sync(directory)
-    }
-
-    enum Resolution { case confirmed, refused, unknown }
-
-    private func finishFormTransition(_ record: SavedMutation, in directory: URL) throws {
-        guard let phase = record.formPhase, let id = record.formID, let request = record.request,
-              request.recovery == .resend else { throw DesktopError.storage }
-        let linked = try forms(in: directory).records.first { $0.id == id }
-        if var form = linked, form.intent == record.id {
-            guard form.scope.identity == record.identity, form.scope.projectID == record.projectID,
-                  form.matches(request) else { throw DesktopError.storage }
-            form.intent = nil
-            try replaceForm(in: directory, previous: linked, next: phase == .confirmed ? form.uncheckedIdeas : form)
-        } else {
-            // The form write may already have finished before an interruption.
-            let remainder = linked?.scope.kind == .idea && linked?.intent == nil && linked?.fields.selectedIdeas.isEmpty == true &&
-                linked?.scope.identity == record.identity && request.ideaCommand?["kind"] == "save_ideas"
-            guard (phase == .confirmed ? linked == nil || remainder : linked?.intent == nil) else { throw DesktopError.storage }
-        }
-        try unlinkPending(in: directory)
-    }
-
-    private func unlinkPending(in directory: URL) throws {
-        guard Darwin.unlink(directory.appendingPathComponent("pending.json").path) == 0 else { throw DesktopError.storage }
-        try sync(directory)
-    }
-
-    func remove(_ record: SavedMutation, resolution: Resolution = .unknown) async throws {
-        try await access(record.identity.instanceKey) { directory in
-            let key = record.identity.instanceKey
-            guard try self.current(directory, key: key) == record else { throw DesktopError.storage }
-            let forms = try self.forms(in: directory)
-            if let id = record.formID, resolution != .unknown {
-                let linked = forms.records.first { $0.id == id }
-                guard linked?.intent == record.id, linked?.scope.identity == record.identity,
-                      let request = record.request, linked?.matches(request) == true else { throw DesktopError.storage }
-                var resolved = record
-                resolved.formPhase = resolution == .confirmed ? .confirmed : .refused
-                try self.write(resolved, directory: directory)
-                try self.finishFormTransition(resolved, in: directory)
-            } else {
-                // Explicit removal of an unknown request never unlocks its draft.
-                try self.unlinkPending(in: directory)
-            }
-        }
-    }
-
-    private func sync(_ directory: URL) throws {
-        let fd = Darwin.open(directory.path, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { throw DesktopError.storage }
-        defer { Darwin.close(fd) }
-        guard fsync(fd) == 0 else { throw DesktopError.storage }
-    }
-
-    private func readFile(_ directory: URL, name: String) throws -> Data? {
-        let url = directory.appendingPathComponent(name)
-        let fd = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-        if fd < 0 && errno == ENOENT { return nil }
-        guard fd >= 0 else { throw DesktopError.storage }
-        defer { Darwin.close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_uid == getuid(), info.st_nlink == 1,
-              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0,
-              info.st_size > 0, info.st_size <= Self.limit,
-              let bytes = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: Self.limit + 1),
-              bytes.count == info.st_size else { throw DesktopError.storage }
-        return bytes
-    }
-
-    private func journalFiles(in directory: URL) throws -> (pending: Data?, forms: Data?, retainedGeneration: Int?) {
-        let pending = try readFile(directory, name: "pending.json")
-        let forms = try readFile(directory, name: "forms.json")
-        let decoder = JSONDecoder()
-        let request = try pending.map { try decoder.decode(JournalHeader.self, from: $0) }
-        let drafts = try forms.map { try decoder.decode(JournalHeader.self, from: $0) }
-        guard request?.kind != .forms, drafts?.kind != .pending else { throw DesktopError.storage }
-        if let request, let drafts, request.generation != drafts.generation {
-            throw DesktopError.storage
-        }
-        let generation = request?.generation ?? drafts?.generation
-        return (pending, forms, generation == JournalHeader.current ? nil : generation)
-    }
-
-    private func current(_ directory: URL, key: String) throws -> SavedMutation? {
-        guard let bytes = try readFile(directory, name: "pending.json") else { return nil }
-        return try decodeRequest(bytes, key: key)
-    }
-
-    private func decodeRequest(_ bytes: Data, key: String) throws -> SavedMutation {
+extension SavedMutation {
+    static func decodeJournal(_ bytes: Data, key: String) throws -> SavedMutation {
         let saved = try JSONDecoder().decode(SavedMutation.self, from: bytes)
         guard saved.identity.instanceKey == key, !saved.identity.incarnation.isEmpty,
               (saved.request == nil) == (saved.requestHash == nil) else { throw DesktopError.storage }
@@ -4599,194 +4461,45 @@ struct DesktopJournal: Sendable {
         }
         return saved
     }
+}
 
-    func updateProgress(_ key: String, with entries: [RunProgress]) async throws -> [RunProgress] {
-        try await access(key) { directory in
-            let name = "run-progress.json"
-            let saved = try self.readFile(directory, name: name).map {
-                try JSONDecoder().decode([RunProgress].self, from: $0)
-            } ?? []
-            let updated = RunProgress.merge(entries, into: saved)
-            if saved != updated { try self.writeFile(updated, directory: directory, name: name) }
-            return updated
-        }
+enum JournalResolution { case confirmed, refused, unknown }
+
+protocol DesktopJournal: Sendable {
+    func load(_ key: String, checkForms: Bool, finishTransitions: Bool) async throws -> SavedMutation?
+    func save(_ record: SavedMutation, form: DesktopForm?, accessVersion: Int64?) async throws
+    func remove(_ record: SavedMutation, resolution: JournalResolution) async throws
+    func updateProgress(_ key: String, with entries: [RunProgress]) async throws -> [RunProgress]
+    func evidenceLinks(for result: EvidenceResult, replacing previous: EvidenceLinks?,
+                       with next: EvidenceLinks?) async throws -> EvidenceLinks
+    func loadForms(_ key: String) async throws -> [DesktopForm]
+    @MainActor func verifyForm(_ form: DesktopForm) throws
+    @MainActor func moveTaskDraft(_ previous: DesktopForm, to next: DesktopForm) throws
+    @MainActor func resumeReview(_ previous: DesktopForm, in scope: DesktopForm.Scope) throws -> DesktopForm
+    @MainActor func saveForm(_ form: DesktopForm, previous: DesktopForm?,
+                             completion: @escaping @MainActor @Sendable (Bool) -> Void)
+    @MainActor func flushForm(_ form: DesktopForm, previous: DesktopForm?, writing: DesktopForm?, discard: Bool) throws
+    func workspaceJournals(_ key: String, expected: SavedMutation?, checkRequest: Bool) throws -> WorkspaceJournals
+    func ledgerDirectory(for key: String) throws -> URL
+}
+
+extension DesktopJournal {
+    static var byteLimit: Int { 2 * 1024 * 1024 }
+
+    static func encodedRecord<Value: Encodable>(_ record: Value) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let bytes = try encoder.encode(record)
+        guard bytes.count <= byteLimit else { throw DesktopError.tooLarge }
+        return bytes
     }
 
-    private func forms(in directory: URL) throws -> DesktopForms {
-        if let pending = try readFile(directory, name: "pending.json") {
-            try JSONDecoder().decode(JournalHeader.self, from: pending).requireCurrent(.pending)
-        }
-        guard let bytes = try readFile(directory, name: "forms.json") else { return DesktopForms() }
-        return try decodeForms(bytes, in: directory)
+    func load(_ key: String, checkForms: Bool) async throws -> SavedMutation? {
+        try await load(key, checkForms: checkForms, finishTransitions: true)
     }
 
-    private func decodeForms(_ bytes: Data, in directory: URL) throws -> DesktopForms {
-        let file = try JSONDecoder().decode(DesktopForms.self, from: bytes)
-        var ids = Set<UUID>()
-        guard file.records.count <= 100, file.records.allSatisfy({ form in
-            let scope = form.scope
-            let validOwner = scope.kind == .idea
-                ? scope == DesktopForm.Scope.ideas(scope.identity)
-                : !scope.projectID.isEmpty && !scope.repository.isEmpty && !scope.path.isEmpty
-            return ids.insert(form.id).inserted && scope.identity.instanceKey == directory.lastPathComponent
-                && !scope.identity.incarnation.isEmpty && validOwner && scope.projectVersion >= 0 && scope.kind.accepts(form.fields)
-                && ((scope.kind == .review) == (scope.reviewedResult != nil))
-        }) else { throw DesktopError.storage }
-        return file
-    }
-
-    fileprivate func loadForms(_ key: String) async throws -> [DesktopForm] {
-        try await access(key) { try self.forms(in: $0).records }
-    }
-
-    fileprivate func verifyForm(_ form: DesktopForm) throws {
-        try Self.queue.sync {
-            try locked(form.scope.identity.instanceKey) { directory in
-                guard try forms(in: directory).records.contains(form) else { throw DesktopError.stale }
-            }
-        }
-    }
-
-    private func replaceForm(in directory: URL, previous: DesktopForm?, next: DesktopForm?,
-                             writing: DesktopForm? = nil) throws {
-        guard let form = next ?? previous ?? writing, form.scope.identity.instanceKey == directory.lastPathComponent,
-              previous == nil || (previous?.id == form.id && previous?.scope == form.scope) else { throw DesktopError.storage }
-        var file = try forms(in: directory)
-        let current = file.records.first { $0.id == form.id }
-        guard current == previous || (writing != nil && current == writing) else { throw DesktopError.stale }
-        file.records.removeAll { $0.id == form.id }
-        if let next {
-            guard file.records.count < 100, next.scope.kind.accepts(next.fields) else { throw DesktopError.storage }
-            if next.scope.kind == .review && file.records.contains(where: { $0.scope.sameReview(as: next.scope) }) {
-                throw DesktopError.stale
-            }
-            file.records.insert(next, at: 0)
-        }
-        try writeFile(file, directory: directory, name: "forms.json")
-    }
-
-    // A new task can change projects before it has an operation or task ID.
-    // Replace its draft atomically without leaving copies in each project.
-    fileprivate func moveTaskDraft(_ previous: DesktopForm, to next: DesktopForm) throws {
-        guard previous.id == next.id, previous.intent == nil, next.intent == nil,
-              previous.scope.identity == next.scope.identity,
-              previous.scope.kind == .ticket, next.scope.kind == .ticket,
-              previous.scope.taskID.isEmpty, next.scope.taskID.isEmpty,
-              previous.fields["edit"] == "create", next.fields["edit"] == "create",
-              next.fields["ledgerReference"].isNull, next.scope.kind.accepts(next.fields)
-        else { throw DesktopError.stale }
-        try moveForm(previous, to: next)
-    }
-
-    fileprivate func resumeReview(_ previous: DesktopForm, in scope: DesktopForm.Scope) throws -> DesktopForm {
-        guard previous.intent == nil, previous.scope.sameReview(as: scope) else { throw DesktopError.stale }
-        let next = DesktopForm(id: previous.id, scope: scope, fields: previous.fields)
-        try moveForm(previous, to: next)
-        return next
-    }
-
-    private func moveForm(_ previous: DesktopForm, to next: DesktopForm) throws {
-        try Self.queue.sync {
-            try locked(previous.scope.identity.instanceKey) { directory in
-                var file = try forms(in: directory)
-                guard let index = file.records.firstIndex(of: previous) else { throw DesktopError.stale }
-                file.records[index] = next
-                try writeFile(file, directory: directory, name: "forms.json")
-            }
-        }
-    }
-
-    fileprivate func saveForm(_ form: DesktopForm, previous: DesktopForm?,
-                              completion: @escaping @MainActor @Sendable (Bool) -> Void) {
-        Self.queue.async {
-            let result = Result {
-                try self.locked(form.scope.identity.instanceKey) {
-                    try self.replaceForm(in: $0, previous: previous, next: form)
-                }
-            }
-            DispatchQueue.main.async { completion((try? result.get()) != nil) }
-        }
-    }
-
-    // Navigation and AppKit termination must wait for already queued writes.
-    fileprivate func flushForm(_ form: DesktopForm, previous: DesktopForm?, writing: DesktopForm?, discard: Bool = false) throws {
-        try Self.queue.sync {
-            try locked(form.scope.identity.instanceKey) { directory in
-                if discard {
-                    guard try current(directory, key: form.scope.identity.instanceKey)?.formID != form.id else { throw DesktopError.pending }
-                    if previous == nil && writing == nil { return }
-                }
-                try replaceForm(in: directory, previous: previous, next: discard ? nil : form, writing: writing)
-            }
-        }
-    }
-
-    // Preview cannot create a journal or lock. The service rechecks both byte digests under its lock.
-    func workspaceJournals(_ key: String, expected: SavedMutation?, checkRequest: Bool) throws -> WorkspaceJournals {
-        try Self.queue.sync {
-            let directory = try menuDirectory(for: key, create: false)
-            let (pending, forms, retainedGeneration) = try journalFiles(in: directory)
-            if retainedGeneration == nil {
-                let saved = try pending.map { try decodeRequest($0, key: key) }
-                if checkRequest && (saved != expected || saved?.formPhase != nil) { throw DesktopError.pending }
-                if let forms { _ = try decodeForms(forms, in: directory) }
-            } else if checkRequest {
-                throw DesktopError.olderJournal
-            }
-            func digest(_ bytes: Data?) -> String {
-                guard let bytes else { return "absent" }
-                return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-            }
-            return WorkspaceJournals(pending: digest(pending), forms: digest(forms),
-                                     retainedGeneration: retainedGeneration)
-        }
-    }
-
-    private func access<T: Sendable>(_ key: String, _ work: @escaping @Sendable (URL) throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            Self.queue.async {
-                do {
-                    continuation.resume(returning: try self.locked(key, work))
-                } catch let error as DesktopError {
-                    continuation.resume(throwing: error)
-                } catch {
-                    continuation.resume(throwing: DesktopError.storage)
-                }
-            }
-        }
-    }
-
-    func menuDirectory(for key: String, create: Bool = true) throws -> URL {
-        guard key.utf8.count == 64, key.allSatisfy({ $0.isHexDigit }) else { throw DesktopError.storage }
-        var directory = self.root
-        var parent = stat()
-        guard lstat(directory.path, &parent) == 0, parent.st_mode & S_IFMT == S_IFDIR,
-              parent.st_uid == getuid() else { throw DesktopError.storage }
-        for component in ["AgentPane", "Menu", key] {
-            directory.appendPathComponent(component, isDirectory: true)
-            if create && Darwin.mkdir(directory.path, 0o700) != 0 && errno != EEXIST { throw DesktopError.storage }
-            var info = stat()
-            // The host shares AgentPane with Instances and Services. Menu and its journals are private.
-            let forbidden: mode_t = component == "AgentPane" ? 0o022 : 0o077
-            let found = lstat(directory.path, &info)
-            if !create, found != 0, errno == ENOENT { continue }
-            guard found == 0, info.st_mode & S_IFMT == S_IFDIR,
-                  info.st_uid == getuid(), info.st_mode & forbidden == 0 else { throw DesktopError.storage }
-        }
-        return directory
-    }
-
-    private func locked<T>(_ key: String, _ work: (URL) throws -> T) throws -> T {
-        let directory = try menuDirectory(for: key)
-        // Serialize compare-and-replace across windows and app processes, only during local file access.
-        let lock = directory.appendingPathComponent("requests.lock")
-        let fd = Darwin.open(lock.path, O_RDWR | O_CREAT | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw DesktopError.storage }
-        defer { Darwin.close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
-              info.st_nlink == 1, info.st_mode & 0o077 == 0 else { throw DesktopError.storage }
-        return try work(directory)
+    func evidenceLinks(for result: EvidenceResult) async throws -> EvidenceLinks {
+        try await evidenceLinks(for: result, replacing: nil, with: nil)
     }
 }
 
@@ -4878,6 +4591,7 @@ final class ActiveDeliveryStop: ObservableObject {
         case .confirm(let preview) where confirming: reviewed = preview
         default: return
         }
+        guard model.admits(.stop(saved)) else { return }
         phase = .checking
         Task {
             let target = delivery.preview["target"]
@@ -4904,8 +4618,13 @@ final class ActiveDeliveryStop: ObservableObject {
                 guard let digest = DesktopRequest.reviewDigest([expected]), DesktopRequest.reviewDigest([active]) == digest
                 else { throw DesktopError.stale }
                 // The original operation owns the journal and final refresh. Never retry a stop.
+                let request = DesktopRequest(path: "/api/delivery/command", body: stop)
+                guard model.admits(.submit(request)) else {
+                    phase = .available("")
+                    return
+                }
                 phase = .sent("Requesting stop…")
-                let receipt = try? await client.send(DesktopRequest(path: "/api/delivery/command", body: stop))
+                let receipt = try? await client.send(request)
                 guard current(model), !Task.isCancelled else { return }
                 let note = receipt == nil ? "Stop request unconfirmed." : "Stop requested. Work may have continued."
                 phase = .sent(note)
@@ -5160,7 +4879,7 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    let awayHistory = AwayHistory()
+    let awayHistory: AwayHistory
     @Published var preparation: TaskPreparation?
     var preparingCreation: (origin: DesktopIdentity, project: String, task: String, version: J,
                             selection: J, startingBranch: J?, fullAccess: Bool, choices: TaskChoices?, savesOnly: Bool)?
@@ -5367,7 +5086,7 @@ final class DesktopModel: ObservableObject {
     @Published private var runningTarget: UUID?
     private struct DeferredResolution: Equatable {
         let saved: SavedMutation
-        let outcome: DesktopJournal.Resolution
+        let outcome: JournalResolution
         let creation: TicketCreation?
     }
     private var deferredResolution: DeferredResolution?
@@ -5580,13 +5299,19 @@ final class DesktopModel: ObservableObject {
         return nil
     }
     private var client: NativeClient?
-    let journal: DesktopJournal
+    private let admission: DesktopAdmission
+    let makeWatchConnection: WatchConnectionFactory
+    let preferences: MacPreferences
+    let journal: any DesktopJournal
+    var windowLabel: String?
+    private(set) var retired = false
     private(set) var generation = UUID()
     private var freshness = UUID()
     private var refreshTask: Task<Void, Never>?
     private var mutationTask: Task<Void, Never>?
     private var refreshQueued = false
-    private var awaitingServicePoll = false
+    private(set) var awaitingServicePoll = false
+    private var opensChatAfterRecovery = false
     private var activation: DesktopActivation?
     private var alertRequest: UUID?
     private var declinedAlert = false
@@ -5603,7 +5328,24 @@ final class DesktopModel: ObservableObject {
                        attentionID: targetAttentionID, queue: queueFocus)
     }
 
-    init(journal: DesktopJournal = DesktopJournal()) { self.journal = journal }
+    init(preferences: MacPreferences, journal: any DesktopJournal, admission: @escaping DesktopAdmission,
+         makeWatchConnection: @escaping WatchConnectionFactory) {
+        self.preferences = preferences
+        self.journal = journal
+        self.admission = admission
+        self.makeWatchConnection = makeWatchConnection
+        awayHistory = AwayHistory(defaults: preferences.store)
+    }
+
+    fileprivate func admits(_ intent: DesktopIntent) -> Bool {
+        do {
+            try admission(intent, self)
+            return true
+        } catch {
+            showError(error.localizedDescription)
+            return false
+        }
+    }
 
     private func formScope(_ kind: DesktopFormKind, taskID: String) -> DesktopForm.Scope? {
         if kind == .idea {
@@ -5863,7 +5605,7 @@ final class DesktopModel: ObservableObject {
         for id in Array(dirtyForms) {
             guard let form = localForms.first(where: { $0.id == id }) else { return false }
             do {
-                try journal.flushForm(form, previous: originals[id], writing: writing[id])
+                try journal.flushForm(form, previous: originals[id], writing: writing[id], discard: false)
                 finishWrite(id, saved: form)
             } catch {
                 failedForms.insert(id)
@@ -5963,6 +5705,7 @@ final class DesktopModel: ObservableObject {
     }
 
     func trackEdits(_ id: UUID, name: String, dirty: Bool) {
+        guard !retired else { return }
         if dirty {
             editedForms[id] = name
         } else if editedForms[id] != nil && draftIdentity == nil {
@@ -5992,7 +5735,7 @@ final class DesktopModel: ObservableObject {
 
     func connect(_ client: NativeClient, revision: String, force: Bool = false,
                  targetObservation: TargetObservation? = nil, displayStamp: String? = nil) {
-        guard !draftDetached || !hasOpenWork else { return }
+        guard !retired, !draftDetached || !hasOpenWork else { return }
         if draftDetached || identity != client.identity {
             if hasOpenWork { suspend(changed: true); return }
             disconnect()
@@ -6179,6 +5922,23 @@ final class DesktopModel: ObservableObject {
 
     func disconnect() { suspend() }
 
+    // Unlike suspend, this drops drafts without writing them.
+    func retire() {
+        guard !retired else { return }
+        retired = true
+        for task in saveTasks.values { task.cancel() }
+        saveTasks.removeAll()
+        writing.removeAll()
+        dirtyForms.removeAll()
+        failedForms.removeAll()
+        deferredResolution = nil
+        invalidateConnection()
+        clearState(nil)
+        terminalOwner = ""
+        targetReadID = UUID()
+        chatPlanEdits.removeAll()
+    }
+
     func suspend(changed: Bool = false) { followingService { suspendConnection(changed: changed) } }
 
     private func suspendConnection(changed: Bool) {
@@ -6228,6 +5988,7 @@ final class DesktopModel: ObservableObject {
         client = nil
         refreshQueued = false
         awaitingServicePoll = false
+        opensChatAfterRecovery = false
         refreshing = false
         showingRefresh = false
         busy = false
@@ -6291,6 +6052,7 @@ final class DesktopModel: ObservableObject {
         // Resetting the selection below must not start a read for the discarded state.
         boardFloor = 0
         fullLoad = nil
+        opensChatAfterRecovery = false
         workspaceSetup = nil
         queueFocus = nil
         settingsSection = .service
@@ -6344,6 +6106,7 @@ final class DesktopModel: ObservableObject {
               retry.saved.identity.instanceKey == key else { return record }
         // A full disk can prevent even the first resolution write. Retry
         // only local cleanup, with the exact original journal comparison.
+        guard admits(.remove(retry.saved)) else { return record }
         if record == retry.saved {
             try await journal.remove(retry.saved, resolution: retry.outcome)
         }
@@ -6410,6 +6173,19 @@ final class DesktopModel: ObservableObject {
     }
 
     func refresh() { refresh(feedback: true) }
+
+    // Navigation stays blocked until a read verifies the interrupted connection.
+    func deferChatUntilRecovered() -> Bool {
+        guard client != nil, readOnly, !state.isNull else { return false }
+        opensChatAfterRecovery = true
+        return true
+    }
+
+    private func openDeferredChat() {
+        guard opensChatAfterRecovery, !readOnly else { return }
+        opensChatAfterRecovery = false
+        if page != .chat, editedForm == nil { showChats(project: "") }
+    }
 
     func recheckFolder(_ row: J) {
         guard page == .chat, !busy, !refreshing, chatTarget == ChatTarget(row),
@@ -6509,6 +6285,7 @@ final class DesktopModel: ObservableObject {
                 self.fullLoad = (started, Date())
                 self.stampRecheck = BoardStampRecheck(requirement?.notice, state: snapshot)
                 if let opening, stillOpening { self.finishBoardOpening(opening) }
+                self.openDeferredChat()
                 if self.declinedAlert {
                     self.showError(Self.alertGuidance)
                     self.declinedAlert = false
@@ -6609,7 +6386,7 @@ final class DesktopModel: ObservableObject {
                 selectInitialRequest = selectInitial && activation == nil
             }
             if selectInitial && activation == nil && message.isEmpty {
-                if let key = identity?.instanceKey, let saved = UserDefaults.standard.string(forKey: "workspaceProject." + key),
+                if let key = identity?.instanceKey, let saved = preferences.store.string(forKey: "workspaceProject." + key),
                    let match = state["projects"].items.first(where: { projectFingerprint($0) == saved }) {
                     workspaceProjectID = match.id
                     projectID = match.id
@@ -6751,6 +6528,11 @@ final class DesktopModel: ObservableObject {
         // session output. Keep all selection and instance guards in force.
         let inspectingCLI = (path == "/api/operation" && body?["kind"] == "provider_validation_preview") ||
             (path == "/api/providers/agy/installation" && body == nil)
+        if inspectingCLI || path == "/api/project-inspection" || path == "/api/providers/agy/models" ||
+            (path == "/api/operation" && body?["kind"] == "provider_validation_inspect") ||
+            (path == "/api/delivery/preview" && body?["live"] == true) {
+            try admission(.probe(DesktopRequest(path: path, body: body)), self)
+        }
         let scoped = ["/api/ledger/lessons", "/api/ledger/read", "/api/knowledge/read", "/api/knowledge/preview"].contains(path)
         let selection = lessonGeneration
         let epoch = selectionEpoch
@@ -6872,6 +6654,7 @@ final class DesktopModel: ObservableObject {
     func compatibility(_ request: DesktopRequest) async throws -> J {
         guard request.isCompatibilityChange || (request.path == "/api/compatibility" && request.isRead),
               let client, !state.isNull, !readOnly else { throw DesktopError.unavailable }
+        if request.isCompatibilityChange { try admission(.submit(request), self) }
         let origin = generation
         do {
             let value = try await client.send(request)
@@ -7095,9 +6878,9 @@ final class DesktopModel: ObservableObject {
     private func rememberProject(_ id: String) {
         guard let identity, !readOnly else { return }
         let key = "workspaceProject." + identity.instanceKey
-        if id.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+        if id.isEmpty { preferences.store.removeObject(forKey: key) }
         else if !state.row("projects", id).isNull {
-            UserDefaults.standard.set(projectFingerprint(state.row("projects", id)), forKey: key)
+            preferences.store.set(projectFingerprint(state.row("projects", id)), forKey: key)
         }
     }
 
@@ -7724,7 +7507,7 @@ final class DesktopModel: ObservableObject {
 
     // The original request keeps the journal slot until its own receipt settles.
     private func checkTargetStop(_ saved: SavedMutation, confirmed: J?) {
-        guard let client = deliveryClient, let request = saved.request else { return }
+        guard let client = deliveryClient, let request = saved.request, admits(.stop(saved)) else { return }
         let origin = preparationRoute
         let token = UUID()
         stoppingTarget = token
@@ -7749,8 +7532,10 @@ final class DesktopModel: ObservableObject {
                         binding: binding, action: .stopTarget(saved, stop))
                     return
                 }
+                let command = DesktopRequest(path: "/api/delivery/command", body: stop)
+                guard admits(.submit(command)) else { return }
                 sent = true
-                let response = try await client.sendReviewed(DesktopRequest(path: "/api/delivery/command", body: stop))
+                let response = try await client.sendReviewed(command)
                 guard origin == preparationRoute, saved.identity == deliveryClient?.identity, pending == saved,
                       saved.matchesTaskScope(request, in: state), !Task.isCancelled,
                       response.matchesTargetReviewPlan(in: snapshot) else { throw DesktopError.uncertain }
@@ -7771,7 +7556,7 @@ final class DesktopModel: ObservableObject {
             review.draft.invalidate(deliveryBlock ?? "This result changed. Request a new preview before continuing.")
             return
         }
-        ChangesWindow.showWorkspace()
+        ChangesWindow.showWorkspace(for: self)
         let identifiers = [("Action", command["action"]), ("Request", command["operation_id"]),
                            ("Previous request", command["prior"]), ("Preview", command["preview"])]
         let technical = identifiers.filter { $0.1.present }.map { $0.0 + " · " + $0.1.text }
@@ -8147,11 +7932,11 @@ final class DesktopModel: ObservableObject {
             review.cleanupPreview = cleanupPreview
             review.delivery = delivery
             review.targetOffer = targetOffer
-            preparationRun?.requestID = review.id
             if approvedStep && (form != nil || request.startAction != nil || request.ideaCommand != nil || request.planCommand != nil ||
                                 request.savesTaskChoices || (preparationRun != nil && preparationRun === preparation)) {
-                performReview(review)
+                performReview(review, preparationRun: preparationRun)
             } else {
+                preparationRun?.requestID = review.id
                 confirmation = review
             }
         } catch {
@@ -8574,7 +8359,7 @@ final class DesktopModel: ObservableObject {
     // establish the latest workspace state, never delivery or nondelivery.
     func checkRequestStatus() {
         guard let saved = pending, !busy, !readOnly, storageAvailable, let client,
-              confirmation == nil, !state.isNull else { return }
+              confirmation == nil, !state.isNull, admits(.check(saved)) else { return }
         checkedRequest = nil
         let origin = binding
         let checkingClose = saved.request?.closesChat == true
@@ -8921,7 +8706,6 @@ final class DesktopModel: ObservableObject {
                                                title: review.title, detail: review.detail + (review.retryingEnd ? "" : "\n\n" + endChoice.summary),
                                                snapshot: state)
                 review.action = .send(selected, record, nil, nil, nil)
-                if preparation?.taskID == taskID { stopPreparation() }
             } catch { showError(error.localizedDescription); return }
         }
         performReview(review)
@@ -8938,8 +8722,8 @@ final class DesktopModel: ObservableObject {
         return entry["withheld"] != true && entry["citation_unavailable"] != true && entry["superseded_by"].isNull
     }
 
-    private func performReview(_ review: DesktopConfirmation) {
-        if let run = preparation, run.requestID == review.id, !run.current(self) {
+    private func performReview(_ review: DesktopConfirmation, preparationRun: TaskPreparation? = nil) {
+        if let run = preparation, run === preparationRun || run.requestID == review.id, !run.current(self) {
             run.block("The selected task changed. Review it before continuing.")
             return
         }
@@ -8952,6 +8736,21 @@ final class DesktopModel: ObservableObject {
         }
         guard let client, !readOnly else { return }
         guard review.binding == binding, !state.isNull else { showError(DesktopError.stale.localizedDescription); return }
+        // Both sheet confirmations and already reviewed steps enter here, before any probe or journal change.
+        switch review.action {
+        case .send(let request, _, _, _, _):
+            guard admits(.submit(request)) else {
+                if let run = preparation, run.requestID == review.id { run.block(message) }
+                return
+            }
+            if review.endsTask, preparation?.taskID == taskID { stopPreparation() }
+            preparationRun?.requestID = review.id
+        case .recover(let saved):
+            guard admits(.recover(saved)) else { return }
+        case .remove(let saved):
+            guard admits(.remove(saved)) else { return }
+        case .discardDraft, .stopTarget: return
+        }
         busy = true
         message = ""
         mutationTask = Task {
@@ -9178,6 +8977,7 @@ final class DesktopModel: ObservableObject {
                         }
                     }
                     try Task.checkCancellation()
+                    try self.admission(.submit(request), self)
                     do {
                         let checkEdits = request.authorizesTaskAccess || request.savesTaskChoices || request.endsTask ||
                             request.redirectsDependency || request.approvesWorkspace || request.resumesReviewCommit || request.cleansWorkspace
@@ -9372,8 +9172,9 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    private func release(_ saved: SavedMutation, resolution: DesktopJournal.Resolution = .unknown,
+    private func release(_ saved: SavedMutation, resolution: JournalResolution = .unknown,
                          creation: TicketCreation? = nil, onReleased: () -> Void = {}) async throws {
+        try admission(.remove(saved), self)
         if saved.formID != nil && resolution != .unknown {
             deferredResolution = DeferredResolution(saved: saved, outcome: resolution, creation: creation)
         }
@@ -9392,7 +9193,7 @@ final class DesktopModel: ObservableObject {
         finishRelease(saved, resolution: resolution, creation: creation, onReleased: onReleased)
     }
 
-    private func finishRelease(_ saved: SavedMutation, resolution: DesktopJournal.Resolution,
+    private func finishRelease(_ saved: SavedMutation, resolution: JournalResolution,
                                creation: TicketCreation?, deferred: Bool = false, onReleased: () -> Void = {}) {
         let origin = generation
         var confirmed: DesktopForm.Confirmation?
@@ -9464,6 +9265,7 @@ final class DesktopModel: ObservableObject {
 
     private func deliver(_ request: DesktopRequest, saved: SavedMutation, client: NativeClient,
                          review: DesktopConfirmation, validate: ((J) -> Bool)?, success: ((J) -> Void)?) async throws -> (() -> Void)? {
+        try admission(.submit(request), self)
         defer {
             // A lost reply can also mean the withdrawal committed.
             if request.changesLessons, saved.identity == identity, saved.projectID == projectID {
@@ -9480,7 +9282,9 @@ final class DesktopModel: ObservableObject {
             case .provider:
                 guard var body = request.body else { throw DesktopError.storage }
                 body["kind"] = "provider_validation_reconcile"
-                response = try await client.send(DesktopRequest(path: request.path, body: body))
+                let reconcile = DesktopRequest(path: request.path, body: body)
+                try admission(.submit(reconcile), self)
+                response = try await client.send(reconcile)
             case .resend, nil:
                 if request.isPermissionDecision {
                     guard recovery == nil, pending == saved, binding == review.binding,

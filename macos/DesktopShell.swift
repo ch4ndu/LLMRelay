@@ -225,7 +225,7 @@ struct DesktopShell: View {
         GeometryReader { bounds in
             StudioWorkspace(model: model, workspace: workspace, send: send)
                 .frame(width: bounds.size.width, height: bounds.size.height, alignment: .topLeading)
-        }.studioRoot()
+        }.studioRoot().sessionPreferences(model.preferences)
     }
 }
 
@@ -248,7 +248,7 @@ private struct StudioWorkspace: View {
     @State private var offlineSettings: FocusSettingsSection?
     @State private var targetReview: DesktopBinding?
     @State private var noticeHeight: CGFloat = 0
-    @AppStorage("workspaceAppearance") private var appearance = "system"
+    @MacSetting("workspaceAppearance") private var appearance = "system"
 
     private var offline: Bool { model.readOnly || model.state.isNull || workspace.observed != .running }
     private var visiblePage: DesktopPage { offline ? offlinePage ?? model.page : model.page }
@@ -790,8 +790,7 @@ private struct StudioWorkspace: View {
                     Text(verbatim: pageTitle).fontWeight(.semibold).accessibilityAddTraits(.isHeader)
                     if inTask && !model.taskID.isEmpty {
                         Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(model.taskID, forType: .string)
+                            model.preferences.copy(model.taskID)
                         } label: {
                             Image(systemName: "doc.on.doc").frame(width: studio.row, height: studio.row).contentShape(Rectangle())
                         }.buttonStyle(.plain).desktopIcon("Copy task ID", help: "Copy " + model.taskID)

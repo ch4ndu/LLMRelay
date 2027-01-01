@@ -1,10 +1,20 @@
 import Foundation
+#if AGENTPANE_PREVIEW_FIXTURE
+import Combine
+#endif
 
 @main
 struct MacFixtures {
     @MainActor static func main() async {
         let arguments = Array(CommandLine.arguments.dropFirst())
         do {
+#if AGENTPANE_PREVIEW_FIXTURE
+            guard arguments == ["preview"] else {
+                FileHandle.standardError.write(Data("Usage: check-macos-fixtures preview\n".utf8))
+                exit(2)
+            }
+            try await preview(PreviewBuild(bundle: .main))
+#else
             if arguments == ["background"] {
                 try await BackgroundFixture.run()
             } else if arguments == ["trip-roles"] {
@@ -22,6 +32,7 @@ struct MacFixtures {
                 FileHandle.standardError.write(Data(usage.utf8))
                 exit(2)
             }
+#endif
         } catch {
             let message = "check-macos-fixtures: \(error.localizedDescription)\n"
             FileHandle.standardError.write(Data(message.utf8))
@@ -29,6 +40,579 @@ struct MacFixtures {
         }
     }
 
+#if AGENTPANE_PREVIEW_FIXTURE
+    private enum Refusal: Equatable { case stale, invalid, unsupported, declined, probe, missing, cancelled }
+
+    @MainActor
+    private static func refuse<T>(_ expected: Refusal, line: UInt = #line,
+                                  _ operation: @MainActor () async throws -> T) async throws {
+        do {
+            _ = try await operation()
+            preconditionFailure("Preview unexpectedly succeeded at line \(line)")
+        } catch DesktopError.stale where expected == .stale {}
+        catch DesktopError.invalid where expected == .invalid {}
+        catch DesktopError.unsupported where expected == .unsupported {}
+        catch PreviewExchange.Refusal.workflow(.decline) where expected == .declined {}
+        catch PreviewExchange.Refusal.probe where expected == .probe {}
+        catch PreviewExchange.Refusal.missingRoute where expected == .missing {}
+        catch is CancellationError where expected == .cancelled {}
+    }
+
+    @MainActor
+    private static func preview(_ build: PreviewBuild) async throws {
+        let seed = try PreviewSnapshot(routes: build.routes, origin: Date(), incarnation: UUID())
+        let settings = PreviewSettings()
+        let effects = try PreviewEffects(snapshot: seed, settings: settings, label: build.label)
+        let journal = PreviewJournal(identity: seed.identity)
+        let model = DesktopModel(preferences: effects.preferences, journal: journal, admission: effects.admit,
+                                 makeWatchConnection: PreviewEffects.makeWatchConnection)
+        guard case .bound(_, _, let bind) = effects.source else { throw DesktopError.invalid }
+        let workspace = try bind(model)
+        let observation = TargetObservation(digest: workspace.attention.target_observation)
+        guard workspace.connect(model, force: true, observation: observation) else { throw DesktopError.stale }
+        for await refreshing in model.$refreshing.values where !refreshing { break }
+        guard let client = model.chatClient, client.identity == seed.identity, model.problem == nil,
+              model.storageAvailable, model.formsAvailable else { throw DesktopError.unavailable }
+
+        try await previewReview(seed, model, client)
+        try await previewRestarts(seed, model, client)
+        try await previewRefusals(seed, model, client, journal)
+        try await previewChat(seed, model, client)
+        try await previewRecovery(seed, model, workspace, observation)
+
+        let preferences = effects.preferences
+        let savedAppearance = preferences.appearance
+        @MainActor func style(_ density: StudioDensity, dark: Bool) -> StudioStyle {
+            StudioStyle(appearance: preferences.appearance, reading: preferences.reading, density: density,
+                        dark: dark, increased: false, textScale: 1)
+        }
+        func textSizes(_ style: StudioStyle) -> [CGFloat] {
+            [style.bodySize, style.textMetrics.secondarySize, style.textMetrics.titleSize, style.codeSize, style.codeLineHeight]
+        }
+        func spacing(_ style: StudioStyle) -> [CGFloat] {
+            let metrics = style.metrics
+            return [style.row, style.gap, style.inset, style.radius, metrics.navigationHeight, metrics.taskRowHeight,
+                    metrics.terminalHeaderHeight, metrics.queueSidebarFraction,
+                    metrics.queueSidebarBounds.lowerBound, metrics.queueSidebarBounds.upperBound]
+        }
+        let ordinarySizes: [StudioDensity: [CGFloat]] = [
+            .comfortable: [15, 13, 26, 14, 23], .trim: [14, 12.5, 24, 13, 21],
+            .compact: [13, 12, 22, 12.5, 19], .dense: [12.5, 11.5, 19, 12, 17]
+        ]
+        let trials: [(reading: StudioReading, sizes: [CGFloat])] = [
+            (.folio13, [13, 12, 22, 12.5, 19]), (.folio15, [15, 13, 26, 14, 23])
+        ]
+        precondition(preferences.reading == nil)
+        for density in StudioDensity.allCases {
+            for dark in [false, true] {
+                let ordinary = style(density, dark: dark)
+                precondition(textSizes(ordinary) == ordinarySizes[density])
+                precondition(ordinary.colors.canvas == savedAppearance.colors(dark: dark).canvas)
+                for trial in trials {
+                    preferences.reading = trial.reading
+                    let folio = style(density, dark: dark)
+                    precondition(textSizes(folio) == trial.sizes && spacing(folio) == spacing(ordinary))
+                    precondition(folio.colors.canvas == StudioColors.folio.canvas && folio.colors.canvas != ordinary.colors.canvas)
+                }
+                preferences.reading = nil
+                let restored = style(density, dark: dark)
+                precondition(textSizes(restored) == textSizes(ordinary) && restored.colors.canvas == ordinary.colors.canvas)
+            }
+        }
+        precondition(preferences.appearance == savedAppearance && settings.studioAppearance == savedAppearance)
+        precondition(settings["workspaceAppearance"] == nil && settings["workspaceSpacing"] == nil)
+
+        // Exercise the session-owned part of Reset without creating windows.
+        settings.set("temporary", forKey: "workspacePalette")
+        precondition(settings.string(forKey: "workspacePalette") == "temporary")
+        model.pollInterrupted()
+        precondition(model.deferChatUntilRecovered())
+        effects.retire()
+        precondition(!model.deferChatUntilRecovered())
+        precondition(!workspace.connect(model, force: true, observation: observation) && !model.refreshing)
+        journal.invalidate()
+        settings.invalidate()
+        precondition(model.identity == nil && !workspace.isCurrent(for: model))
+        precondition(settings.string(forKey: "workspacePalette") == nil)
+        try await refuse(.cancelled) { try await client.read("/api/state") }
+        try await refuse(.cancelled) { try await client.applicationReads(.list) }
+        await effects.invalidate()
+        let fresh = try PreviewSnapshot(routes: build.routes, origin: Date(), incarnation: UUID())
+        precondition(fresh.identity != seed.identity && fresh.chatOutput == seed.chatOutput)
+        print("Preview fixture passed")
+    }
+
+    @MainActor
+    private static func previewRestarts(_ seed: PreviewSnapshot, _ model: DesktopModel, _ client: NativeClient) async throws {
+        let state = model.state, selection = model.binding
+        let task = seed.review
+        guard let session = state["active_sessions"].items.first(where: { $0["task_id"] == task["id"] }) else {
+            throw DesktopError.invalid
+        }
+        let query: J = ["revision": state["revision"], "stream": "candidates", "all_projects": false,
+                        "project_id": task["project_id"], "task_id": task["id"], "session_id": session["id"],
+                        "search": "", "cursor": .null]
+        var all = query
+        all["all_projects"] = true
+        all["project_id"] = .null
+        for stream: J in ["candidates", "refusals"] {
+            for var scope in [query, all] {
+                scope["stream"] = stream
+                var unfiltered = scope
+                unfiltered["task_id"] = .null
+                unfiltered["session_id"] = .null
+                for page in [scope, unfiltered] {
+                    let result = try await model.restartHistory(page)
+                    let expected: J = ["instance_key": .string(seed.identity.instanceKey),
+                                       "incarnation": .string(seed.identity.incarnation),
+                                       "scope": page, "cursor": .null, "next_cursor": .null, "rows": []]
+                    precondition(result == expected)
+                }
+                scope["task_id"] = seed.plan["id"]
+                try await refuse(.stale) { try await model.restartHistory(scope) }
+            }
+        }
+        var other = query
+        other["session_id"] = .null
+        other["task_id"] = seed.implementation["id"]
+        try await refuse(.stale) { try await model.restartHistory(other) }
+        for (field, value, reason): (String, J, Refusal) in [
+            ("revision", "0", .stale), ("session_id", "no-session", .stale), ("cursor", "next", .invalid),
+            ("limit", 40, .unsupported), ("stream", "current", .unsupported)
+        ] {
+            var changed = all
+            changed[field] = value
+            try await refuse(reason) { try await model.restartHistory(changed) }
+        }
+        let receipt: J = ["operation_id": "preview-absent-restart", "session_ids": [session["id"]],
+                          "reviews": [["session_id": session["id"], "review_digest": .string(desktopDigest("no-restart"))]],
+                          "cursor": .null]
+        try await refuse(.probe) { try await client.read("/api/restart/receipt", body: receipt) }
+        precondition(model.binding == selection && model.state == state && model.pending == nil && !model.busy)
+    }
+
+    @MainActor
+    private static func previewReview(_ seed: PreviewSnapshot, _ model: DesktopModel, _ client: NativeClient) async throws {
+        let task = seed.review, project = task["project_id"].text, revision = model.binding.revision
+        model.openQueue(project: project)
+        guard let row = model.queueRequests.first(where: {
+            $0.taskID == task.id && $0.item["action"]["kind"] == "review_result"
+        }) else { throw DesktopError.invalid }
+        model.selectQueueEntry(row, revision: revision)
+        guard let queued = DecisionContext(model, page: .inbox).queueReviewTarget(row) else { throw DesktopError.stale }
+        model.openOverview(.inbox, revision: revision, project: project, task: task.id)
+        let context = DecisionContext(model, page: .inbox)
+        guard context.showsResultDecision, context.reviewingResult, context.exactSnapshot,
+              let current = ChangeTarget(context), let scope = current.reviewScope,
+              let evidence = EvidenceResult.current(context) else { throw DesktopError.invalid }
+        precondition(queued.key == current.key && !current.inspectionOnly && model.reviewIssue(current) == nil)
+        let publication = context.attempt["candidate_publication"]
+        precondition(evidence.resultID == publication.id && evidence.snapshotID == publication["snapshot_id"].text)
+        precondition(evidence.snapshotID != context.snapshot.id)
+        precondition(evidence.revision == context.attempt["selected_checks_revision"].number)
+        var changed = task
+        changed["active_attempt"]["candidate_publication"]["snapshot_id"] = context.snapshot["id"]
+        precondition(DesktopForm.Scope.review(identity: seed.identity, project: context.project, task: changed) != scope)
+        changed = task
+        changed["snapshots"] = .array(task["snapshots"].items.filter { $0.id != context.snapshot.id })
+        precondition(DesktopForm.Scope.review(identity: seed.identity, project: context.project, task: changed) == nil)
+
+        let reports = ReportScope(identity: seed.identity, projectID: project, taskID: task.id)
+        let content = try await context.readReports()
+        let page = try await reports.page(model, source: nil, cursor: nil)
+        precondition(content["records"].items == seed.reportRecords && !seed.reportRecords.isEmpty)
+        precondition(page.documents.map(\.superseded) == [false, true])
+        guard let entry = page.documents.first, entry.saved else { throw DesktopError.invalid }
+        let source = ReportSource(scope: reports, attemptID: entry.attemptID, kind: .report, id: entry.resultID)
+        let selected = try await reports.page(model, source: source, cursor: nil)
+        precondition(selected.documents == [entry])
+        let document: J = ["kind": "document", "document_id": .string(entry.id), "sha256": .string(entry.sha256)]
+        let reference: J = ["kind": "reference", "source_kind": "report", "source_id": .string(source.id),
+                            "reference": .string(entry.path)]
+        for var query in [document, reference] {
+            query["attempt_id"] = .string(entry.attemptID)
+            query["task_id"] = task["id"]
+            query["project_id"] = task["project_id"]
+            try await refuse(.unsupported) { try await client.read("/api/task-reports/read", body: query) }
+        }
+
+        let rounds = try await model.read("/api/workspace/rounds", body: task.roundsQuery)
+        guard let first = ChangeTarget(rounds: rounds, index: 0, sincePrevious: false, task: task, model: model),
+              let last = ChangeTarget(rounds: rounds, index: 1, sincePrevious: false, task: task, model: model),
+              let delta = ChangeTarget(rounds: rounds, index: 1, sincePrevious: true, task: task, model: model),
+              let previous = delta.roundComparison?.previous else { throw DesktopError.invalid }
+        precondition([first, last, delta].allSatisfy { $0.inspectionOnly && $0.reviewScope == nil })
+        precondition(Set([first.key, last.key, delta.key, current.key]).count == 4)
+        let ranges: [(ChangeTarget, String?)] = [
+            (first, nil), (last, nil), (delta, previous), (current, nil), (current, previous)
+        ]
+        for (target, prior) in ranges {
+            let list = try await model.readChanges(target, previous: prior)
+            let file = try await model.readChanges(target, index: 0, previous: prior)
+            let baseline = prior.map(J.string) ?? model.state.workspacePlan(for: task)["reserved_base"]
+            precondition(list["baseline"] == baseline && file["baseline"] == baseline)
+            precondition(list["files"].items.first == file["file"] && file["file"]["path"] == "ServiceDay.kt")
+            let cutoff = target.key == first.key ? "portTime.hour <= 3" : "portTime.hour < 3"
+            precondition(file["content"]["after"].text.contains(cutoff))
+        }
+        try await refuse(.stale) { try await model.readChanges(current, previous: context.snapshot.id) }
+        let second = try await model.readChanges(delta, index: 1, previous: previous)
+        let assertion = #"assertEquals(today, day("03:00"))"#
+        precondition(second["file"]["path"] == "ServiceDayTest.kt")
+        precondition(second["content"]["before"].text.contains("02:59"))
+        precondition(!second["content"]["before"].text.contains(assertion))
+        precondition(second["content"]["after"].text.contains(assertion))
+        guard let review = task["reviews"].items.first(where: { $0.id == "code-2" }) else { throw DesktopError.invalid }
+        precondition(TaskReport.references(in: review["feedback"].text) == ["reviews/service-day.md"])
+
+        model.openOverview(.board, revision: revision, project: project)
+        guard let ticket = model.workspaceTickets.first(where: { $0.id == task.id }) else { throw DesktopError.stale }
+        model.openBoardTicket(ticket, revision: revision)
+        precondition(model.page == .board && model.refreshing)
+        for await refreshing in model.$refreshing.values where !refreshing { break }
+        precondition(model.problem == nil && model.page == .inbox && model.task == task && model.projectID == project)
+        let board = DecisionContext(model, page: .inbox)
+        precondition(ChangeTarget(board)?.key == current.key && ChangeTarget(board)?.reviewScope == scope)
+        precondition(EvidenceResult.current(board)?.resultID == evidence.resultID)
+        let activity = try await client.read("/api/tasks/\(desktopSegment(task.id))/activity")
+        let ids = ["final-2", "code-2", "check-cutoff-2", "code-1", "check-cutoff-1"]
+        precondition(activity["events"].items.map { $0["entity_id"].text } == ids && activity["next_cursor"].isNull)
+        let query: J = ["project_id": task["project_id"], "task_id": task["id"], "query": " 03:00 "]
+        try await refuse(.stale) { try await client.read("/api/ledger/read", body: query) }
+        model.ticketFilters.taskTab = .context
+        let ledger = try await client.read("/api/ledger/read", body: query)
+        precondition(ledger["entries"].items.map(\.id) == ["finding-code-1"] && ledger["next"].isNull)
+        let lessons = try await client.read("/api/ledger/lessons", body: [
+            "project_id": task["project_id"], "task_id": task["id"], "view": "context"
+        ])
+        precondition(lessons["items"] == [] && lessons["next"].isNull)
+        var cursor = query
+        cursor["cursor"] = "unexpected"
+        try await refuse(.invalid) { try await client.read("/api/ledger/read", body: cursor) }
+        var range = query
+        range["from_date"] = "not a date"
+        try await refuse(.invalid) { try await client.read("/api/ledger/read", body: range) }
+        let other = seed.implementation
+        model.openOverview(.inbox, revision: revision, project: other["project_id"].text, task: other.id)
+        model.ticketFilters.taskTab = .context
+        try await refuse(.stale) { try await client.read("/api/ledger/read", body: query) }
+        let quay = try await client.read("/api/ledger/read", body: [
+            "project_id": other["project_id"], "task_id": .null, "query": ""
+        ])
+        precondition(quay["entries"] == [] && quay["project_id"] == other["project_id"])
+
+        // Detached comparisons keep reading their own files after the main window moves on.
+        let base = model.state.workspacePlan(for: task)["reserved_base"]
+        for (target, prior) in [(first, nil), (current, nil), (current, previous)] as [(ChangeTarget, String?)] {
+            let file = try await model.readChanges(target, index: 1, previous: prior)
+            precondition(file["file"]["path"] == "ServiceDayTest.kt" && file["baseline"] == (prior.map(J.string) ?? base))
+            precondition(file["content"]["after"].text.contains(assertion) == (target.key != first.key))
+        }
+        try await refuse(.stale) {
+            try await model.readChanges(current, index: 1, previous: current.request["snapshot_id"].text)
+        }
+        var mismatched = current.request
+        mismatched["snapshot_id"] = first.request["snapshot_id"]
+        mismatched["index"] = 1
+        try await refuse(.stale) { try await client.read("/api/snapshot-diff", body: mismatched) }
+        precondition(model.taskID == other.id)
+
+        model.openOverview(.automation, revision: revision, project: project, task: task.id)
+        guard let summary = task["knowledge"]["manifests"].items.first else { throw DesktopError.invalid }
+        func note(_ kind: J, attempt: J? = nil) -> J {
+            var read: J = ["kind": kind, "manifest_id": summary["id"]]
+            if kind != "manifest" {
+                read["task_id"] = task["id"]
+                read["attempt_id"] = attempt ?? summary["binding"]["attempt_id"]
+            }
+            return ["project_id": task["project_id"], "read": read]
+        }
+        let frozen = try await client.read("/api/knowledge/read", body: note("manifest"))
+        let status = try await client.read("/api/knowledge/read", body: note("decision_status"))
+        guard let facts = frozen["preview"]["items"].items.first?["decision"], let decision = status["items"].items.first
+        else { throw DesktopError.invalid }
+        precondition(frozen["preview"]["block_hash"] == summary["block_hash"])
+        precondition(KnowledgeApprovalWindow(facts)?.state(at: Date()) == .current && decision["current"] == true)
+        precondition(decision["expires_at"] == facts["expires_at"] && decision["delivery"] == "partial")
+        try await refuse(.stale) {
+            try await client.read("/api/knowledge/read", body: note("decision_status", attempt: "earlier-attempt"))
+        }
+        // The frozen request named an earlier version of this task.
+        try await refuse(.stale) { try await client.read("/api/knowledge/preview", body: frozen["request"]) }
+        model.openOverview(.automation, revision: revision, project: project, task: seed.plan.id)
+        try await refuse(.stale) { try await client.read("/api/knowledge/read", body: note("manifest")) }
+
+        func accessIssue(_ draft: J) -> String? {
+            taskAccessIssue(providers: draft["role_settings"].items.map { $0["config"]["provider"].text })
+        }
+        precondition(accessIssue(seed.draft) == nil && seed.draft["task_access"]["state"] == "available")
+        precondition(accessIssue(seed.defaultDraft) != nil && seed.defaultDraft["task_access"]["state"] == "unavailable")
+        model.openOverview(.inbox, revision: revision, project: project, task: seed.plan.id)
+        try await refuse(.stale) { try await reports.page(model, source: nil, cursor: nil) }
+        print("Preview review and report metadata passed")
+    }
+
+    @MainActor
+    private static func previewRefusals(_ seed: PreviewSnapshot, _ model: DesktopModel, _ client: NativeClient,
+                                        _ journal: PreviewJournal) async throws {
+        let baseline = model.state, revision = model.binding.revision
+        let busy = model.$busy.sink { precondition(!$0, "Preview began a mutation") }
+        let pending = model.$pending.sink { precondition($0 == nil, "Preview persisted a request") }
+        defer { busy.cancel(); pending.cancel() }
+        let plan = seed.plan, attempt = plan["active_attempt"]
+        model.openQueue(project: plan["project_id"].text)
+        guard let row = model.queueRequests.first(where: {
+            $0.taskID == plan.id && $0.item["action"]["kind"] == "review_plan"
+        }) else { throw DesktopError.invalid }
+        model.selectQueueEntry(row, revision: revision)
+        model.openQueueDecision(row.item, revision: revision)
+        let context = DecisionContext(model)
+        let action = context.decision["next_action"]
+        precondition(context.current && context.targetMatches && context.task == plan && context.attentionID == row.item.id)
+        precondition(action["operation"] == "approve_plan" && context.offered(action))
+        for selection in baseline["trip_task_verification"].items {
+            let check = baseline.row("trip_checks", selection["check_id"].text), command = selection["command"]
+            precondition(check["category"].present && command["kind"] == "structured_argv")
+            precondition(command["executable"].text.hasPrefix("/Preview-Only/") && !command["arguments"].items.isEmpty)
+            precondition(command["cwd"].present && !command["cwd"].text.hasPrefix("/"))
+            precondition(selection["authorization"]["action_state"] == "inactive")
+            precondition(selection["authorization"]["authorized"] == false)
+        }
+        let approval: J = ["kind": "approve_plan", "task_id": plan["id"], "attempt_id": attempt["id"],
+                           "expected_version": plan["version"], "plan_hash": attempt["plan_hash"],
+                           "operation_id": .string(UUID().uuidString)]
+        let selection = model.binding
+        model.submit("/api/command", body: approval, confirm: "Approve plan", detail: "Approve this reviewed plan.",
+                     onSuccess: { _ in preconditionFailure("Preview approved the plan") })
+        precondition(model.confirmation?.title == "Approve plan")
+        model.confirm()
+        precondition(model.message == PreviewTaskDetails.PlanAdmission.decline.rawValue)
+        precondition(model.confirmation == nil && model.binding == selection && model.task == plan)
+
+        model.openProviders(.overview)
+        let status = try await model.compatibility(CompatibilityUpdates.statusRequest)
+        precondition(status == seed.compatibility && status["sequence"].isNull && status["automatic"] == false)
+        let update = DesktopRequest(path: "/api/compatibility/refresh", body: [:])
+        try await refuse(.declined) { try await model.compatibility(update) }
+        let after = try await model.compatibility(CompatibilityUpdates.statusRequest)
+        precondition(after == status)
+        model.openProviders(.usage)
+        try await refuse(.stale) { try await model.compatibility(CompatibilityUpdates.statusRequest) }
+
+        try await refuse(.stale) { try await client.applicationReads(.list) }
+        model.openOverview(.projects, revision: revision, project: plan["project_id"].text)
+        guard case .requests(let requests) = try await client.applicationReads(.list), requests.isEmpty else {
+            throw DesktopError.invalid
+        }
+        try await refuse(.probe) { try await client.applicationReads(.deny(request: "absent")) }
+
+        // Challenge the independent byte exchange even for controls absent from this executable.
+        let workflow: J = ["kind": "workflow", "command": [
+            "kind": "set_project_workflow_default", "project_id": plan["project_id"], "expected_version": 0,
+            "family": "trip", "operation_id": .string(UUID().uuidString)
+        ]]
+        for request in [DesktopRequest(path: "/api/command", body: approval), update,
+                        DesktopRequest(path: "/api/operation", body: workflow)] {
+            try request.validateMutation()
+            let bytes = try request.encoded(for: client.identity)
+            try await refuse(.declined) { try await client.exchange(bytes, request.commandTimeout) }
+        }
+        guard let session = baseline["active_sessions"].items.first else { throw DesktopError.invalid }
+        let history: J = ["kind": "history_export_text", "session_id": session["id"],
+                          "transcript_epoch": .string(session["transcript_epoch"].text)]
+        let task = seed.review, active = task["active_attempt"]
+        let patch: J = ["task_id": task["id"], "attempt_id": active["id"],
+                        "snapshot_id": active["accepted_snapshot_id"], "candidate_hash": active["candidate_hash"]]
+        var file = patch
+        file["project_id"] = task["project_id"]
+        file["index"] = 0
+        for (path, query) in [("/api/accepted-patch", patch), ("/api/accepted-files", file), ("/api/operation", history)] {
+            try await refuse(.missing) { try await client.read(path, body: query) }
+        }
+        let saved = try await journal.load(seed.identity.instanceKey, checkForms: true, finishTransitions: true)
+        let forms = try await journal.loadForms(seed.identity.instanceKey)
+        let state = try await client.read("/api/state")
+        precondition(saved == nil && forms.isEmpty && model.state == baseline && state == baseline)
+        print("Preview confirmation and export refusals passed")
+    }
+
+    @MainActor
+    private static func previewRecovery(_ seed: PreviewSnapshot, _ model: DesktopModel, _ workspace: BoundWorkspace,
+                                        _ observation: TargetObservation) async throws {
+        let generation = model.generation, task = seed.review
+        // Chat is already open with a conversation on the first pass.
+        for page in [DesktopPage.chat, .board] {
+            if model.page != page { model.navigate(page) }
+            let conversation = model.chatTarget
+            precondition(model.page == page && (page != .chat || conversation != nil))
+            precondition(!model.deferChatUntilRecovered())
+            model.pollInterrupted()
+            model.showChats(project: "")
+            precondition(model.page == page && model.awaitingServicePoll && model.deferChatUntilRecovered())
+            guard workspace.connect(model, force: true, observation: observation) else { throw DesktopError.stale }
+            // Choosing Chat again during the read must not start another.
+            precondition(model.page == page && model.refreshing && !model.awaitingServicePoll)
+            precondition(model.deferChatUntilRecovered())
+            for await refreshing in model.$refreshing.values where !refreshing { break }
+            precondition(model.page == .chat && model.chatTarget == conversation)
+            precondition(model.generation == generation && model.chatClient?.identity == seed.identity)
+        }
+        model.openOverview(.inbox, revision: model.binding.revision, project: task["project_id"].text, task: task.id)
+        precondition(model.page == .inbox && model.task == task)
+        model.refresh()
+        for await refreshing in model.$refreshing.values where !refreshing { break }
+        precondition(model.page == .inbox && model.task == task)
+    }
+
+    @MainActor
+    private static func previewChat(_ seed: PreviewSnapshot, _ model: DesktopModel, _ client: NativeClient) async throws {
+        let target = seed.initialChat, row = target.row(in: seed.state)
+        model.showChats(project: row["project_id"].text, target: target)
+        precondition(model.chatTarget == target && model.chatBlock() == nil)
+        let thread = row.planThread
+        let plan = try await client.readPlan(thread, lookup: ["kind": "review"])
+        let version = try await client.readPlan(thread, lookup: ["kind": "review", "version": 1])
+        precondition(plan == seed.savedPlan && version == plan && plan.planLinksMatch(model.state))
+        precondition(plan["project"]["eligible"].flag && plan["review"]["approval_id"].isNull && plan["receipt"].isNull)
+        try await refuse(.probe) { try await client.readPlan(thread, lookup: ["kind": "review", "version": 2]) }
+        guard let other = seed.state["chat"]["rows"].items.first(where: { $0.id != target.id && $0["state"] == "open" }) else {
+            throw DesktopError.invalid
+        }
+        try await refuse(.probe) { try await client.readPlan(other.planThread, lookup: ["kind": "review"]) }
+
+        let saved = plan["review"]["plan"], request = saved.planInputRequest()
+        let inputs = try await client.readPlan(thread, lookup: ["kind": "inputs", "request": request])
+        precondition(inputs["inputs"]["changes"].items.map { $0["change"] } == saved.planChanges)
+        precondition(inputs["inputs"]["reports"].items.map { $0["report"] } == saved.planReports)
+        var comparison = request
+        comparison["changes"] = []
+        comparison["reports"] = []
+        comparison["compare"] = plan["head"]
+        let compared = try await client.readPlan(thread, lookup: ["kind": "inputs", "request": comparison])
+        precondition(saved.matchesPlanComparison(compared["inputs"]))
+        comparison["compare"]["version"] = 2
+        try await refuse(.stale) { try await client.readPlan(thread, lookup: ["kind": "inputs", "request": comparison]) }
+
+        // The Chat report picker chooses its own task.
+        precondition(model.taskID != seed.review.id)
+        let reports = ReportScope(identity: seed.identity, projectID: seed.review["project_id"].text, taskID: seed.review.id)
+        let page = try await reports.page(model, source: nil, cursor: nil)
+        precondition(page.documents.map(\.superseded) == [false, true])
+        let elsewhere = ReportScope(identity: seed.identity, projectID: seed.implementation["project_id"].text,
+                                    taskID: seed.implementation.id)
+        try await refuse(.stale) { try await elsewhere.page(model, source: nil, cursor: nil) }
+
+        let review = model.chatWorkspace
+        await review.check(model)
+        precondition(review.reply(for: review.context(in: model))?.value["checkouts"].items.count == 2 && review.failure == nil)
+        var missing = J.chatReviewQuery(project: model.project, checkout: .null)
+        missing["checkout_id"] = .string(desktopDigest("missing checkout"))
+        try await refuse(.stale) { try await client.read(DesktopRequest.chatReviewPath, body: missing) }
+
+        var current = target
+        @MainActor func read(_ cursor: Int64) async throws -> (bytes: Data, next: Int64, pending: Bool) {
+            let body: J = ["chat_id": .string(current.id), "epoch": .string(current.epoch),
+                           "cursor": .int(cursor), "mode": "live"]
+            let page = try await client.read("/api/chat/read", body: body)
+            guard let bytes = page.chatChunk(for: body), let next = page["next"].number,
+                  next == cursor + Int64(bytes.count), !page["gap"].flag else { throw DesktopError.invalid }
+            return (bytes, next, page["turn_pending"].flag)
+        }
+        let initial = try await read(0)
+        precondition(initial.bytes == seed.chatOutput[target] && !initial.pending)
+        var binding = UUID().uuidString.lowercased()
+        func frame(_ kind: String, _ sequence: Int64) -> J {
+            var frame = current.request(kind)
+            frame["binding"] = .string(binding)
+            frame["sequence"] = .int(sequence)
+            return frame
+        }
+        @MainActor func connect(_ cursor: Int64) async throws {
+            binding = UUID().uuidString.lowercased()
+            var attach = frame("attach", 0)
+            attach["expected_output"] = .int(cursor)
+            attach["expected_attachment_revision"] = current.row(in: model.state)["attachment_revision"]
+            try await refuse(.stale) { try await client.chatTerminal(attach) }
+            // The key-window handoff itself stays in the signed walkthrough.
+            model.terminalOwner = binding
+            try await client.chatTerminal(attach)
+        }
+        func message(_ sequence: Int64, _ cursor: Int64, _ text: String = "Which pier?") -> J {
+            var body = frame("message", sequence)
+            body["expected_output"] = .int(cursor)
+            body["data"] = .string(Data(text.utf8).base64EncodedString())
+            return body
+        }
+        @MainActor func finish(_ start: Int64) async throws -> (String, Int64) {
+            var reply = Data(), cursor = start
+            for _ in 0..<128 {
+                let chunk = try await read(cursor)
+                precondition(chunk.next > cursor && chunk.bytes.count <= 64)
+                precondition(String(data: chunk.bytes, encoding: .utf8) != nil)
+                reply.append(chunk.bytes)
+                cursor = chunk.next
+                if !chunk.pending { break }
+            }
+            let end = try await read(cursor)
+            precondition(!end.pending && end.next == cursor && end.bytes.isEmpty)
+            return (String(decoding: reply, as: UTF8.self), cursor)
+        }
+
+        try await connect(initial.next)
+        let attached = try await client.read("/api/state")
+        precondition(target.row(in: attached)["attachment_revision"] == 1)
+        try await refuse(.stale) { try await client.readPlan(thread, lookup: ["kind": "review"]) }
+        // Neither a skipped sequence nor a stale cursor can be fixed by replaying on the same binding.
+        for (sequence, offset) in [(Int64(2), initial.next), (1, initial.next - 1)] {
+            try await refuse(.stale) { try await client.chatTerminal(message(sequence, offset)) }
+            try await refuse(.stale) { try await client.chatTerminal(message(1, initial.next)) }
+            model.terminalOwner = ""
+            model.refresh()
+            for await refreshing in model.$refreshing.values where !refreshing { break }
+            let latest = target.row(in: model.state)
+            precondition(latest["used_bytes"].number == initial.next)
+            try await connect(initial.next)
+        }
+        var resize = frame("resize", 1)
+        resize["columns"] = 46
+        resize["rows"] = 18
+        try await client.chatTerminal(resize)
+        let short = "\r\nTry “North Pier · 00:15”. Keep the date on its own line.\r\n❯ "
+        var cursor = initial.next
+        for (index, prefix) in [short, "\r\nA passenger", "\r\nHere is a draft", "\r\nA bell", short].enumerated() {
+            let send = message(Int64(index + 2), cursor)
+            try await client.chatTerminal(send)
+            try await refuse(.stale) { try await client.chatTerminal(send) }
+            let (reply, next) = try await finish(cursor)
+            precondition(prefix == short ? reply == short : reply.hasPrefix(prefix))
+            precondition(!reply.contains("Which pier?") && reply.hasSuffix("\r\n❯ "))
+            if index == 2 { precondition(reply.contains("val local =") && reply.contains("| Gate |")) }
+            cursor = next
+        }
+        try await refuse(.stale) { try await read(initial.next) }
+        model.terminalOwner = ""
+        try await client.chatTerminal(frame("detach", 7))
+        try await refuse(.stale) { try await client.chatTerminal(frame("detach", 8)) }
+
+        current = ChatTarget(other)
+        model.showChats(project: other["project_id"].text, target: current)
+        precondition(model.chatTarget == current)
+        let second = try await read(0)
+        precondition(second.bytes == seed.chatOutput[current] && !second.pending)
+        try await connect(second.next)
+        try await client.chatTerminal(message(1, second.next, "乗り場はどこ？"))
+        model.terminalOwner = ""
+        try await client.chatTerminal(frame("detach", 2))
+        model.showChats(project: row["project_id"].text, target: target)
+        try await refuse(.stale) { try await read(second.next) }
+        model.showChats(project: other["project_id"].text, target: current)
+        let (reply, _) = try await finish(second.next)
+        precondition(reply == short)
+        let final = try await client.read("/api/state")
+        precondition(target.row(in: final)["used_bytes"].number == cursor && model.chatBlock() == nil)
+        print("Preview saved plan and Chat playback passed")
+    }
+#else
     @MainActor
     private static func checkTripRoles() {
         let manager: J = ["provider": "codex", "model": "example", "effort": "high", "trip_profile_issue": .null]
@@ -357,14 +941,14 @@ struct MacFixtures {
             "launch": ["cwd": .string(root), "provider": "claude", "role": "plan_reviewer"],
             "process_identity": ["pid": 42, "process_group_id": 42, "native_start_marker": "fixture", "observed_started_at": "now"]
         ]
-        func permitted(_ changes: [String: J] = [:], requests: [J] = []) -> Bool {
+        @MainActor func permitted(_ changes: [String: J] = [:], requests: [J] = []) -> Bool {
             var row = session
             for (field, value) in changes { row[field] = value }
             let state: J = ["active_sessions": [row], "permission_requests": .array(requests)]
             let agent = AgentSession(session: row,
                                      task: ["id": "task", "project_id": "p", "version": 1, "active_attempt": ["id": "run"]],
                                      setup: .null, project: ["id": "p", "repository_path": .string(root)], currentSetup: false)
-            return agent.permitsWatchInput(in: state, identity: identity)
+            return agent.permitsWatchInput(in: state, identity: identity, store: .standard)
         }
         let request: J = ["session_id": session["id"], "task_id": "task", "attempt_id": "run",
                           "role_generation_id": session["role_generation_id"], "actionable": true]
@@ -529,16 +1113,16 @@ struct MacFixtures {
         precondition(command["withheld_notice_ack"] == privatePage["withheld_notice_id"])
         precondition(input.append("y", action: .typing, screen: display.output.screen))
         let held: J = ["ok": false, "result": ["written": 0], "error": "paused"]
-        precondition(TerminalSocket.holdsInput(held, for: command))
-        precondition(!TerminalSocket.holdsInput(held, for: ["kind": "attachment_transcript"]))
-        precondition(!TerminalSocket.holdsInput(held, for: ["kind": "attachment_send_input", "data_base64": ""]))
+        precondition(InputHeld.holdsInput(held, for: command))
+        precondition(!InputHeld.holdsInput(held, for: ["kind": "attachment_transcript"]))
+        precondition(!InputHeld.holdsInput(held, for: ["kind": "attachment_send_input", "data_base64": ""]))
         let malformed: [(String, J)] = [
             ("error", " "), ("result", .null), ("result", ["written": 1]), ("result", ["written": 0, "extra": false])
         ]
         for (field, value) in malformed {
             var refusal = held
             refusal[field] = value
-            precondition(!TerminalSocket.holdsInput(refusal, for: command), "Accepted malformed \(field)")
+            precondition(!InputHeld.holdsInput(refusal, for: command), "Accepted malformed \(field)")
         }
         display.inputHeld(&input)
         precondition(input.sending == 0 && input.queued == 0 && decide(.typing) == .deny)
@@ -856,4 +1440,5 @@ struct MacFixtures {
         }
         print("Queue fixture passed")
     }
+#endif
 }

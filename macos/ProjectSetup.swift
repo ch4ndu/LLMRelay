@@ -45,9 +45,9 @@ struct ProjectSetupDraft: Codable, Equatable {
         return "agentpane.setup." + desktopDigest(binding.joined(separator: "\0"))
     }
 
-    func save(_ key: String) {
+    @MainActor func save(_ key: String, in store: MacSettings) {
         guard let data = try? JSONEncoder().encode(self) else { return }
-        UserDefaults.standard.set(data, forKey: key)
+        store.set(data, forKey: key)
     }
 }
 
@@ -78,7 +78,7 @@ struct ProjectSetupWizard: View {
     private func restore() {
         guard !archived, !choosing else { return }
         single = setup.isNull
-        guard let data = UserDefaults.standard.data(forKey: draftKey),
+        guard let data = model.preferences.store.data(forKey: draftKey),
               let saved = try? JSONDecoder().decode(ProjectSetupDraft.self, from: data),
               !saved.single || saved.profile.isEmpty || agents.contains(where: { $0["current_revision"].id == saved.profile })
         else { return }
@@ -150,7 +150,7 @@ struct ProjectSetupWizard: View {
         }
         .onAppear(perform: restore)
         .onChange(of: archived) { if !$0 { restore() } }
-        .onChange(of: draft) { if !archived && choosing { $0.save(draftKey) } }
+        .onChange(of: draft) { if !archived && choosing { $0.save(draftKey, in: model.preferences.store) } }
     }
 
     @ViewBuilder private var page: some View {
@@ -198,7 +198,7 @@ struct ProjectSetupWizard: View {
                     if step == .assignment {
                         step = .tools
                     } else {
-                        UserDefaults.standard.removeObject(forKey: draftKey)
+                        model.preferences.store.removeObject(forKey: draftKey)
                         step = .workflow
                         restored = false
                     }
@@ -216,7 +216,7 @@ struct ProjectSetupWizard: View {
             case .assignment:
                 Button(paidTests ? "Review paid tests" : "Continue with local checks") {
                     guard !archived else { return }
-                    draft.save(draftKey)
+                    draft.save(draftKey, in: model.preferences.store)
                     model.beginProjectSetup(roles: single ? [:] : team, writer: single ? writer : nil,
                                             profile: single ? profile : "", paidTests: paidTests)
                 }.desktopAction(.primary).disabled(blocked || missing != nil)
@@ -257,7 +257,7 @@ struct ProjectSetupWizard: View {
             roles = TeamPreset.recommended.merging(defaults) { _, selected in selected }
         }
         step = .tools
-        draft.save(draftKey)
+        draft.save(draftKey, in: model.preferences.store)
     }
 
     private var connection: some View {

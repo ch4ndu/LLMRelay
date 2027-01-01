@@ -1,0 +1,195 @@
+{
+  "revision": "42",
+  "harbor": {
+    "id": "ba700000-0000-4000-8000-000000000001",
+    "display_name": "Harbor Departures",
+    "repository_path": "/Preview-Only/Harbor Departures",
+    "version": 4
+  },
+  "quay": {
+    "id": "ba700000-0000-4000-8000-000000000002",
+    "display_name": "Quay Signs",
+    "repository_path": "/Preview-Only/Quay Signs",
+    "version": 2
+  },
+  "roles": {
+    "manager":        { "provider": "codex",  "model": "gpt-6.3-astra",     "effort": "high" },
+    "explorer":       { "provider": "claude", "model": "claude-opus-5-5",   "effort": "high" },
+    "plan_reviewer":  { "provider": "agy",    "model": "gemini-4-neon-high", "effort": "high" },
+    "implementer":    { "provider": "codex",  "model": "gpt-6.3-astra",     "effort": "high" },
+    "code_reviewer":  { "provider": "claude", "model": "claude-opus-5-5",   "effort": "high" },
+    "final_verifier": { "provider": "agy",    "model": "gemini-4-neon-high", "effort": "high" }
+  },
+  "review": {
+    "id": "HBR-15",
+    "version": 12,
+    "attempt_id": "sailing-day-1",
+    "title": "Keep the 00:15 sailing on the previous service day",
+    "description": "A traveler changing time zones saw the same ferry on two different days. Group sailings by the departure port’s clock. The new service day starts at 03:00.",
+    "acceptance_criteria": [
+      "Keep 00:15 and 02:59 on the previous service day in port time.",
+      "Start the new service day at exactly 03:00 in port time.",
+      "Changing the traveler’s time zone must leave the sailing on the same service day."
+    ],
+    "plan": "Convert the sailing instant to port time before grouping. Cover both sides of the 03:00 cutoff and repeat with the traveler in a different time zone.",
+    "check": "Service day boundaries",
+    "first": {
+      "id": "cutoff-1",
+      "document_id": "da700000-0000-4000-8000-000000000001",
+      "subject": "Use the departure port’s time zone",
+      "finding": "The old lookup used the traveler’s time zone. Port time fixes 00:15 and 02:59, but the inclusive comparison still puts 03:00 on yesterday’s list."
+    },
+    "second": {
+      "id": "cutoff-2",
+      "document_id": "da700000-0000-4000-8000-000000000002",
+      "subject": "Start the next service day at 03:00",
+      "finding": "The second review found a strict cutoff in ServiceDay.kt. The new boundary case covers 03:00 and preserves the overnight sailings. See reviews/service-day.md."
+    },
+    "verification": "Both traveler time zones give the same service day. At the port, 02:59 stays with yesterday and 03:00 starts today.",
+    "handoff": "Review the second round. The first check failed at 03:00. The repair changed the comparison from inclusive to strict and added a regression case. See reviews/service-day.md."
+  },
+  "service_day_note": "Overnight departures · Use the port clock for the service day. Before 03:00, show the previous service day and keep the actual boarding date on the ticket.",
+  "plan": {
+    "id": "HBR-16",
+    "version": 5,
+    "attempt_id": "boarding-note-1",
+    "title": "Explain overnight boarding on the ticket",
+    "description": "Make the boarding date clear when a ticket lists the previous service day.",
+    "acceptance_criteria": ["Show the local boarding date beside the departure time."],
+    "plan": "Keep the service day in the heading. Add the port-local calendar date beside the boarding time. Compare a midnight crossing with a noon sailing.",
+    "check": "Boarding date labels",
+    "feedback": "The two examples distinguish boarding dates from service days without changing the timetable."
+  },
+  "implementation": {
+    "id": "QUAY-7",
+    "version": 6,
+    "attempt_id": "gate-labels-1",
+    "title": "Keep long pier names readable on narrow signs",
+    "description": "Wrap the destination onto a second line while keeping the gate number visible.",
+    "acceptance_criteria": ["Keep the gate number visible at the narrowest sign width."],
+    "plan": "Reserve space for the gate number before wrapping the pier name. Inspect a long name at the smallest width."
+  },
+  "waiting": {
+    "id": "QUAY-8",
+    "version": 3,
+    "title": "Add bilingual pier names",
+    "description": "Use the new two-line layout for translated destinations.",
+    "acceptance_criteria": ["Display both names without clipping the gate number."],
+    "blocker": "Waiting for the narrow sign layout before adding a second language."
+  },
+  "cancelled": {
+    "id": "HBR-14",
+    "version": 2,
+    "title": "Retire the duplicate midnight reminder",
+    "description": "Cancelled after the ticket team folded this reminder into the boarding date work.",
+    "acceptance_criteria": []
+  },
+  "draft": {
+    "id": "HBR-17",
+    "version": 2,
+    "title": "Print the last overnight ferry on the gate card",
+    "description": "Gate staff keep a paper card for the night shift. Add the last ferry before 03:00 so they can answer without opening the timetable.",
+    "acceptance_criteria": [
+      "Show the last ferry that leaves before 03:00 in port time.",
+      "Leave the line blank when no overnight ferry runs."
+    ],
+    "roles": {
+      "manager":        { "provider": "claude", "model": "claude-opus-5-5", "effort": "high" },
+      "explorer":       { "provider": "codex",  "model": "gpt-6.3-astra",   "effort": "high" },
+      "plan_reviewer":  { "provider": "claude", "model": "claude-opus-5-5", "effort": "high" },
+      "implementer":    { "provider": "claude", "model": "claude-opus-5-5", "effort": "medium" },
+      "code_reviewer":  { "provider": "codex",  "model": "gpt-6.3-astra",   "effort": "high" },
+      "final_verifier": { "provider": "claude", "model": "claude-opus-5-5", "effort": "high" }
+    }
+  },
+  "default_draft": {
+    "id": "HBR-18",
+    "version": 1,
+    "title": "Shorten the storm delay notice",
+    "description": "The current notice wraps to four lines on a phone. Keep the new departure time in the first line.",
+    "acceptance_criteria": ["Fit the notice on two lines without losing the new departure time."]
+  },
+  "idea": {
+    "id": "1da70000-0000-4000-8000-000000000001",
+    "title": "Offer a quiet boarding call after midnight",
+    "description": "Cabin passengers asked for a softer announcement on overnight sailings.",
+    "acceptance_criteria": ["Overnight boarding calls use the quieter recording."]
+  },
+  "chats": {
+    "sailing": {
+      "id": "ca700000-0000-4000-8000-000000000001",
+      "epoch": "ec700000-0000-4000-8000-000000000001",
+      "title": "Explain the overnight sailing",
+      "output": "Which sailing should we explain to a traveler crossing midnight?\r\n❯ "
+    },
+    "signs": {
+      "id": "ca700000-0000-4000-8000-000000000002",
+      "epoch": "ec700000-0000-4000-8000-000000000002",
+      "title": "Short labels for the pier display",
+      "output": "Give me a pier name and a character limit. I can suggest shorter labels.\r\n❯ "
+    },
+    "recording": {
+      "id": "ca700000-0000-4000-8000-000000000003",
+      "epoch": "ec700000-0000-4000-8000-000000000003",
+      "title": "Earlier boarding announcement",
+      "output": "Boarding opens at 23:45 on Friday. The ferry leaves at 00:15 on Saturday. Both times are local to the port.\r\n"
+    }
+  },
+  "saved_plan": {
+    "save_id": "5a700000-0000-4000-8000-000000000001",
+    "inputs": {
+      "constraints": ["Fit the note on one side of a small card."],
+      "decisions": ["Name both the evening of boarding and the date of departure."],
+      "open_questions": ["Should the note mention the 02:59 ferry too?"],
+      "change": {
+        "path": "desk/overnight-ferry.md",
+        "before": "# Overnight ferry\n\nBoard before midnight.\n",
+        "after": "# Overnight ferry\n\nBoard on Friday from 23:45.\nThe ferry leaves on Saturday at 00:15.\n",
+        "diff": "--- a/desk/overnight-ferry.md\n+++ b/desk/overnight-ferry.md\n@@ -1,3 +1,4 @@\n # Overnight ferry\n \n-Board before midnight.\n+Board on Friday from 23:45.\n+The ferry leaves on Saturday at 00:15.\n"
+      }
+    },
+    "plan": {
+      "expected_head": null,
+      "project_version": 4,
+      "repository_digest": "a09e6b9f3afef858e8d257aa94b3b06de7cd474c46b6229b16270e410a71052d",
+      "requests": [
+        {
+          "id": "be700000-0000-4000-8000-000000000001",
+          "text": "Help ticket desk staff explain when to board the 00:15 Saturday ferry."
+        },
+        {
+          "id": "be700000-0000-4000-8000-000000000002",
+          "text": "Later, read the same note aloud at the gate."
+        }
+      ],
+      "items": [
+        {
+          "id": "ce700000-0000-4000-8000-000000000001",
+          "request_ids": [
+            "be700000-0000-4000-8000-000000000001"
+          ],
+          "title": "Write a ticket desk note for the 00:15 ferry",
+          "rationale": "One short note can answer this question at every ticket desk.",
+          "scope": "Explain that boarding opens on Friday at 23:45 and the ferry leaves on Saturday at 00:15. Use the port’s local time.",
+          "exclusions": "Leave the timetable, ticket layout and service day rule unchanged.",
+          "finish_line": "A traveler can tell which evening to arrive and which date to expect on the ticket.",
+          "selected": true,
+          "prerequisite_id": null
+        },
+        {
+          "id": "ce700000-0000-4000-8000-000000000002",
+          "request_ids": [
+            "be700000-0000-4000-8000-000000000002"
+          ],
+          "title": "Record the overnight note for the gate",
+          "rationale": "The recording can wait until the desk note has been tried.",
+          "scope": "Read the finished desk note as a short gate announcement.",
+          "exclusions": "Leave the current boarding calls unchanged.",
+          "finish_line": "Gate staff can play the note before the 00:15 ferry.",
+          "selected": false,
+          "prerequisite_id": null
+        }
+      ]
+    }
+  }
+}

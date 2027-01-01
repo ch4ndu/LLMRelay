@@ -86,6 +86,7 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
     }
 
     var awaitingReply: Bool { turnPending == true || model?.chatReplyCursors[target] != nil }
+    var connecting: Bool { !binding.isEmpty && !attached }
     var hasComposer: Bool { attached && observedAttachment && textVerified }
     private var replyDisplayed: Bool { ready && turnPending == false && !awaitingReply }
     var editorEnabled: Bool { hasComposer && replyDisplayed && !sendingMessage }
@@ -327,7 +328,6 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
         sequence = 0
         model.chatKeyboard = self
         model.terminalOwner = key
-        notice = "Checking this terminal…"
         sending = Task {
             do {
                 let fresh = try await client.read("/api/state")
