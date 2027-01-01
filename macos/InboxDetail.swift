@@ -162,17 +162,25 @@ private struct TaskPage: View {
                            task["lifecycle"] == "done" ? .success : .neutral)
     }
 
-    // Resolves the owner the same way as the Queue row, so both pages name the same next step.
-    @ViewBuilder private var nextStep: some View {
-        let entries = model.queueEntries
-        if let row = entries.first(where: { $0.taskID == ticket.id }) {
-            let owner = row.ownerRow(QueueEntry.nextRequests(entries, in: model.state, identity: model.identity))
-            TimelineView(.explicit([Date.distantPast] + [owner.deadline].compactMap { $0 })) { _ in
-                let step = owner.step(at: Date())
-                Text(verbatim: "Next · " + step.owner.rawValue + " · " + step.next).fontWeight(.medium)
-                    .fixedSize(horizontal: false, vertical: true)
+    private var nextStep: some View {
+        let entries = model.queueEntries.filter { $0.taskID == ticket.id }
+        let deadlines = entries.compactMap(\.deadline).sorted()
+        return TimelineView(.explicit([Date.distantPast] + deadlines)) { _ in
+            if let label = nextStepLabel(entries, at: Date()) {
+                Text(verbatim: label).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    // This page is already the open task, so that prompt gives way to the recorded reason or to nothing.
+    private func nextStepLabel(_ entries: [QueueEntry], at now: Date) -> String? {
+        guard let row = QueueEntry.nextRow(for: ticket, in: entries, state: model.state, identity: model.identity, at: now)
+        else { return nil }
+        let step = row.step(at: now)
+        let opensTask = step.next == QueueEntry.openTask
+        if opensTask && step.owner == .unknown { return nil }
+        let action = opensTask ? step.reason : step.next
+        return ["Next", step.owner.rawValue, action].compactMap { $0 }.joined(separator: " · ")
     }
 
     private var tabs: some View {
@@ -289,9 +297,19 @@ private struct TaskPage: View {
         }
     }
 
+    // A suggested title is the request's first line, shortened with an ellipsis when that line is long.
+    private var descriptionStartsWithTitle: Bool {
+        let title = task["title"].text
+        let opening = title.hasSuffix("…") ? String(title.dropLast()) : title
+        return task["description"].text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(opening)
+    }
+
     private var request: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
             Label("Your request", systemImage: "text.alignleft").font(studio.heading(.headline))
+            if studio.reading != nil, !task["description"].text.isEmpty, !descriptionStartsWithTitle {
+                Text(verbatim: task["title"].text).fontWeight(.semibold).fixedSize(horizontal: false, vertical: true)
+            }
             Text(verbatim: task["description"].text.isEmpty ? task["title"].text : task["description"].text)
             let criteria = task.additionalTaskCriteria
             if context.single && task["acceptance_criteria"] == [] {

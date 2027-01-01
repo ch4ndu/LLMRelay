@@ -210,7 +210,7 @@ project History '659s/expanded.toggle()/if !["report", "review"].contains(key["k
 2020,2021d
 2066,2083d'
 project InboxDetail '92,94d
-415s/openedReport = report//'
+433s/openedReport = report//'
 project LiveTeam '386d
 424s/open(report)//
 431,434d

@@ -1283,10 +1283,11 @@ struct MacFixtures {
         precondition(updated.first?.id == "live:live" && updated.filter(filters.matches).allSatisfy { $0.changeDate == newest.timestampDate })
         filters.search = "z-original"
         precondition(updated.filter(filters.matches).map(\.focus) == [.request("permission_request:z-original", original)])
+        func requestState(_ rows: [QueueEntry], _ actions: [J]) -> J {
+            ["incarnation": "one", "attention": .array(rows.filter(\.isRequest).map(\.item)), "task_actions": .array(actions)]
+        }
         func nextRequests(_ rows: [QueueEntry], _ actions: [J]) -> [String: QueueEntry] {
-            let state: J = ["incarnation": "one", "attention": .array(rows.filter(\.isRequest).map(\.item)),
-                            "task_actions": .array(actions)]
-            return QueueEntry.nextRequests(rows, in: state, identity: identity)
+            QueueEntry.nextRequests(rows, in: requestState(rows, actions), identity: identity)
         }
         let permission: J = ["task_id": "live", "item_id": "permission_request:z-original",
                              "item_ids": ["permission_request:z-original", "permission_request:a-later"],
@@ -1374,7 +1375,13 @@ struct MacFixtures {
             precondition(sibling.ownerRow(resolved).focus == .request(notice.id, target) && grid.id == "live:live")
             precondition(sibling.progress?.owner == .service && sibling.ownerRow(resolved).step(at: deadline).owner == .you)
             precondition(sibling.step(at: deadline).next == "Resolve issue" && selected.step(at: deadline).next == "Review request")
+            let shown = QueueEntry.nextRow(for: current, in: [grid] + rows, state: requestState(rows, [primary]),
+                                           identity: identity, at: deadline)
+            precondition(shown?.focus == selected.focus)
         }
+        let unmatched = [grid, explorer(version: 0), sibling]
+        let needed = QueueEntry.nextRow(for: current, in: unmatched, state: requestState(unmatched, []), identity: identity, at: deadline)
+        precondition(needed?.focus == sibling.focus && needed?.step(at: deadline).owner == .you)
         var conflict = primary, wrongID = primary, repeated = primary, malformed = primary, missingID = primary
         conflict["action"] = notice["action"]
         wrongID["item_id"] = notice["id"]
