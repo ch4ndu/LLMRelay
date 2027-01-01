@@ -223,7 +223,7 @@ struct DesktopShell: View {
     var body: some View {
         // The window owns its minimum size. Wrapped page content must not raise its fitting height.
         GeometryReader { bounds in
-            StudioWorkspace(model: model, workspace: workspace, send: send)
+            StudioWorkspace(model: model, workspace: workspace, send: send, width: bounds.size.width)
                 .frame(width: bounds.size.width, height: bounds.size.height, alignment: .topLeading)
         }.studioRoot().sessionPreferences(model.preferences)
     }
@@ -239,8 +239,10 @@ private struct StudioWorkspace: View {
     @ObservedObject var model: DesktopModel
     @ObservedObject var workspace: WorkspaceModel
     let send: (WorkspaceAction) -> Void
+    let width: CGFloat
     @Environment(\.studio) private var studio
     @State private var sidebar = false
+    @State private var railHidden = false
     @State private var showProjects = false
     @State private var recoverySheet = false
     @State private var afterDismissal: (WorkspaceAction, ServiceStatus)?
@@ -253,10 +255,17 @@ private struct StudioWorkspace: View {
     private var offline: Bool { model.readOnly || model.state.isNull || workspace.observed != .running }
     private var visiblePage: DesktopPage { offline ? offlinePage ?? model.page : model.page }
 
+    // Pages keep the window's minimum content width beside the rail.
+    private var railFits: Bool {
+        studio.reading != nil && !sidebar && model.workspaceSetup == nil && width - FocusDestinations.railWidth(studio) >= 968
+    }
+
     var body: some View {
+        let showsRail = railFits && !railHidden
         VStack(spacing: 0) {
             FocusNavigation(model: model, workspace: workspace, offline: offline, targetReview: $targetReview, showSettings: showSettings,
-                            refresh: { send(.refresh) }, sidebar: $sidebar)
+                            refresh: { send(.refresh) }, sidebar: $sidebar, showsTabs: !showsRail,
+                            railHidden: railFits ? $railHidden : nil)
                 .disabled(model.workspaceSetup != nil && !offline)
             Divider()
             if !offline && model.canStopTargetReview {
@@ -272,6 +281,11 @@ private struct StudioWorkspace: View {
                     navigation.frame(width: 208)
                     Divider()
                 }
+                if showsRail {
+                    FocusDestinations(model: model, workspace: workspace, offline: offline, layout: .rail)
+                        .frame(width: FocusDestinations.railWidth(studio))
+                    Divider()
+                }
                 pageContent
             }
             .onChange(of: model.preparationRoute) { route in
@@ -285,7 +299,7 @@ private struct StudioWorkspace: View {
         .environment(\.openTargetReview, { targetReview = model.preparationRoute })
         .background(InitialDialogFocus().frame(width: 0, height: 0))
         .disabled(workspace.shutdown != nil)
-        .onAppear { applyAppearance() }
+        .onAppear { model.preferences.applyMode() }
         .onChange(of: offline) { disconnected in
             guard !disconnected else { return }
             offlinePage = nil
@@ -301,7 +315,8 @@ private struct StudioWorkspace: View {
             offlinePage = nil
             offlineSettings = nil
         }
-        .onChange(of: appearance) { _ in applyAppearance() }
+        .onChange(of: appearance) { _ in model.preferences.applyMode() }
+        .onChange(of: studio.reading) { _ in model.preferences.applyMode() }
         .sheet(item: Binding(get: { model.confirmation }, set: { if $0 == nil { model.cancelConfirmation() } })) { review in
             if review.endsTask {
                 EndConfirmation(model: model, review: review).desktopDialog()
@@ -518,14 +533,6 @@ private struct StudioWorkspace: View {
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(studio.colors.canvas)
-    }
-
-    private func applyAppearance() {
-        switch appearance {
-        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
-        case "light": NSApp.appearance = NSAppearance(named: .aqua)
-        default: NSApp.appearance = nil
-        }
     }
 
     private var navigation: some View {
@@ -787,7 +794,7 @@ private struct StudioWorkspace: View {
                             Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
                         }
                     }
-                    Text(verbatim: pageTitle).fontWeight(.semibold).accessibilityAddTraits(.isHeader)
+                    Text(verbatim: pageTitle).font(studio.heading(studio.body.weight(.semibold))).accessibilityAddTraits(.isHeader)
                     if inTask && !model.taskID.isEmpty {
                         Button {
                             model.preferences.copy(model.taskID)
@@ -805,7 +812,7 @@ private struct StudioWorkspace: View {
                         model.openOverview(.projects, revision: model.state["revision"].text, project: project.id)
                     } label: {
                         Image(systemName: "slider.horizontal.3").frame(width: studio.row, height: studio.row).contentShape(Rectangle())
-                    }.buttonStyle(.plain).desktopIcon("Project settings")
+                    }.buttonStyle(.plain).desktopIcon("Project settings").disabled(!model.terminalOwner.isEmpty)
                 }
                 if model.page == .ledger {
                     Button("Project and task notes") {
@@ -869,6 +876,27 @@ private struct StudioWorkspace: View {
         }
     }
 
+    private var selectedAgentCheck: J? {
+        let task = model.task
+        guard !task.isNull, !model.project.isNull, task["project_id"].text == model.project.id, !task["archived"].flag,
+              model.state.agentCheckTaskIDs.contains(task.id) else { return nil }
+        return task
+    }
+
+    private func viewAgentCheck(_ check: J) -> some View {
+        let origin = model.binding
+        return Button("View agent check") {
+            guard model.binding == origin, selectedAgentCheck == check else {
+                model.showError(DesktopError.stale.localizedDescription)
+                return
+            }
+            model.openOverview(.decisions, revision: origin.revision, project: origin.project, task: origin.task)
+        }.desktopAction(.primary)
+            .disabled(model.busy || model.readOnly || model.confirmation != nil || !model.terminalOwner.isEmpty ||
+                      ChangesWindow.editing != nil || workspace.busy || workspace.folderReview != nil ||
+                      workspace.pendingDeletionReview != nil)
+    }
+
     @ViewBuilder private var destination: some View {
         switch model.page {
         case .inbox where model.queueFocus != nil:
@@ -877,7 +905,12 @@ private struct StudioWorkspace: View {
         case .inbox:
             if model.selectedTask == nil {
                 VStack {
-                    Text("This task is no longer on the board.")
+                    if let check = selectedAgentCheck {
+                        Text("This is an agent check for project setup. Agent checks don’t appear on the board.")
+                        viewAgentCheck(check)
+                    } else {
+                        Text("This task is no longer on the board.")
+                    }
                     Button("All projects") { model.filterWorkspace("") }
                     Button("View history") { model.navigate(.history) }
                 }

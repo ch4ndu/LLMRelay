@@ -190,8 +190,25 @@ private struct FocusAppearance: View {
         Binding(get: { StudioDensity(preference: spacing) }, set: { spacing = $0.rawValue })
     }
 
+    private var reading: Binding<StudioReading?> {
+        Binding(get: { preferences.reading }, set: { preferences.select(reading: $0) })
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
+            Text("Reading").font(studio.heading(.headline))
+            Picker("Reading", selection: reading) {
+                Text("Ordinary").tag(nil as StudioReading?)
+                Text("Folio, 13 pt").tag(Optional(StudioReading.folio13))
+                Text("Folio, 15 pt").tag(Optional(StudioReading.folio15))
+            }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Reading")
+            Text("Folio uses a black canvas, Apricot accents, serif headings and a wide Queue list. Density still sets the spacing. Choose Ordinary to return to your saved Mode, theme and text size.")
+                .font(studio.secondary).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
+            if preferences.reading != nil {
+                Label("Folio sets the colors and stays dark. You can still change Mode and Theme below. Your theme sets the Dock icon now. Its colors and your Mode apply when you choose Ordinary.", systemImage: "info.circle")
+                    .font(studio.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
             HStack {
                 Text("Mode").font(.headline)
                 Spacer()

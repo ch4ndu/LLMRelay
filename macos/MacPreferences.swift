@@ -5,13 +5,38 @@ final class MacPreferences: ObservableObject {
     let store: MacSettings
     private let copyText: @MainActor (_ text: String, _ confirmation: String) -> String?
     @Published private(set) var appearance: StudioAppearance
-    // Never saved, so every new session starts with the ordinary appearance.
-    @Published var reading: StudioReading?
+    // Nil is the ordinary appearance, including for a missing or unknown saved value.
+    @Published private(set) var reading: StudioReading?
+    private static let readingKey = "workspaceReading"
 
     init(store: MacSettings, copyText: @escaping @MainActor (_ text: String, _ confirmation: String) -> String?) {
         self.store = store
         self.copyText = copyText
         appearance = store.studioAppearance
+        reading = Self.savedReading(in: store)
+    }
+
+    private static func savedReading(in store: MacSettings) -> StudioReading? {
+        store.string(forKey: readingKey).flatMap(StudioReading.init(rawValue:))
+    }
+
+    func select(reading: StudioReading?) {
+        if let reading { store.set(reading.rawValue, forKey: Self.readingKey) }
+        else { store.removeObject(forKey: Self.readingKey) }
+        reload()
+    }
+
+    func reload() {
+        appearance = store.studioAppearance
+        reading = Self.savedReading(in: store)
+    }
+
+    // Window chrome and sheets follow the app appearance, not the SwiftUI color scheme.
+    func applyMode() {
+        let scheme = ColorScheme(mode: store.string(forKey: "workspaceAppearance"), reading: reading)
+        let name: NSAppearance.Name? = scheme.map { $0 == .dark ? .darkAqua : .aqua }
+        guard NSApp.appearance?.name != name else { return }
+        NSApp.appearance = name.flatMap { NSAppearance(named: $0) }
     }
 
     func select(brand: StudioBrand) { save(brand.rawValue, key: "workspaceBrand") }

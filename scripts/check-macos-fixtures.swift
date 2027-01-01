@@ -102,19 +102,24 @@ struct MacFixtures {
         let trials: [(reading: StudioReading, sizes: [CGFloat])] = [
             (.folio13, [13, 12, 22, 12.5, 19]), (.folio15, [15, 13, 26, 14, 23])
         ]
+        @MainActor func reopened() -> MacPreferences { MacPreferences(store: settings) { _, _ in nil } }
         precondition(preferences.reading == nil)
+        settings.set("unknown", forKey: "workspaceReading")
+        precondition(reopened().reading == nil)
         for density in StudioDensity.allCases {
             for dark in [false, true] {
                 let ordinary = style(density, dark: dark)
                 precondition(textSizes(ordinary) == ordinarySizes[density])
                 precondition(ordinary.colors.canvas == savedAppearance.colors(dark: dark).canvas)
                 for trial in trials {
-                    preferences.reading = trial.reading
+                    preferences.select(reading: trial.reading)
+                    precondition(reopened().reading == trial.reading)
                     let folio = style(density, dark: dark)
                     precondition(textSizes(folio) == trial.sizes && spacing(folio) == spacing(ordinary))
                     precondition(folio.colors.canvas == StudioColors.folio.canvas && folio.colors.canvas != ordinary.colors.canvas)
                 }
-                preferences.reading = nil
+                preferences.select(reading: nil)
+                precondition(settings["workspaceReading"] == nil && reopened().reading == nil)
                 let restored = style(density, dark: dark)
                 precondition(textSizes(restored) == textSizes(ordinary) && restored.colors.canvas == ordinary.colors.canvas)
             }
@@ -132,6 +137,8 @@ struct MacFixtures {
         precondition(!workspace.connect(model, force: true, observation: observation) && !model.refreshing)
         journal.invalidate()
         settings.invalidate()
+        preferences.select(reading: .folio15)
+        precondition(preferences.reading == nil && settings["workspaceReading"] == nil)
         precondition(model.identity == nil && !workspace.isCurrent(for: model))
         precondition(settings.string(forKey: "workspacePalette") == nil)
         try await refuse(.cancelled) { try await client.read("/api/state") }

@@ -31,6 +31,8 @@ struct WorkspaceSplit<Sidebar: View, Detail: View>: View {
     @Binding var savedWidth: Double?
     @Binding var hidden: Bool
     let controlsDisabled: Bool
+    // Gives the same mounted sidebar the whole width when there is no detail to show.
+    var sidebarOnly = false
     @ViewBuilder let sidebar: () -> Sidebar
     @ViewBuilder let detail: () -> Detail
 
@@ -41,20 +43,23 @@ struct WorkspaceSplit<Sidebar: View, Detail: View>: View {
             let size = WorkspaceSidebarWidth(available: geometry.size.width, divider: studio.row,
                                              minimumDetail: minimumDetail, fraction: fraction,
                                              bounds: bounds, saved: savedWidth)
-            let width = size.adjusted(by: translation)
+            let width = sidebarOnly ? geometry.size.width : size.adjusted(by: translation)
+            let collapsed = hidden && !sidebarOnly
             HStack(spacing: 0) {
                 // Keep the scroll view mounted at its real width while the sidebar is hidden.
                 sidebar()
                     .frame(width: width)
-                    .frame(width: hidden ? 0 : width, alignment: .leading)
-                    .clipped().opacity(hidden ? 0 : 1)
-                    .disabled(hidden || controlsDisabled).accessibilityHidden(hidden)
-                    .allowsHitTesting(!hidden)
-                divider(size)
-                    .frame(width: studio.row)
-                    .disabled(controlsDisabled)
-                detail()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .frame(width: collapsed ? 0 : width, alignment: .leading)
+                    .clipped().opacity(collapsed ? 0 : 1)
+                    .disabled(collapsed || controlsDisabled).accessibilityHidden(collapsed)
+                    .allowsHitTesting(!collapsed)
+                if !sidebarOnly {
+                    divider(size)
+                        .frame(width: studio.row)
+                        .disabled(controlsDisabled)
+                    detail()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
             }
         }
     }

@@ -32,6 +32,11 @@ The decision highlight tells me where I need to act. Terminal output and
 diff colors keep their meaning across themes. Color alone cannot carry a
 decision or warning.
 
+I can choose Folio Dark with 13 or 15 pt text independently of density.
+Folio opens Queue as a full list with Running first. I can open an item,
+watch a live task and return to the full list. A direct link still opens
+its item. Choosing Ordinary restores my saved colors and text sizing.
+
 On Android and iPhone I can change the accent before pairing or offline.
 Each phone follows its own light or dark mode. If the icon cannot change
 yet, I can see which colors apply and finish editing before I try again.

@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import CryptoKit
 import Foundation
 
@@ -57,7 +56,6 @@ final class PreviewSession: NSObject, NSMenuItemValidation {
     private let journal: PreviewJournal
     private let effects: PreviewEffects
     private var readingItems: [(item: NSMenuItem, reading: StudioReading?)] = []
-    private var appearanceObservation: AnyCancellable?
 
     init(build: PreviewBuild) throws {
         let snapshot = try PreviewSnapshot(routes: build.routes, origin: Date(), incarnation: UUID())
@@ -103,23 +101,9 @@ final class PreviewSession: NSObject, NSMenuItemValidation {
     @objc private func chooseReading(_ sender: NSMenuItem) {
         guard application?.canReset(self) == true,
               let choice = readingItems.first(where: { $0.item === sender }) else { return }
-        show(choice.reading)
-    }
-
-    private func show(_ reading: StudioReading?) {
-        effects.preferences.reading = reading
-        applyAppearance()
-        // Changing Mode in Settings replaces the app appearance, so window chrome needs it restored.
-        appearanceObservation = reading == nil ? nil : NSApp.publisher(for: \.effectiveAppearance)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.applyAppearance() }
-    }
-
-    private func applyAppearance() {
-        let mode = effects.preferences.reading == nil ? settings.string(forKey: "workspaceAppearance") : "dark"
-        let name: NSAppearance.Name? = mode == "dark" ? .darkAqua : mode == "light" ? .aqua : nil
-        guard NSApp.appearance?.name != name else { return }
-        NSApp.appearance = name.flatMap { NSAppearance(named: $0) }
+        effects.preferences.select(reading: choice.reading)
+        // The workspace window may be closed while Changes stays open.
+        effects.preferences.applyMode()
     }
 
     func retire() {
@@ -129,7 +113,8 @@ final class PreviewSession: NSObject, NSMenuItemValidation {
         effects.retire()
         journal.invalidate()
         settings.invalidate()
-        if effects.preferences.reading != nil { show(nil) }
+        effects.preferences.reload()
+        effects.preferences.applyMode()
         Task { [effects] in await effects.invalidate() }
     }
 }

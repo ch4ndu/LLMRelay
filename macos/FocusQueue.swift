@@ -534,11 +534,13 @@ struct FocusQueue: View {
             $0.focus == model.queueFocus && $0.taskID == model.taskID && $0.projectID == model.projectID
         }
         let origin = model.binding
+        let overview = studio.reading != nil && selected == nil && !visible.isEmpty
         WorkspaceSplit(name: "Queue sidebar", fraction: studio.metrics.queueSidebarFraction,
                        bounds: studio.metrics.queueSidebarBounds, minimumDetail: 480,
-                       savedWidth: savedWidth, hidden: $sidebarHidden, controlsDisabled: !model.terminalOwner.isEmpty) {
+                       savedWidth: savedWidth, hidden: $sidebarHidden, controlsDisabled: !model.terminalOwner.isEmpty,
+                       sidebarOnly: overview) {
             QueueSidebar(model: model, rows: visible, nextRequests: nextRequests, total: entries.count,
-                         selected: selected, hidden: $sidebarHidden, origin: origin)
+                         selected: selected, overview: overview, hidden: $sidebarHidden, origin: origin)
         } detail: {
             if let selected {
                 QueueDetail(model: model, row: selected, revision: origin.revision)
@@ -666,6 +668,12 @@ private struct QueueDetail: View {
         let label = [owner, agent].filter { !$0.isEmpty }.joined(separator: " · ")
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
+                if studio.reading != nil {
+                    Button { model.clearQueueSelection() } label: {
+                        Label("Full queue", systemImage: "chevron.left")
+                    }.desktopAction(.navigation).fixedSize().disabled(!model.terminalOwner.isEmpty)
+                        .help("Close this item and show the full-width Queue list")
+                }
                 Text(verbatim: label.isEmpty ? "Argus Prime" : label).foregroundColor(studio.muted)
                     .lineLimit(model.queueWatchTaskID == nil ? nil : 2)
                 Spacer()
@@ -687,14 +695,16 @@ private struct QueueDetail: View {
             if let ticket = row.ticket {
                 TargetReviewEntry(model: model, task: ticket.task)
                 if model.queueWatchTaskID == nil {
-                    if let number = row.requestNumber { Text("Request \(number)").fontWeight(.medium) }
-                    if let date = row.requestDate { Text(verbatim: "Requested " + date.formatted()) }
-                    if let deadline = row.deadline {
-                        PermissionDeadline(deadline: deadline) { now in
-                            Text(verbatim: (deadline <= now ? "Expired · " : "Permission deadline · ") + deadline.formatted())
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let number = row.requestNumber { Text("Request \(number)").fontWeight(.medium) }
+                        if let date = row.requestDate { Text(verbatim: "Requested " + date.formatted()) }
+                        if let deadline = row.deadline {
+                            PermissionDeadline(deadline: deadline) { now in
+                                Text(verbatim: (deadline <= now ? "Expired · " : "Permission deadline · ") + deadline.formatted())
+                            }
                         }
-                    }
-                    TaskOwner(context: DecisionContext(model, page: .inbox), row: row)
+                        TaskOwner(context: DecisionContext(model, page: .inbox), row: row)
+                    }.folioPanel()
                 }
             }
             if case .live = row.focus, let ticket = row.ticket {

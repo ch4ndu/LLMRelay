@@ -2,6 +2,18 @@ import SwiftUI
 
 private enum FocusTab: String, CaseIterable {
     case queue = "Queue", tasks = "Tasks", sessions = "Sessions", chat = "Chat", memory = "Memory"
+
+    var symbol: String {
+        switch self {
+        case .queue: return "tray"
+        case .tasks: return DesktopPage.tickets.symbol
+        case .sessions: return DesktopPage.sessions.symbol
+        case .chat: return DesktopPage.chat.symbol
+        case .memory: return DesktopPage.ledger.symbol
+        }
+    }
+
+    var railLabel: String { self == .sessions ? "Sessions and Watch" : rawValue }
 }
 
 enum TaskListSection: String {
@@ -38,18 +50,12 @@ struct QueueFindRequest {
 }
 
 @MainActor
-struct FocusNavigation: View {
-    @Environment(\.studio) private var studio
-    @ObservedObject var model: DesktopModel
-    @ObservedObject var workspace: WorkspaceModel
+private struct FocusRoutes {
+    let model: DesktopModel
+    let workspace: WorkspaceModel
     let offline: Bool
-    @Binding var targetReview: DesktopBinding?
-    let showSettings: () -> Void
-    let refresh: () -> Void
-    @Binding var sidebar: Bool
-    @State private var width: CGFloat = 0
 
-    private var current: FocusTab? {
+    var current: FocusTab? {
         guard !offline else { return nil }
         switch model.page {
         case .inbox where model.queueFocus != nil: return .queue
@@ -61,6 +67,145 @@ struct FocusNavigation: View {
         }
     }
 
+    var blocked: Bool {
+        workspace.busy || workspace.folderReview != nil || workspace.pendingDeletionReview != nil ||
+            model.busy || model.editingIdeaID != nil || model.confirmation != nil || !model.terminalOwner.isEmpty || ChangesWindow.editing != nil
+    }
+
+    func open(_ tab: FocusTab) {
+        guard !blocked, !offline else { return }
+        let project = model.visibleProjectID
+        switch tab {
+        case .queue:
+            if model.queueFocus == nil { model.openQueue(project: project) }
+        case .tasks: model.filterWorkspace(project)
+        case .sessions: openSessions(project)
+        case .chat:
+            if model.page != .chat { model.showChats(project: project) }
+        case .memory: model.openOverview(.ledger, revision: model.state["revision"].text, project: project)
+        }
+    }
+
+    func openSessions(_ project: String, needsInput: Bool = false) {
+        let revision = model.state["revision"].text
+        if model.page == .sessions, model.projectID == project, model.taskID.isEmpty, model.sessionID.isEmpty,
+           model.target.isNull, !model.canDiscardEdits() { return }
+        model.openOverview(.sessions, revision: revision, project: project)
+        guard model.page == .sessions, model.projectID == project, model.taskID.isEmpty, model.sessionID.isEmpty,
+              model.target.isNull, model.state["revision"].text == revision, !blocked else { return }
+        model.sessionTab = needsInput ? 2 : 1
+    }
+}
+
+@MainActor
+struct FocusDestinations: View {
+    enum Layout { case tabs, rail }
+
+    @Environment(\.studio) private var studio
+    @ObservedObject var model: DesktopModel
+    @ObservedObject var workspace: WorkspaceModel
+    let offline: Bool
+    let layout: Layout
+
+    static func railWidth(_ studio: StudioStyle) -> CGFloat { min(260, 188 * studio.textScale) }
+
+    private var routes: FocusRoutes { FocusRoutes(model: model, workspace: workspace, offline: offline) }
+    private var available: [FocusTab] { FocusTab.allCases.filter { $0 != .chat || model.state["chat"].showsChat } }
+
+    var body: some View {
+        Group {
+            switch layout {
+            case .tabs: tabs
+            case .rail: rail
+            }
+        }.disabled(offline || routes.blocked)
+    }
+
+    private var tabs: some View {
+        HStack(spacing: 2) {
+            ForEach(available, id: \.self) { tab in
+                let selected = tab == routes.current
+                destination(tab) {
+                    Text(tab.rawValue).font(studio.body.weight(selected ? .semibold : .regular))
+                        .foregroundColor(selected && studio.reading != nil ? studio.colors.accent : studio.colors.text)
+                        .frame(minWidth: 64, minHeight: studio.row).padding(.horizontal, studio.rowGap)
+                        .background(selected ? studio.colors.paper : Color.clear, in: RoundedRectangle(cornerRadius: studio.radius))
+                }
+            }
+        }
+        .padding(3).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
+    }
+
+    private var rail: some View {
+        let project = model.state.row("projects", model.visibleProjectID)
+        let scope = project.isNull ? "All projects" : project["display_name"].text
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: scope).font(studio.heading(.headline)).foregroundColor(studio.colors.text)
+                    .lineLimit(2).truncationMode(.middle).help(scope)
+                    .padding(.horizontal, studio.gap).padding(.top, studio.inset)
+                section("Work", [.queue, .tasks, .sessions])
+                section("Context", [.chat, .memory])
+            }
+            .padding(.horizontal, studio.gap).padding(.bottom, studio.inset)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(studio.colors.paper)
+    }
+
+    @ViewBuilder private func section(_ title: String, _ tabs: [FocusTab]) -> some View {
+        Text(title).font(studio.secondary).foregroundColor(studio.muted).accessibilityAddTraits(.isHeader)
+            .padding(.horizontal, studio.gap).padding(.top, studio.inset).padding(.bottom, studio.rowGap)
+        ForEach(tabs.filter(available.contains), id: \.self) { tab in
+            let selected = tab == routes.current
+            destination(tab) {
+                HStack(spacing: studio.gap) {
+                    Image(systemName: tab.symbol).frame(width: 18).accessibilityHidden(true)
+                    Text(tab.railLabel).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .font(studio.body.weight(selected ? .semibold : .regular)).multilineTextAlignment(.leading)
+                .foregroundColor(selected ? studio.colors.accent : studio.muted)
+                .padding(.horizontal, studio.gap).frame(maxWidth: .infinity, minHeight: studio.row, alignment: .leading)
+                .background(selected ? studio.colors.soft : Color.clear, in: RoundedRectangle(cornerRadius: studio.radius))
+            }
+        }
+    }
+
+    private func destination<Content: View>(_ tab: FocusTab, @ViewBuilder label: () -> Content) -> some View {
+        let origin = model.binding
+        let project = model.visibleProjectID
+        return Button {
+            guard model.binding == origin, project == model.visibleProjectID else {
+                model.showError(DesktopError.stale.localizedDescription)
+                return
+            }
+            routes.open(tab)
+        } label: {
+            label().contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(tab == routes.current ? .isSelected : [])
+            .accessibilityHint(Text(tab == .sessions ? "Watch live agents or open Needs you to answer requests." : ""))
+    }
+}
+
+@MainActor
+struct FocusNavigation: View {
+    @Environment(\.studio) private var studio
+    @ObservedObject var model: DesktopModel
+    @ObservedObject var workspace: WorkspaceModel
+    let offline: Bool
+    @Binding var targetReview: DesktopBinding?
+    let showSettings: () -> Void
+    let refresh: () -> Void
+    @Binding var sidebar: Bool
+    let showsTabs: Bool
+    // Nil when the window has no room for the rail.
+    let railHidden: Binding<Bool>?
+    @State private var width: CGFloat = 0
+
+    private var routes: FocusRoutes { FocusRoutes(model: model, workspace: workspace, offline: offline) }
+    private var navigationBlocked: Bool { routes.blocked }
+
     private var newTaskBlock: String? {
         if offline { return "Connect to the service first." }
         if workspace.busy || workspace.folderReview != nil || workspace.pendingDeletionReview != nil {
@@ -70,11 +215,11 @@ struct FocusNavigation: View {
     }
 
     var body: some View {
-        let twoRows = width < 530 + 34 * studio.bodySize
+        let twoRows = showsTabs && width < 530 + 34 * studio.bodySize
         VStack(spacing: studio.rowGap) {
             HStack(spacing: studio.gap) {
                 workspaceActions
-                if !twoRows { tabs }
+                if showsTabs && !twoRows { tabs }
                 projectActions
             }
             if twoRows { tabs }
@@ -87,8 +232,19 @@ struct FocusNavigation: View {
         })
     }
 
+    private var tabs: some View {
+        FocusDestinations(model: model, workspace: workspace, offline: offline, layout: .tabs)
+    }
+
     private var workspaceActions: some View {
         HStack(spacing: studio.gap) {
+            if let railHidden {
+                Button { railHidden.wrappedValue.toggle() } label: {
+                    Image(systemName: "sidebar.left").frame(minWidth: studio.row, minHeight: studio.row).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .desktopIcon(railHidden.wrappedValue ? "Show navigation rail" : "Show navigation as tabs")
+                    .disabled(navigationBlocked)
+            }
             HStack(spacing: studio.rowGap) {
                 StudioArtwork(artwork: .scope, size: min(24, studio.row))
                 Text("Argus Prime").font(.title3.bold()).lineLimit(1)
@@ -109,30 +265,6 @@ struct FocusNavigation: View {
                 ProgressView().controlSize(.small).accessibilityLabel(model.busy ? "Working" : "Refreshing")
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var tabs: some View {
-        let origin = model.binding
-        let project = model.visibleProjectID
-        return HStack(spacing: 2) {
-            ForEach(FocusTab.allCases.filter { $0 != .chat || model.state["chat"].showsChat }, id: \.self) { tab in
-                Button {
-                    guard model.binding == origin, project == model.visibleProjectID else {
-                        model.showError(DesktopError.stale.localizedDescription)
-                        return
-                    }
-                    open(tab)
-                } label: {
-                    Text(tab.rawValue).font(studio.body.weight(tab == current ? .semibold : .regular))
-                        .frame(minWidth: 64, minHeight: studio.row).padding(.horizontal, studio.rowGap)
-                        .background(tab == current ? studio.colors.paper : Color.clear, in: RoundedRectangle(cornerRadius: studio.radius))
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityAddTraits(tab == current ? .isSelected : [])
-                    .accessibilityHint(Text(tab == .sessions ? "Watch live agents or open Needs you to answer requests." : ""))
-            }
-        }
-        .padding(3).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
-        .disabled(offline || navigationBlocked)
     }
 
     private var projectActions: some View {
@@ -209,7 +341,7 @@ struct FocusNavigation: View {
         .accessibilityLabel("Project").accessibilityValue(Text(verbatim: name)).help(name)
         .background {
             // Keep the window's Find command available when the Queue sidebar is hidden.
-            if current == .queue {
+            if routes.current == .queue {
                 DesktopFindField(priority: -1) { findInQueue(origin, scope: scope) }
                     .disabled(findBlocked)
             }
@@ -232,11 +364,6 @@ struct FocusNavigation: View {
                                            window: ObjectIdentifier(window), targetReview: $targetReview, workspace: workspace)
     }
 
-    private var navigationBlocked: Bool {
-        workspace.busy || workspace.folderReview != nil || workspace.pendingDeletionReview != nil ||
-            model.busy || model.editingIdeaID != nil || model.confirmation != nil || !model.terminalOwner.isEmpty || ChangesWindow.editing != nil
-    }
-
     private func changeScope(_ project: String) {
         guard !navigationBlocked, !offline else { return }
         let revision = model.state["revision"].text
@@ -245,34 +372,10 @@ struct FocusNavigation: View {
         case .chat: model.showChats(project: project)
         case .board: model.filterWorkspace(project, section: model.ticketFilters.taskList)
         case .sessions:
-            openSessions(project, needsInput: model.sessionTab == 2 || model.target["kind"] == "permission_request")
+            routes.openSessions(project, needsInput: model.sessionTab == 2 || model.target["kind"] == "permission_request")
         case .ledger, .history, .automation, .decisions, .projects:
             model.openOverview(model.page, revision: revision, project: project)
         default: model.filterWorkspace(project)
-        }
-    }
-
-    private func openSessions(_ project: String, needsInput: Bool = false) {
-        let revision = model.state["revision"].text
-        if model.page == .sessions, model.projectID == project, model.taskID.isEmpty, model.sessionID.isEmpty,
-           model.target.isNull, !model.canDiscardEdits() { return }
-        model.openOverview(.sessions, revision: revision, project: project)
-        guard model.page == .sessions, model.projectID == project, model.taskID.isEmpty, model.sessionID.isEmpty,
-              model.target.isNull, model.state["revision"].text == revision, !navigationBlocked else { return }
-        model.sessionTab = needsInput ? 2 : 1
-    }
-
-    private func open(_ tab: FocusTab) {
-        guard !navigationBlocked, !offline else { return }
-        let project = model.visibleProjectID
-        switch tab {
-        case .queue:
-            if model.queueFocus == nil { model.openQueue(project: project) }
-        case .tasks: model.filterWorkspace(project)
-        case .sessions: openSessions(project)
-        case .chat:
-            if model.page != .chat { model.showChats(project: project) }
-        case .memory: model.openOverview(.ledger, revision: model.state["revision"].text, project: project)
         }
     }
 }

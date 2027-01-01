@@ -419,6 +419,11 @@ private struct NewChat: View {
         if !usesProject { return "General folder managed by Argus Prime" }
         return project.isNull ? "Selected project unavailable" : project["repository_path"].text
     }
+    private var place: String {
+        if !path.isEmpty { return "Folder you chose" }
+        if !usesProject { return "General folder" }
+        return project.isNull ? "Selected project unavailable" : project["display_name"].text
+    }
     private var name: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var issue: String? {
         if let reason = model.chatBlock() { return reason }
@@ -435,26 +440,35 @@ private struct NewChat: View {
     }
 
     var body: some View {
+        let folio = studio.reading != nil
         ScrollView {
             VStack(alignment: .leading, spacing: studio.gap) {
-                Text("New chat").font(studio.title).accessibilityAddTraits(.isHeader)
-                Picker("Model and effort", selection: $selection) {
-                    ForEach(chat.chatProfiles, id: \.chatModelLabel) { option in
-                        Text(verbatim: option.chatModelLabel).tag(option.chatModelLabel)
+                VStack(spacing: studio.rowGap) {
+                    Text("New chat").font(studio.title).accessibilityAddTraits(.isHeader)
+                    if folio {
+                        Text(verbatim: place).foregroundColor(studio.muted).multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                }.accessibilityLabel("Chat model and effort")
-                Text("This choice applies to the new conversation. To change it later, open a new chat.")
-                    .font(studio.secondary).foregroundColor(studio.muted)
-                TextField("Chat title", text: $title).textFieldStyle(.roundedBorder)
-                Text("Starting folder").font(.headline)
-                HStack {
-                    if !model.project.isNull {
-                        Button(model.project["display_name"].text) { choose("", general: false) }
+                }.frame(maxWidth: .infinity, alignment: folio ? .center : .leading).padding(.vertical, folio ? studio.inset : 0)
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    Picker("Model and effort", selection: $selection) {
+                        ForEach(chat.chatProfiles, id: \.chatModelLabel) { option in
+                            Text(verbatim: option.chatModelLabel).tag(option.chatModelLabel)
+                        }
+                    }.accessibilityLabel("Chat model and effort")
+                    Text("This choice applies to the new conversation. To change it later, open a new chat.")
+                        .font(studio.secondary).foregroundColor(studio.muted)
+                    TextField("Chat title", text: $title).textFieldStyle(.roundedBorder)
+                    Text("Starting folder").font(studio.heading(.headline))
+                    HStack {
+                        if !model.project.isNull {
+                            Button(model.project["display_name"].text) { choose("", general: false) }
+                        }
+                        Button("Choose folder…") { chooseFolder() }
+                        Button("General folder") { choose("", general: true) }
                     }
-                    Button("Choose folder…") { chooseFolder() }
-                    Button("General folder") { choose("", general: true) }
-                }
-                Text(verbatim: location).textSelection(.enabled)
+                    Text(verbatim: location).textSelection(.enabled)
+                }.folioPanel()
                 Text("Claude Code uses its normal Mac sign-in. If needed, sign in through the Claude CLI. Opening sends no message. Each Send may use paid credits or quota.")
                 Text("This conversation has no tools, shell, hooks or slash commands. Argus Prime supplies no task or folder instructions. Include any instructions you want Claude to follow in your message.")
                 Toggle("Open a text-only chat with Claude", isOn: $textOnly)
@@ -470,7 +484,8 @@ private struct NewChat: View {
                     Button("Refresh") { model.refresh() }
                     Button("AI tools") { model.openSettings(.tools) }
                 }
-            }.padding(4).frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(4).frame(maxWidth: folio ? 680 * studio.textScale : .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: folio ? .center : .leading)
         }.onChange(of: title) { _ in track() }.onChange(of: path) { _ in track() }
             .onChange(of: selection) { _ in allowLimited = false; textOnly = false }
             .onChange(of: project.chatProjectReview) { _ in allowLimited = false }
