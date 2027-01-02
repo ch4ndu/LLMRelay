@@ -311,6 +311,24 @@ choices, the mode (System, Light or Dark) and the density on this Mac.
 If artwork is unavailable, replace the app with a verified copy. Keep
 your existing data folder.
 
+In **Settings → Appearance → Reading**, choose **Folio, 13 pt** or
+**Folio, 15 pt** for a black background and Apricot accents. Choose
+**Ordinary** to use your saved mode, theme colors and density-based text
+size again. Density controls spacing in all three choices. Your theme
+still sets the Dock icon while Folio is on.
+
+With Folio, opening **Queue** shows the full list, with **Running** above
+**Needs you**. Select an item to see its details beside the list. Drag the
+divider to resize the list for this density. Choose **Full queue** to return
+to the list. A link to a particular request still takes you to that request.
+On wide windows, choose **Sessions and Watch** in the sidebar. Use
+**Show navigation as tabs** to move those destinations to the top.
+Narrow windows show the tabs automatically.
+
+Project setup checks appear in **Queue** and **Decisions**. If **Open task**
+shows the setup explanation, choose **View agent check** to see the request
+in **Decisions**. Opening it leaves the decision to you.
+
 Use **Queue** to find decisions and watch work in progress. Open a running task to see its live sessions. Click in a pane to scroll. Select **Take keyboard** to type in one eligible terminal. **Finish typing** (⌘.) releases the keyboard and keeps the session running. See [Manager and Watch](TASKDECK_MANAGER.md) and [Project memory and delivery](TASKDECK_LEDGER_DELIVERY.md).
 
 The section menu in **Tasks** includes **Sessions and permissions** and **History**. Select a session to see its details or choose **Read recorded output**. Elapsed times can include idle time. The service keeps a bounded list of sessions. For older activity use **History**. Clear session filters with **All sessions** before checking **Needs you**. On supported sessions, **Queue guidance** delivers instructions at a safe pause. Instructions never grant permission.

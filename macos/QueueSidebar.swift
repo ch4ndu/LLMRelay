@@ -55,6 +55,7 @@ struct QueueSidebar: View {
     let nextRequests: [String: QueueEntry]
     let total: Int
     let selected: QueueEntry?
+    let overview: Bool
     @Binding var hidden: Bool
     let origin: DesktopBinding
     @Environment(\.studio) private var studio
@@ -87,7 +88,8 @@ struct QueueSidebar: View {
             if model.queueFind != nil { hidden = false }
             guard model.selectInitialRequest else { return }
             model.selectInitialRequest = false
-            guard origin == model.binding, origin.queue == .list, origin.task.isEmpty, model.message.isEmpty,
+            // Folio opens on the full list. Consuming the request here stops a later style change from selecting it.
+            guard studio.reading == nil, origin == model.binding, origin.queue == .list, origin.task.isEmpty, model.message.isEmpty,
                   model.terminalOwner.isEmpty, let first = rows.first(where: { $0.group == .needsYou }) else { return }
             select(first)
         }
@@ -95,6 +97,12 @@ struct QueueSidebar: View {
 
     private var tools: some View {
         VStack(alignment: .leading, spacing: studio.rowGap) {
+            if studio.reading != nil {
+                HStack(alignment: .firstTextBaseline, spacing: studio.gap) {
+                    Text("Queue").font(studio.title).accessibilityAddTraits(.isHeader)
+                    if overview { Text(verbatim: scope).foregroundColor(studio.muted).lineLimit(2) }
+                }
+            }
             Text(verbatim: "Find in " + scope).font(studio.secondary).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: studio.gap) {
                 TextField("Find projects, tasks or IDs", text: $model.ticketFilters.queue.search)
@@ -127,7 +135,7 @@ struct QueueSidebar: View {
                     Image(systemName: filters == QueueFilters() ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
                         .font(studio.body.weight(.semibold))
                 }.menuStyle(.borderlessButton).fixedSize().desktopIcon("Filter queue")
-            }
+            }.frame(maxWidth: overview ? 440 * studio.textScale : .infinity, alignment: .leading)
             HStack(spacing: studio.gap) {
                 Text("\(rows.count) of \(total)").monospacedDigit().foregroundColor(studio.muted)
                     .accessibilityLabel("Showing \(rows.count) of \(total) queue items")
@@ -146,14 +154,14 @@ struct QueueSidebar: View {
         let revealed = selected.flatMap { hidden || collapsed.contains($0.group) ? nil : selection }
         return ScrollViewReader { reader in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: studio.rowGap) {
+                LazyVStack(alignment: .leading, spacing: overview ? 0 : studio.rowGap) {
                     ForEach(QueueGroup.allCases, id: \.self) { group in
                         let items = groups[group] ?? []
                         header(group, count: items.count)
                         if !collapsed.contains(group) {
                             ForEach(items) { row in
                                 QueueRow(row: row, owner: row.ownerRow(nextRequests), selected: row.focus == selected?.focus,
-                                         now: now) { select(row) }
+                                         wide: overview, now: now) { select(row) }
                                     .id(row.id)
                             }
                         }
@@ -161,7 +169,7 @@ struct QueueSidebar: View {
                     if rows.isEmpty {
                         Text("No items in this view.").foregroundColor(studio.muted).padding(.top, studio.gap)
                     }
-                }.padding(.horizontal, studio.rowGap).padding(.bottom, studio.inset)
+                }.padding(.horizontal, overview ? studio.inset : studio.rowGap).padding(.bottom, studio.inset)
             }
             .onAppear {
                 if let selected, selected.focus == model.queueFocus {
@@ -188,11 +196,11 @@ struct QueueSidebar: View {
         } label: {
             HStack(spacing: studio.rowGap) {
                 Image(systemName: closed ? "chevron.right" : "chevron.down").font(studio.secondary)
-                Text(group.rawValue).font(studio.body.weight(.semibold))
+                Text(group.rawValue).font(studio.heading(studio.body.weight(.semibold)))
                 Spacer(minLength: 0)
                 Text("\(count)").font(studio.secondary.monospacedDigit())
             }
-            .foregroundColor(studio.muted).padding(.horizontal, studio.gap)
+            .foregroundColor(studio.reading == nil ? studio.muted : studio.colors.text).padding(.horizontal, studio.gap)
             .frame(minHeight: studio.row).contentShape(Rectangle())
         }
         .buttonStyle(.plain).accessibilityAddTraits(.isHeader)
@@ -216,6 +224,7 @@ private struct QueueRow: View {
     let row: QueueEntry
     let owner: QueueEntry
     let selected: Bool
+    let wide: Bool
     let now: Date
     let select: () -> Void
     @Environment(\.studio) private var studio
@@ -225,6 +234,10 @@ private struct QueueRow: View {
     private var advisory: String? { row.ticket?.targetNotice.targetAdvisory }
     private var expired: Bool { row.deadline.map { $0 <= now } == true }
     private var decision: Bool { row.group == .needsYou && !expired }
+    private var live: Bool {
+        if case .live = row.focus { return true }
+        return false
+    }
     private var expanded: Bool { selected || focused || studio.textScale > 1 }
 
     private var status: String {
@@ -300,7 +313,7 @@ private struct QueueRow: View {
 
     var body: some View {
         let step = owner.step(at: now)
-        let next = "Next · " + step.owner.rawValue + " · " + step.next
+        let next = "Next · " + step.owner.displayName + " · " + step.next
         let extra = row.group == .waiting && !status.contains(row.summary) && row.summary != step.reason ? row.summary : nil
         let reason = step.reason.flatMap { status.contains($0) || extra?.contains($0) == true ? nil : $0 }
         let change = row.progress?.lastStep
@@ -309,39 +322,57 @@ private struct QueueRow: View {
             .compactMap { $0 }.filter { !$0.isEmpty }
         let shape = RoundedRectangle(cornerRadius: studio.radius, style: .continuous)
         return Button(action: select) {
-            HStack(alignment: .firstTextBaseline, spacing: studio.rowGap) {
+            HStack(alignment: .firstTextBaseline, spacing: wide ? studio.gap : studio.rowGap) {
                 Image(systemName: symbol).font(studio.secondary).foregroundColor(markerColor)
                 VStack(alignment: .leading, spacing: studio.rowGap / 2) {
                     Text(verbatim: row.title).font(studio.body.weight(.semibold))
                         .lineLimit(expanded ? nil : studio.density == .dense ? 2 : 3)
                     Text(verbatim: status).fontWeight(.medium)
                     if let change { Text(verbatim: change) }
-                    Text(verbatim: next).fontWeight(.medium)
+                    if !wide { Text(verbatim: next).fontWeight(.medium) }
                     if let reason { Text(verbatim: reason) }
                     if let extra { Text(verbatim: extra) }
                     if let advisory {
                         Text(verbatim: advisory).foregroundColor(studio.colors.warning)
                     }
                     Text(verbatim: metadata).foregroundColor(studio.muted)
-                    if !timing.isEmpty {
+                    if !wide && !timing.isEmpty {
                         Text(verbatim: timing).monospacedDigit()
                             .foregroundColor(expired ? studio.colors.warning : studio.muted)
                     }
                 }.font(studio.secondary).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: wide ? .infinity : nil, alignment: .leading)
+                if wide {
+                    VStack(alignment: .trailing, spacing: studio.rowGap / 2) {
+                        if live {
+                            Label("Watch", systemImage: "terminal").font(studio.body.weight(.semibold))
+                                .foregroundColor(studio.colors.accent)
+                        }
+                        Text(verbatim: next).fontWeight(.medium)
+                        if !timing.isEmpty {
+                            Text(verbatim: timing).font(studio.secondary.monospaced())
+                                .foregroundColor(expired ? studio.colors.warning : studio.muted)
+                        }
+                    }.font(studio.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 360 * studio.textScale, alignment: .trailing)
+                }
             }
             .multilineTextAlignment(.leading)
-            .padding(.horizontal, studio.gap).padding(.vertical, studio.rowGap)
+            .padding(.horizontal, studio.gap).padding(.vertical, wide ? studio.gap : studio.rowGap)
             .frame(maxWidth: .infinity, minHeight: studio.metrics.taskRowHeight, alignment: .leading)
             .background(background)
             .overlay(alignment: .leading) { if selected { studio.colors.selection.frame(width: 2) } }
             .clipShape(shape)
+            .overlay(alignment: .bottom) { if wide { studio.border.frame(height: 1) } }
             .overlay(shape.stroke(focused ? Color(nsColor: .keyboardFocusIndicatorColor) : .clear, lineWidth: 2))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).focused($focused).onHover { hovered = $0 }
         .accessibilityLabel(Text(verbatim: lines.joined(separator: ", ")))
+        // Clear the trait on reused rows. Keyboard focus is not selection.
+        .accessibilityRemoveTraits(selected ? [] : .isSelected)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityHint("Show details in Queue")
+        .accessibilityHint(live ? "Watch live sessions in Queue" : "Show details in Queue")
         .help(Text(verbatim: lines.joined(separator: "\n")))
     }
 }

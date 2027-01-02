@@ -55,16 +55,16 @@ private struct TaskPage: View {
         GeometryReader { geometry in
             let inset = geometry.size.width < 760 ? studio.gap : studio.inset
             VStack(spacing: 0) {
-                summary.padding(.horizontal, inset).padding(.top, studio.inset)
-                tabs.padding(.horizontal, inset).padding(.top, studio.gap)
+                summary(pageHeight: geometry.size.height).padding(.horizontal, inset).padding(.top, studio.reading == nil ? studio.inset : studio.gap)
+                tabs.padding(.horizontal, inset).padding(.top, studio.reading == nil ? studio.gap : studio.rowGap)
                 if tab == .context {
-                    ScrollView { ProjectLedgerView(model: model, taskID: ticket.id).padding(inset) }
+                    ScrollView { contextPage(inset: inset) }
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: studio.gap) {
+                            if studio.reading != nil { folioDetails }
                             switch tab {
-                            case .overview:
-                                overview(wide: geometry.size.width >= 825)
+                            case .overview: overview(wide: geometry.size.width >= 825)
                             case .changes:
                                 LocalReviewCommits(model: model, task: task)
                                 savedFiles(compact: false).taskPanel()
@@ -83,7 +83,7 @@ private struct TaskPage: View {
                     (tab != .overview || !context.beforeStart || context.terminal || context.queuedWriterTest) {
                     Divider()
                     InboxReviewBar(context: context)
-                        .padding(.horizontal, inset).padding(.vertical, studio.gap)
+                        .padding(.horizontal, inset).padding(.vertical, studio.reading == nil ? studio.gap : studio.rowGap)
                         .background(studio.colors.paper)
                 }
             }
@@ -108,24 +108,18 @@ private struct TaskPage: View {
         }
     }
 
-    private var summary: some View {
-        HStack(alignment: .center, spacing: studio.gap) {
+    private func summary(pageHeight: CGFloat) -> some View {
+        // A wrapped title and the pinned decision bar would otherwise leave no room for the tab in a short window.
+        let short = studio.reading != nil && pageHeight < 560 * studio.textScale
+        return HStack(alignment: .center, spacing: studio.gap) {
             VStack(alignment: .leading, spacing: studio.rowGap) {
                 Text(verbatim: task["title"].text).font(studio.title).textSelection(.enabled)
-                    .lineLimit(3).help(task["title"].text)
+                    .lineLimit(short ? 1 : 3).help(task["title"].text)
                     .frame(maxWidth: .infinity, alignment: .leading).accessibilityAddTraits(.isHeader)
-                HStack(spacing: studio.gap) {
-                    if task["archived"].flag { Label("Archived", systemImage: "archivebox") }
-                    Label(ticket.teamLabel, systemImage: context.single ? "terminal" : "person.2")
-                    Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
-                        .help(context.workspace)
-                }.lineLimit(2).font(studio.secondary).foregroundColor(studio.muted)
+                if studio.reading == nil { metadata }
                 TargetReviewEntry(model: model, task: task)
             }
-            let progression = attempt["progression"]
-            StudioBadge(progression.exceptionAccepted ? (progression.acceptanceLabel ?? ticket.status) : ticket.status, ticket.lane == .attention || progression.exceptionAccepted ? .pending :
-                        task["lifecycle"] == "done" ? .success : .neutral)
-                .frame(maxWidth: 210, alignment: .trailing)
+            if studio.reading == nil { statusBadge.frame(maxWidth: 210, alignment: .trailing) }
             if ticket.liveCount > 0 {
                 Button { open(.sessions) } label: {
                     Label("Watch", systemImage: "rectangle.split.2x1")
@@ -133,6 +127,60 @@ private struct TaskPage: View {
                     .help("Watch the \(ticket.liveCount) live sessions on this task.")
             }
         }
+    }
+
+    private var metadata: some View {
+        HStack(spacing: studio.gap) {
+            if task["archived"].flag { Label("Archived", systemImage: "archivebox") }
+            Label(ticket.teamLabel, systemImage: context.single ? "terminal" : "person.2")
+            Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
+                .help(context.workspace)
+        }.lineLimit(2).font(studio.secondary).foregroundColor(studio.muted)
+    }
+
+    // Scrolls with each tab, because a fixed panel leaves no room for the tab at the minimum window size.
+    private var folioDetails: some View {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            metadata
+            HStack(spacing: studio.gap) {
+                statusBadge
+                nextStep
+            }.folioPanel()
+        }
+    }
+
+    private func contextPage(inset: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if studio.reading != nil { folioDetails.padding([.horizontal, .top], inset) }
+            ProjectLedgerView(model: model, taskID: ticket.id).padding(inset)
+        }
+    }
+
+    private var statusBadge: some View {
+        let progression = attempt["progression"]
+        return StudioBadge(progression.exceptionAccepted ? (progression.acceptanceLabel ?? ticket.status) : ticket.status, ticket.lane == .attention || progression.exceptionAccepted ? .pending :
+                           task["lifecycle"] == "done" ? .success : .neutral)
+    }
+
+    private var nextStep: some View {
+        let entries = model.queueEntries.filter { $0.taskID == ticket.id }
+        let deadlines = entries.compactMap(\.deadline).sorted()
+        return TimelineView(.explicit([Date.distantPast] + deadlines)) { _ in
+            if let label = nextStepLabel(entries, at: Date()) {
+                Text(verbatim: label).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // This page is already the open task, so that prompt gives way to the recorded reason or to nothing.
+    private func nextStepLabel(_ entries: [QueueEntry], at now: Date) -> String? {
+        guard let row = QueueEntry.nextRow(for: ticket, in: entries, state: model.state, identity: model.identity, at: now)
+        else { return nil }
+        let step = row.step(at: now)
+        let opensTask = step.next == QueueEntry.openTask
+        if opensTask && step.owner == .unknown { return nil }
+        let action = opensTask ? step.reason : step.next
+        return ["Next", step.owner.displayName, action].compactMap { $0 }.joined(separator: " · ")
     }
 
     private var tabs: some View {
@@ -203,22 +251,22 @@ private struct TaskPage: View {
                     }
                 }
                 if context.boundResult {
-                    Label("Agent’s result", systemImage: "doc.text").font(.title3.bold())
+                    Label("Agent’s result", systemImage: "doc.text").font(studio.heading(.title3.bold()))
                     Text(verbatim: context.run["result"]["summary"].text).textSelection(.enabled)
                     context.resultLinks
                     StudioDisclosure("View report and checks") { AgentResultSummary(result: context.run["result"]) }
                 } else if let input = currentInput {
-                    Text("Current request").font(.headline)
+                    Text("Current request").font(studio.heading(.headline))
                     Text(verbatim: input["summary"].text).textSelection(.enabled)
                     context.recordLinks(input)
                 } else if let manager = reportRecords.last(where: {
                     $0["role"] == "manager" && $0["superseded_by_native_turn"].isNull && !$0["summary"].text.isEmpty
                 }) {
-                    Text("Latest Manager report").font(.headline)
+                    Text("Latest Manager report").font(studio.heading(.headline))
                     Text(verbatim: manager["summary"].text).textSelection(.enabled)
                     context.recordLinks(manager)
                 } else if !context.beforeStart || context.terminal {
-                    Text(context.terminal ? "Outcome" : "What’s happening").font(.title3.bold())
+                    Text(context.terminal ? "Outcome" : "What’s happening").font(studio.heading(.title3.bold()))
                     if context.sessionRequests.isEmpty && context.waitingSessions.isEmpty && attention.isEmpty &&
                         task["progress"]["waiting_reason"].text.isEmpty {
                         Text(verbatim: ticket.status)
@@ -229,7 +277,7 @@ private struct TaskPage: View {
                 } else {
                     taskAccess
                     if context.beforeStart && !context.terminal {
-                        Label("Task queue", systemImage: "list.number").font(.headline)
+                        Label("Task queue", systemImage: "list.number").font(studio.heading(.headline))
                         queueState
                     } else if context.main && !context.terminal && !context.reviewingResult {
                         Text(retiredCheckoutNotice)
@@ -249,9 +297,19 @@ private struct TaskPage: View {
         }
     }
 
+    // A suggested title is the request's first line, shortened with an ellipsis when that line is long.
+    private var descriptionStartsWithTitle: Bool {
+        let title = task["title"].text
+        let opening = title.hasSuffix("…") ? String(title.dropLast()) : title
+        return task["description"].text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(opening)
+    }
+
     private var request: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
-            Label("Your request", systemImage: "text.alignleft").font(.headline)
+            Label("Your request", systemImage: "text.alignleft").font(studio.heading(.headline))
+            if studio.reading != nil, !task["description"].text.isEmpty, !descriptionStartsWithTitle {
+                Text(verbatim: task["title"].text).fontWeight(.semibold).fixedSize(horizontal: false, vertical: true)
+            }
             Text(verbatim: task["description"].text.isEmpty ? task["title"].text : task["description"].text)
             let criteria = task.additionalTaskCriteria
             if context.single && task["acceptance_criteria"] == [] {
@@ -369,7 +427,7 @@ private struct TaskPage: View {
             if !context.single && !attempt.id.isEmpty {
                 let reportLinks = TaskReport.current(context)
                 VStack(alignment: .leading, spacing: studio.gap) {
-                    Text("Reports").font(.headline)
+                    Text("Reports").font(studio.heading(.headline))
                     if reportLinks.isEmpty { Text("No verified reports for this version yet.").foregroundColor(studio.muted) }
                     ForEach(reportLinks) { report in
                         Button { openedReport = report } label: {
@@ -409,7 +467,7 @@ private struct TaskPage: View {
 
     @ViewBuilder private var activity: some View {
         HStack {
-            Text("Activity").font(.headline)
+            Text("Activity").font(studio.heading(.headline))
             Spacer()
             Button("Full task history") { open(.history) }.desktopAction(.navigation)
         }
@@ -558,7 +616,7 @@ private struct TaskPage: View {
         let rows = verificationRows
         return VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
-                Text("Verification").font(.headline)
+                Text("Verification").font(studio.heading(.headline))
                 DesktopHelp("Verification", "Only checks and reviews linked to this result count. Open a row to inspect the evidence in Decisions.")
             }
             if let result = EvidenceResult.current(context) {

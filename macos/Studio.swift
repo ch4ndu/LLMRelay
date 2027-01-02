@@ -151,7 +151,17 @@ struct StudioMetrics {
     let queueSidebarBounds: ClosedRange<CGFloat>
 }
 
-enum StudioReading {
+extension ColorScheme {
+    // Folio is always dark. A nil result follows the Mac.
+    init?(mode: String?, reading: StudioReading?) {
+        if reading != nil || mode == "dark" { self = .dark }
+        else if mode == "light" { self = .light }
+        else { return nil }
+    }
+}
+
+// Raw values are saved preferences.
+enum StudioReading: String {
     case folio13, folio15
 
     var textMetrics: StudioMetrics {
@@ -195,8 +205,14 @@ struct StudioStyle {
     var codeLineHeight: CGFloat { textMetrics.codeLineHeight * textScale }
     var body: Font { .system(size: bodySize) }
     var secondary: Font { .system(size: textMetrics.secondarySize * textScale) }
-    var title: Font { .system(size: textMetrics.titleSize * textScale, weight: .bold) }
+    var title: Font {
+        .system(size: textMetrics.titleSize * textScale, weight: .bold, design: reading == nil ? .default : .serif)
+    }
     var code: Font { .system(size: codeSize, design: .monospaced) }
+
+    func heading(_ ordinary: Font) -> Font {
+        reading == nil ? ordinary : .system(size: bodySize * 1.2, weight: .semibold, design: .serif)
+    }
 
     @MainActor func styleCodeView(_ view: NSTextView) {
         let padding = NSSize(width: inset, height: inset)
@@ -234,7 +250,7 @@ private struct StudioRoot: ViewModifier {
 
     func body(content: Content) -> some View {
         let reading = preferences.reading
-        let scheme = reading != nil || appearance == "dark" ? ColorScheme.dark : appearance == "light" ? .light : system
+        let scheme = ColorScheme(mode: appearance, reading: reading) ?? system
         let style = StudioStyle(appearance: preferences.appearance, reading: reading, density: StudioDensity(preference: spacing),
                                 dark: scheme == .dark, increased: contrast == .increased, textScale: max(1, textScale))
         content.environment(\.studio, style).environment(\.colorScheme, scheme)
@@ -260,9 +276,23 @@ private struct StudioCard: ViewModifier {
     }
 }
 
+// Keeps one view structure in both appearances, so switching never resets the controls inside.
+private struct FolioPanel: ViewModifier {
+    @Environment(\.studio) private var studio
+
+    func body(content: Content) -> some View {
+        let folio = studio.reading != nil
+        let shape = RoundedRectangle(cornerRadius: studio.radius, style: .continuous)
+        content.padding(folio ? studio.inset : 0).frame(maxWidth: folio ? .infinity : nil, alignment: .leading)
+            .background(folio ? studio.colors.paper : .clear, in: shape)
+            .overlay(shape.stroke(folio ? studio.border : .clear).allowsHitTesting(false))
+    }
+}
+
 extension View {
     func studioRoot() -> some View { modifier(StudioRoot()) }
     func studioCard() -> some View { modifier(StudioCard()) }
+    func folioPanel() -> some View { modifier(FolioPanel()) }
 }
 
 struct StudioAction: ButtonStyle {

@@ -171,8 +171,8 @@ project ChangesWindow '668d
 1969d
 1972,1978d'
 
-project Chat '492,499d
-761i\
+project Chat '507,514d
+776i\
               terminal.currentRun, terminal.editorEnabled, window?.isKeyWindow == true,\
               window?.firstResponder === self, !isHiddenOrHasHiddenAncestor, !visibleRect.isEmpty, terminal.acceptsText(""),'
 project ChatPlans '557s/ else { leaving = true }//
@@ -195,12 +195,12 @@ project Diagnostics '1695,1723d
 project DiffViewer '241s/ else { confirmDiscard = true }//
 250,253d'
 project EvidenceLinks '57,86d'
-project FocusNavigation '200s/{$/{ [origin = model.editOrigin, owner = model.mountID] in/
-201i\
+project FocusNavigation '332s/{$/{ [origin = model.editOrigin, owner = model.mountID] in/
+333i\
                     guard !offline, !navigationBlocked, workspace.observed == .running, model.workspaceSetup == nil,\
                           origin == model.editOrigin, owner == model.mountID, selected.id == model.visibleProjectID,\
                           selected == model.state.row("projects", selected.id), model.acceptsPanel("Repository") else { return }
-202s/model.page == .projects/model.projectArrival == model.editOrigin/'
+334s/model.page == .projects/model.projectArrival == model.editOrigin/'
 project History '659s/expanded.toggle()/if !["report", "review"].contains(key["kind"].text) { expanded.toggle() }/
 661s/if expanded/if expanded, !["report", "review"].contains(key["kind"].text)/
 1899,1912d
@@ -210,7 +210,7 @@ project History '659s/expanded.toggle()/if !["report", "review"].contains(key["k
 2020,2021d
 2066,2083d'
 project InboxDetail '92,94d
-375s/openedReport = report//'
+433s/openedReport = report//'
 project LiveTeam '386d
 424s/open(report)//
 431,434d

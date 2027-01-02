@@ -154,14 +154,24 @@ runs the Rust companion test. It stops at the first failure. The fixtures use
 a disposable local connection and simulated delivery.
 
 ```sh
-mkdir -p .local &&
-/usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -DAGENTPANE_SLACK_FIXTURE \
-    -j 4 \
-    -target "$(uname -m)-apple-macosx12.0" macos/*.swift \
-    scripts/check-macos-background.swift scripts/check-macos-installation.swift \
-    scripts/check-macos-slack.swift scripts/check-macos-fixtures.swift \
-    -o .local/check-macos-fixtures &&
+python3 -B - <<'SWIFT_INPUTS' &&
+import platform
+import runpy
+import subprocess
+from pathlib import Path
+
+Path(".local").mkdir(exist_ok=True)
+swift_inputs = runpy.run_path("scripts/macos_sources.py")["swift_inputs"]
+defines, sources = swift_inputs("production", fixture=True)
+subprocess.run([
+    "/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
+    *defines, "-j", "2", "-target", f"{platform.machine()}-apple-macosx12.0",
+    *sources, "-o", ".local/check-macos-fixtures",
+], check=True)
+SWIFT_INPUTS
 .local/check-macos-fixtures queue &&
+.local/check-macos-fixtures watch &&
+.local/check-macos-fixtures reads &&
 .local/check-macos-fixtures trip-roles &&
 .local/check-macos-fixtures background &&
 .local/check-macos-fixtures slack tests/support/slack_waits.json &&
