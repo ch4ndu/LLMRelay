@@ -3,7 +3,7 @@ set -eu
 umask 077
 export LC_ALL=C PATH=/usr/bin:/bin
 # Set only after review, to the digest declines.sh expects. Empty refuses every mode.
-reviewed_proof='e3c283bef1ae0223bb9e33f3d676cf289ff574dc9ca3e2d6fd7749ebbea5ff00'
+reviewed_proof='1138247c412da8df9e1332e08c0c78ae1baf0ef6fb5081eea1e0565d87b6bd30'
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 cd "$root"
 if [ "$#" -ne 1 ]; then

@@ -343,9 +343,9 @@ private enum NativeChatText {
         let waits = "Setup that copies live files or runs commands waits until this terminal closes. Target checkpoints, publication, merge, relinking and workspace cleanup wait too."
         switch location["kind"].text {
         case "checkout":
-            return "Selected checkout · Managed tasks can continue in separate worktrees, including local review commits. " + waits
+            return "Selected checkout · Managed tasks can continue in separate worktrees, including local review commits. Other projects that overlap this folder or share its repository wait until the terminal closes. " + waits
         case "folder":
-            return "Chosen folder · If it belongs to a project, managed work in that project waits until this terminal closes. " + waits
+            return "Chosen folder · Managed work pauses in every project that contains the folder, sits inside it or shares its Git repository through a linked checkout until this terminal closes. " + waits
         case "scratch":
             return "Scratch folder · It belongs to no project, so it holds no project work."
         default:

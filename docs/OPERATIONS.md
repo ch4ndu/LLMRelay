@@ -215,7 +215,10 @@ terminal recording in either mode.
 
 One chat per repository can be open at a time. **Selected checkout** lets
 managed tasks continue in separate worktrees, including local review commits.
-**Choose folder** pauses managed work for the project that owns the folder.
+That exception applies only to the selected project. Other projects that
+overlap the folder or share the repository wait until you close the terminal.
+**Choose folder** pauses managed work in all projects that contain the
+folder, sit inside it, or share its Git repository through a linked checkout.
 A scratch folder has no project hold.
 
 The checkouts share Git references. Review the branch again after changing

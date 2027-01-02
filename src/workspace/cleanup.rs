@@ -2401,7 +2401,8 @@ impl ManagedCopy {
     fn held(&self, reason: &'static str) -> HeldRegistration {
         HeldRegistration {
             task: self.task.clone(),
-            title: self.title.clone(),
+            // The desktop limits an error message to 512 bytes.
+            title: self.title.chars().take(72).collect(),
             reason,
         }
     }
