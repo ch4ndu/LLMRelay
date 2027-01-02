@@ -138,7 +138,7 @@ struct AgentSession: Identifiable {
 
     @MainActor func permitsWatchInput(in state: J, identity: DesktopIdentity?, store: MacSettings) -> Bool {
         session.acceptsTerminalInput && session["capture_state"] == "capturing"
-            && terminalFolder(identity, store: store) != nil && state.terminalPermission(for: session) == nil
+            && terminalFolder(identity, store: store) != nil && state.terminalPermission(for: session) == nil && state.hiddenDeliveries(for: session) == 0
     }
 
     @MainActor func terminalFolder(_ identity: DesktopIdentity?, store: MacSettings) -> String? {
@@ -382,11 +382,11 @@ struct SessionScope {
     }
 
     func submit(_ path: String, _ input: J, _ title: String, _ detail: String,
-                operationID: String = UUID().uuidString, onSuccess: ((J) -> Void)? = nil,
+                operationID: String = UUID().uuidString, pane: PermissionPane? = nil, onSuccess: ((J) -> Void)? = nil,
                 receipt: @escaping (J) -> String?) {
         let inline = path == "/api/command" && input["kind"] == "decide_permission" &&
             setupDecision(state.row("permission_requests", input["request_id"].text), decision: input["decision"].text)
-        guard (route.page == .sessions && current || inline), state == model.state else {
+        guard (route.page == .sessions && current || inline || pane?.current == true && current), state == model.state else {
             model.showError(DesktopError.stale.localizedDescription)
             return
         }
@@ -397,7 +397,7 @@ struct SessionScope {
         } else if body["kind"] != "snapshot_freeze" {
             body["operation_id"] = id
         }
-        model.submit(path, body: body, confirm: title, detail: detail, validate: { reply in
+        model.submit(path, body: body, confirm: title, detail: detail, pane: pane, validate: { reply in
             receipt(reply["result"]) != nil
         }) { reply in
             let result = reply["result"]
@@ -411,8 +411,8 @@ struct SessionScope {
     }
 
     func command(_ input: J, _ title: String, _ detail: String, entity: String, id: String,
-                 onSuccess: ((J) -> Void)? = nil, receipt: @escaping (J) -> String?) {
-        submit("/api/command", input, title, detail, onSuccess: onSuccess) { result in
+                 pane: PermissionPane? = nil, onSuccess: ((J) -> Void)? = nil, receipt: @escaping (J) -> String?) {
+        submit("/api/command", input, title, detail, pane: pane, onSuccess: onSuccess) { result in
             guard result["entity_kind"].text == entity, result["entity_id"].text == id else { return nil }
             return receipt(result)
         }
@@ -921,8 +921,8 @@ private final class WatchConnections: ObservableObject {
         guard scope.watchBinding(for: agent) == run, agent.terminalFolder(scope.identity, store: model.preferences.store) != nil else {
             return "Can’t verify this session or its folder. Check again before typing."
         }
-        guard scope.state.terminalPermission(for: session) == nil else {
-            return "Review the pending request in Needs you first."
+        guard scope.state.terminalPermission(for: session) == nil, scope.state.hiddenDeliveries(for: session) == 0 else {
+            return "Review the pending request first."
         }
         if session["provider"] == "agy" {
             let path = "/api/providers/agy/sessions/\(desktopSegment(run.sessionID))/\(desktopSegment(run.epoch))/startup"
@@ -994,7 +994,7 @@ struct WatchDeck: View {
             let width = geometry.size.width
             let font = WatchFont(studio: studio, size: fontSize)
             let twoColumns = !oneColumn && visible.count > 1 && width >= 720 * studio.textScale + studio.gap
-            let column = GridItem(.flexible(minimum: 0), spacing: studio.gap)
+            let column = GridItem(.flexible(minimum: 0), spacing: studio.gap, alignment: .top)
             let paneWidth = twoColumns ? (width - studio.gap) / 2 : width
             let rows = CGFloat(max(1, twoColumns ? (visible.count + 1) / 2 : visible.count))
             let minimum = studio.metrics.terminalHeaderHeight * studio.textScale + 2 * studio.row + 10 * font.lineHeight + 16
@@ -1017,7 +1017,9 @@ struct WatchDeck: View {
                         }
                         LazyVGrid(columns: twoColumns ? [column, column] : [column], spacing: studio.gap) {
                             ForEach(visible) { agent in
-                                pane(agent, width: paneWidth, font: font).frame(height: height).id(agent.id)
+                                pane(agent, width: paneWidth, height: height, font: font) {
+                                    page.scrollTo("permission-" + agent.id)
+                                }.id(agent.id)
                             }
                         }
                     }
@@ -1164,10 +1166,12 @@ struct WatchDeck: View {
         model.openOverview(.sessions, revision: revision, project: ticket.project.id, task: ticket.id)
     }
 
-    @ViewBuilder private func pane(_ agent: AgentSession, width: CGFloat, font: WatchFont) -> some View {
+    @ViewBuilder private func pane(_ agent: AgentSession, width: CGFloat, height: CGFloat, font: WatchFont,
+                                   reveal: @escaping () -> Void) -> some View {
         if let terminal = connections.items[agent.id], scope.watchBinding(for: agent) == terminal.run {
-            WatchPane(model: model, agent: agent, terminal: terminal, width: width, font: font,
+            WatchPane(model: model, agent: agent, terminal: terminal, width: width, height: height, font: font,
                       expanded: expanded == terminal.run, canExpand: !agent.isSetup || agents.count > 1 || expanded != nil,
+                      reveal: reveal,
                       expand: {
                           guard terminal.currentRun, model.terminalOwner.isEmpty || terminal.ownsKeyboard,
                                 connections.items[agent.id] === terminal else { return }
@@ -1176,13 +1180,13 @@ struct WatchDeck: View {
                       details: { details(agent.id) })
                 .id(ObjectIdentifier(terminal))
         } else if queue {
-            ProgressView("Opening terminal…")
+            ProgressView("Opening terminal…").frame(height: height)
         } else {
             VStack(spacing: 8) {
                 Text(verbatim: agent.name).fontWeight(.medium)
                 Text("Can’t verify this session. Choose Check again or open its saved output.")
                 Button("Session details") { details(agent.id) }.desktopAction(.secondary)
-            }.studioCard().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }.studioCard().frame(maxWidth: .infinity, maxHeight: .infinity).frame(height: height)
         }
     }
 }
@@ -1210,12 +1214,14 @@ private struct WatchPane: View {
     @ObservedObject var model: DesktopModel
     let agent: AgentSession
     @ObservedObject var terminal: WatchTerminal
-    let width: CGFloat
+    let width, height: CGFloat
     let font: WatchFont
     let expanded: Bool
     let canExpand: Bool
+    let reveal: () -> Void
     let expand: () -> Void
     let details: () -> Void
+    @State private var selection = PermissionSelection()
 
     private var role: String { agent.watchRole }
     private var owner: Bool { terminal.mode == .typing || terminal.mode == .returning || terminal.mode == .taking }
@@ -1246,18 +1252,40 @@ private struct WatchPane: View {
         .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
     }
 
+    private var requests: [J] { model.state.watchPermissions(for: agent.session) }
     private var permission: J? {
-        if agent.isSetup { return model.state.setupRequest(for: agent.session) }
-        return model.state.terminalPermission(for: agent.session)
+        let requests = self.requests
+        return requests.first { $0["actionable"].flag } ?? requests.first
+    }
+    private var panelStyle: StudioStyle {
+        StudioStyle(appearance: studio.appearance, reading: studio.reading, density: studio.density, dark: true,
+                    increased: studio.increased, textScale: studio.textScale)
+    }
+
+    private func follow(_ ids: [String], previous: [String]) {
+        if selection.follow(ids, previous: previous) { showPanel() }
+    }
+
+    // The panel lies below the terminal, so only the page moves and the terminal keeps its size.
+    private func showPanel() {
+        guard model.terminalOwner.isEmpty, model.confirmation == nil else { return }
+        DispatchQueue.main.async { reveal() }
+    }
+
+    private func openPanel(_ request: J) {
+        if !requests.contains(where: { $0.id == selection.requestID }) { selection.requestID = request.id }
+        selection.expanded = true
+        showPanel()
     }
 
     private func review(_ request: J) {
         let scope = SessionScope(model)
         guard terminal.currentRun, model.terminalOwner.isEmpty, !model.busy, model.confirmation == nil,
-              permission == request, scope.includes(agent),
+              scope.state.row("permission_requests", request.id) == request, scope.includes(agent),
               scope.state.row("active_sessions", agent.id) == agent.session,
               model.preparationWatch(agent.session, projectID: agent.project.id) == terminal.run,
-              model.canDiscardEdits(), scope.current, terminal.currentRun, permission == request else { return }
+              model.canDiscardEdits(), scope.current, terminal.currentRun,
+              model.state.row("permission_requests", request.id) == request else { return }
         if let item = scope.state["attention"].items.first(where: {
             let target = $0["target"]
             return target["kind"] == "permission_request" && target["request_id"] == request["id"]
@@ -1271,6 +1299,31 @@ private struct WatchPane: View {
     }
 
     var body: some View {
+        let requests = self.requests
+        let ids = requests.map(\.id)
+        let hidden = model.state.hiddenDeliveries(for: agent.session)
+        VStack(spacing: 0) {
+            content.frame(height: height)
+            if selection.shows(ids) || hidden > 0 {
+                WatchPermissionPanel(model: model, terminal: terminal, requests: requests, hiddenDeliveries: hidden,
+                                     selection: $selection, reveal: { DispatchQueue.main.async { reveal() } },
+                                     inspect: review)
+                    .environment(\.studio, panelStyle).environment(\.colorScheme, .dark)
+                    .id("permission-" + agent.id)
+            }
+        }
+        .background(studio.colors.paper)
+        .clipShape(RoundedRectangle(cornerRadius: studio.radius))
+        .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(owner ? studio.colors.good : studio.border)
+            .allowsHitTesting(false))
+        .onAppear { follow(ids, previous: []) }
+        .onChange(of: ids) { [ids] latest in follow(latest, previous: ids) }
+        .onChange(of: terminal.inputAvailable) { allowed in
+            if !allowed { terminal.inputRevoked() }
+        }
+    }
+
+    private var content: some View {
         VStack(spacing: 0) {
             header
             if model.taskID.isEmpty && !agent.isSetup && agent.currentTask &&
@@ -1322,12 +1375,6 @@ private struct WatchPane: View {
                     .desktopAction(.navigation).disabled(!model.terminalOwner.isEmpty)
             }.font(studio.secondary).padding(.horizontal, studio.controlInset).padding(.vertical, studio.rowGap)
         }
-        .background(studio.colors.paper)
-        .clipShape(RoundedRectangle(cornerRadius: studio.radius))
-        .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(owner ? studio.colors.good : studio.border))
-        .onChange(of: terminal.inputAvailable) { allowed in
-            if !allowed { terminal.inputRevoked() }
-        }
     }
 
     private var header: some View {
@@ -1339,12 +1386,13 @@ private struct WatchPane: View {
                 Spacer(minLength: 0)
                 Circle().fill(connectionColor).frame(width: 8, height: 8).accessibilityHidden(true)
                 Text(verbatim: connection).font(studio.secondary)
-                if let permission, !owner, !agent.isSetup || canExpand {
+                if let permission, !owner {
                     Button(permission["actionable"].flag ? "Review request" : "Check delivery") {
-                        review(permission)
+                        openPanel(permission)
                     }.desktopAction(.primary)
-                        .disabled(!model.terminalOwner.isEmpty || model.busy || model.readOnly || model.confirmation != nil)
-                } else if owner || permission == nil {
+                        .help("Show the request under this terminal")
+                        .disabled(!model.terminalOwner.isEmpty || model.confirmation != nil)
+                } else {
                     keyboardButton
                 }
                 if canExpand {
@@ -1766,18 +1814,6 @@ private struct SetupWatchGuide: View {
             HStack {
                 Text(verbatim: agent.providerName + " · " + session.roleKey.roleTitle).font(.headline)
                 Spacer()
-                if let request {
-                    Button(request["actionable"].flag ? "Review permission" : "Check delivery") {
-                        guard scope.current, scope.model.terminalOwner.isEmpty,
-                              scope.model.state.setupRequest(for: session) == request,
-                              !scope.model.busy, scope.model.confirmation == nil,
-                              scope.model.canDiscardEdits() else { return }
-                        if scope.sessionID == agent.id || scope.open(.sessions, project: agent.project.id,
-                                                                   task: agent.ownerTaskID, session: agent.id) {
-                            scope.model.sessionTab = 2
-                        }
-                    }.desktopAction(.primary).disabled(!scope.model.terminalOwner.isEmpty || scope.model.busy)
-                }
                 // A task-initiated check keeps its return action in the preparation banner.
                 if scope.model.preparation?.liveSession(scope.model) != session || scope.model.preparation?.projectSetup == true {
                     Button("Return to setup") {
@@ -1797,7 +1833,7 @@ private struct SetupWatchGuide: View {
             }
             if let request {
                 Text(request["actionable"].flag
-                     ? "Review the command before taking the keyboard."
+                     ? "Review the request under the terminal before taking the keyboard."
                      : "Delivery is unconfirmed. Check saved output and don’t answer again.")
             } else if !session.acceptsTerminalInput {
                 Text("View only. Open Sessions to check the available controls.")
@@ -3135,16 +3171,46 @@ private struct SavedPermissionRules: View {
     }
 }
 
+extension J {
+    func watchPermissions(for session: J) -> [J] {
+        self["permission_requests"].items.filter {
+            $0.belongsTo(session) && ($0["actionable"].flag || $0.permissionDeliveryPending)
+        }.sorted { ($0["created_at"].text, $0.id) < ($1["created_at"].text, $1.id) }
+    }
+
+    // The snapshot lists recent requests only. Its per-run count also covers older ones.
+    func hiddenDeliveries(for session: J) -> Int64 {
+        guard let count = PermissionCoverage(session: session, in: self)?.deliveries else { return 0 }
+        return max(0, count - Int64(watchPermissions(for: session).filter { $0.permissionDeliveryPending }.count))
+    }
+}
+
 @MainActor
 struct PermissionCard: View {
     @Environment(\.studio) private var studio
-    let scope: SessionScope
-    let request: J
-    let openedSession: (() -> Void)?
+    @ObservedObject private var model: DesktopModel
+    private let scope: SessionScope
+    private let request: J
+    private let openedSession: (() -> Void)?
+    private let terminal: WatchTerminal?
     @State private var lifetime = ""
     @State private var showingRule = false
     @State private var sample = ""
     @State private var showingOutput = false
+
+    init(scope: SessionScope, request: J, openedSession: (() -> Void)?, terminal: WatchTerminal? = nil) {
+        model = scope.model
+        self.scope = scope
+        self.request = request
+        self.openedSession = openedSession
+        self.terminal = terminal
+    }
+
+    // The matching terminal hosts the only live controls while Watch shows it.
+    private var shownInWatch: Bool {
+        guard terminal == nil, agent.isSetup, scope.watchBinding(for: agent) != nil else { return false }
+        return model.sessionTab == 0 || (model.sessionTab == nil && scope.sessionID.isEmpty && scope.target.isNull)
+    }
 
     private var project: J {
         if agent.isSetup { return scope.state.setupAgent(for: request)?.project ?? .null }
@@ -3170,8 +3236,9 @@ struct PermissionCard: View {
         """
     }
     private var eligible: Bool {
+        if let terminal, !terminal.offers(request, in: scope.state) { return false }
         if agent.isSetup { return scope.setupDecision(request) }
-        return scope.model.page == .sessions && scope.current && scope.model.terminalOwner.isEmpty
+        return (terminal != nil || scope.model.page == .sessions) && scope.current && scope.model.terminalOwner.isEmpty
             && scope.model.state.row("permission_requests", request.id) == request
             && request["actionable"].flag && request["state"] == "pending" && request["native_resolution"].isNull
             && request["delivery_state"] == "not_reserved" && request["revision"].revisionValid
@@ -3230,6 +3297,31 @@ struct PermissionCard: View {
     }
 
     var body: some View {
+        if shownInWatch {
+            Text("Answer this request under its terminal in Watch.")
+        } else if terminal != nil {
+            VStack(alignment: .leading, spacing: studio.rowGap) {
+                ScrollView {
+                    details {
+                        if eligible {
+                            decisionNotes
+                            ruleOptions
+                        }
+                    }
+                }.frame(height: 10 * studio.codeLineHeight)
+                if request["actionable"].flag, model.confirmation == nil {
+                    pendingDecision { decisionButtons.disabled(model.busy) }
+                }
+            }
+            .protectEdits(scope.model, name: "sample command", when: !sample.isEmpty)
+        } else {
+            details { pendingDecision { decisions } }
+                .studioCard()
+                .protectEdits(scope.model, name: "sample command", when: !sample.isEmpty)
+        }
+    }
+
+    private func details<Choices: View>(@ViewBuilder _ choices: () -> Choices) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             Text(verbatim: subject).font(.headline).accessibilityAddTraits(.isHeader)
             if request["actionable"].flag {
@@ -3245,7 +3337,7 @@ struct PermissionCard: View {
                     }
                 }
                 commandPreview
-                pendingDecision
+                choices()
             } else {
                 StudioBadge(decisionLabel, request.permissionDeliveryPending ? .pending : .neutral)
                 StudioDisclosure("Review original request") { commandPreview }
@@ -3255,8 +3347,6 @@ struct PermissionCard: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .studioCard()
-        .protectEdits(scope.model, name: "sample command", when: !sample.isEmpty)
     }
 
     @ViewBuilder private var commandPreview: some View {
@@ -3316,7 +3406,7 @@ struct PermissionCard: View {
         }
     }
 
-    @ViewBuilder private var pendingDecision: some View {
+    @ViewBuilder private func pendingDecision<Choices: View>(@ViewBuilder _ choices: @escaping () -> Choices) -> some View {
         if let deadline = request["deadline_at"].timestampDate {
             TimelineView(.explicit([Date.distantPast, deadline])) { _ in
                 if Date() >= deadline {
@@ -3324,10 +3414,12 @@ struct PermissionCard: View {
                     Text("Choose Check again to look for a new request.")
                 } else if scope.model.pending != nil {
                     Text("Check request status before answering another request.")
+                } else if terminal != nil, !model.terminalOwner.isEmpty {
+                    Text("Choose Finish typing before answering.")
                 } else if !eligible {
                     Text("The live session or request no longer matches. Choose Check again before deciding.")
                 } else {
-                    decisions
+                    choices()
                 }
             }
         } else {
@@ -3370,15 +3462,24 @@ struct PermissionCard: View {
         }.font(.callout)
     }
 
+    private var reviewable: Bool { permissionCommand(request) != nil && !sensitive }
+
     @ViewBuilder private var decisions: some View {
-        let canApprove = workspaceAllowsApproval
-        let reviewable = permissionCommand(request) != nil && !sensitive
-        Text(canApprove ? "Allow once permits this command one time. Deny refuses it. Continuing may use credits." : retiredCheckoutNotice)
+        decisionNotes
+        decisionButtons
+        ruleOptions
+    }
+
+    @ViewBuilder private var decisionNotes: some View {
+        Text(workspaceAllowsApproval ? "Allow once permits this command one time. Deny refuses it. Continuing may use credits." : retiredCheckoutNotice)
         if !request["native_correlation_available"].flag {
             Text("Argus Prime can’t confirm an answer given in the terminal. If you already answered, check the result before deciding here.")
         }
+    }
+
+    private var decisionButtons: some View {
         HStack {
-            if canApprove {
+            if workspaceAllowsApproval {
                 Button("Allow once…") { decide("approve_once", "Allow once") }
                     .desktopAction(.primary).disabled(!reviewable)
             }
@@ -3393,6 +3494,10 @@ struct PermissionCard: View {
                 }.desktopAction(.navigation)
             }
         }
+    }
+
+    @ViewBuilder private var ruleOptions: some View {
+        let canApprove = workspaceAllowsApproval
         if reviewable && !scopes.isEmpty {
             Divider()
             StudioDisclosure(canApprove ? "Allow matching commands in future…" : "Review matching commands", isExpanded: $showingRule) {
@@ -3428,7 +3533,7 @@ struct PermissionCard: View {
                     Text(verbatim: permissionBoundary(preview)).textSelection(.enabled)
                 }
                 Text(verbatim: ruleRevocation)
-                SavedPermissionRules(scope: scope, request: request)
+                if terminal == nil { SavedPermissionRules(scope: scope, request: request) }
                 CoverageSample(scope: scope, request: request, lifetime: lifetime, sample: $sample)
                 HStack {
                     Button("Cancel preview") {
@@ -3464,7 +3569,16 @@ struct PermissionCard: View {
 
     private func decide(_ decision: String, _ title: String) {
         guard eligible, unexpired,
-              decision == "deny" || (workspaceAllowsApproval && permissionCommand(request) != nil && !sensitive) else { return }
+              decision == "deny" || (workspaceAllowsApproval && reviewable) else { return }
+        var pane: PermissionPane?
+        if let terminal {
+            guard PermissionPane.deliberateActivation else { return }
+            pane = PermissionPane(terminal)
+            guard pane?.admits(request, in: model.state) == true else {
+                model.showError("Reconnect this terminal and bring it into view, then choose again. Nothing was sent.")
+                return
+            }
+        }
         var input: J = ["kind": "decide_permission", "request_id": request["id"], "expected_revision": request["revision"],
                         "decision": .string(decision), "reason": ""]
         // The shared confirmation is journaled. Keep raw commands and provider input in the on-screen preview.
@@ -3484,7 +3598,7 @@ struct PermissionCard: View {
         default: return
         }
         let detail = "\(subject)\nFolder · \(folder)\nAnswer by \(request["deadline_at"].localTime)\n\n\(effect)\n\n\(context)"
-        scope.command(input, title, detail, entity: "permission_request", id: request.id,
+        scope.command(input, title, detail, entity: "permission_request", id: request.id, pane: pane,
                       onSuccess: { _ in lifetime = ""; sample = ""; showingRule = false }) { [input] result in
             guard let receipt = PermissionDecisionReceipt(command: input, result: result) else { return nil }
             let saved = receipt == .approvedRule ? " " + ruleRevocation : ""

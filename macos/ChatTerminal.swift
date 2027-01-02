@@ -2,15 +2,16 @@ import AppKit
 import Combine
 
 @MainActor
-final class ChatTerminal: ObservableObject, TerminalDisplay {
+final class ChatTerminal: ObservableObject, TerminalKeyboard {
     let target: ChatTarget
     let recording: Bool
+    let native: Bool
     private weak var model: DesktopModel?
     private let route: DesktopBinding
     private let identity: DesktopIdentity?
     weak var display: NSScrollView?
     weak var composer: NSTextView?
-    let typingEnabled = false
+    var typingEnabled: Bool { native && attached && inputReady && job == attachedJob }
     var viewport: (origin: NSPoint, following: Bool, discardedRows: Int)?
     var focusRequested = false
     private(set) var revision = 0
@@ -42,12 +43,34 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
     private var layoutPending = false
     private var needsLivePage = false
 
+    // A terminal keeps its size after its view closes, and the service doesn't report that size.
+    private static var nativeSizes: [ChatTarget: (columns: Int, rows: Int)] = [:]
+    private static let inputLimit = 16_384
+    @Published private(set) var inputReady = false
+    private var job: Int64?
+    private var attachedJob: Int64?
+    private var queued: [Data] = []
+    private var writing = false
+    private var resizePending = false
+    private var reads = 0
+    private var attachingKey = ""
+
     init(model: DesktopModel, target: ChatTarget, recording: Bool) {
         self.model = model
         self.target = target
         self.recording = recording
+        native = target.row(in: model.state).nativeChat != nil
         route = model.preparationRoute
         identity = model.identity
+        if native { screen = nativeScreen() }
+    }
+
+    private func nativeScreen() -> TerminalScreen {
+        // The service opens each terminal at 112 by 34.
+        let dimensions = Self.nativeSizes[target] ?? (columns: 112, rows: 34)
+        var blank = TerminalScreen()
+        blank.resize(columns: dimensions.columns, rows: dimensions.rows)
+        return blank
     }
 
     var currentRun: Bool {
@@ -97,6 +120,10 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
         return replyDisplayed && cursor > 0 && !more && !failed && !layoutPending && !needsLivePage && atLatest
     }
 
+    private func keyboardAvailable(in state: J) -> Bool {
+        (native || state["chat"]["available"].flag) && target.row(in: state)["keyboard_available"].flag
+    }
+
     private var canCompose: Bool { sending == nil && !sendingMessage && presentationCurrent }
     var canSend: Bool { reviewedOutput == cursor && draft.validChatMessage && canCompose }
 
@@ -106,8 +133,8 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
     }
 
     func didRender(_ painted: Int) {
-        guard painted == revision, !ready, !recording, !failed, !more, cursor > 0, !layoutPending,
-              !needsLivePage, currentRun, screen.hasCompleteDisplay else { return }
+        guard painted == revision, !ready, !recording, !failed, !more, !layoutPending, !needsLivePage, currentRun,
+              native ? job != nil : cursor > 0 && screen.hasCompleteDisplay else { return }
         if turnPending == false, let prior = model?.chatReplyCursors[target], cursor > prior {
             model?.chatReplyCursors[target] = nil
         }
@@ -148,7 +175,7 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
         guard !binding.isEmpty else { return }
         if let model, target.row(in: model.state)["attachment_revision"].number == expectedRevision + 1 {
             observedAttachment = true
-            let available = model.state["chat"]["available"].flag && target.row(in: model.state)["keyboard_available"].flag
+            let available = keyboardAvailable(in: model.state)
             if attached && textVerified != available {
                 handBack()
                 if !failed { notice = "Chat access changed. Review the latest output before reconnecting. Nothing will be resent." }
@@ -170,8 +197,18 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
     func handBack() {
         guard !binding.isEmpty else { return }
         if sendingMessage { failed = true }
-        notice = sendingMessage ? "Delivery is uncertain. Check the conversation. Nothing will be resent." :
-            (draft.isEmpty ? "" : "Disconnected. Unsent text was cleared.")
+        if native {
+            notice = writing ? "Some typing may have reached the terminal. Check it before typing again. Nothing will be resent." :
+                (queued.isEmpty ? "" : "Keyboard released. Unsent typing was cleared.")
+        } else {
+            notice = sendingMessage ? "Delivery is uncertain. Check the conversation. Nothing will be resent." :
+                (draft.isEmpty ? "" : "Disconnected. Unsent text was cleared.")
+        }
+        queued = []
+        writing = false
+        resizePending = false
+        attachedJob = nil
+        attachingKey = ""
         let previous = binding
         let detach = frame("detach", sequence: sequence + 1)
         let client = attachSent ? model?.chatClient : nil
@@ -184,7 +221,7 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
         sendingMessage = false
         focusRequested = false
         attached = false
-        reflow(size)
+        if !native { reflow(size) }
         if model?.chatKeyboard === self { model?.chatKeyboard = nil }
         if model?.terminalOwner == previous { model?.terminalOwner = "" }
         invalidate()
@@ -202,12 +239,12 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
     }
 
     private func fail() {
-        let uncertain = sendingMessage
+        let uncertain = sendingMessage || writing
         handBack()
         failed = true
         ready = false
         if !uncertain {
-            notice = recording ? "Couldn’t verify this recording page. Reload from the start." :
+            notice = native ? "The connection changed. This terminal may still be running. Reconnect to check it. Nothing will be resent." : recording ? "Couldn’t verify this recording page. Reload from the start." :
                 "Contact changed. Claude may still be running. Reconnect to check the latest output. Nothing will be resent."
         }
         model?.refresh()
@@ -220,8 +257,14 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
         needsLivePage = false
         displayBytes.removeAll()
         missingOutput = false
-        screen = TerminalScreen()
-        screen.resize(columns: size.columns, rows: size.rows)
+        job = nil
+        inputReady = false
+        if native {
+            screen = nativeScreen()
+        } else {
+            screen = TerminalScreen()
+            screen.resize(columns: size.columns, rows: size.rows)
+        }
         ready = false
         more = false
         notice = ""
@@ -257,8 +300,64 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
         missingOutput = screen.hasGap || screen.discardedRows > 0
     }
 
+    private func observeNative(_ client: NativeClient) async {
+        do {
+            while !Task.isCancelled && currentRun && !failed {
+                // Attach names the last page shown, so no read may overlap it.
+                if attachingKey.isEmpty { try await readNative(client) }
+                try await Task.sleep(nanoseconds: more ? 2_000_000 : binding.isEmpty ? 200_000_000 : 50_000_000)
+            }
+        } catch {
+            if !Task.isCancelled && currentRun { fail() }
+        }
+    }
+
+    private func readNative(_ client: NativeClient) async throws {
+        let request: J = ["chat_id": .string(target.id), "epoch": .string(target.epoch), "cursor": .int(cursor), "mode": "live"]
+        reads += 1
+        defer { reads -= 1 }
+        let page = try await client.read("/api/chat/read", body: request)
+        guard !Task.isCancelled, currentRun, !failed, request["cursor"].number == cursor else { return }
+        guard let data = page.chatChunk(for: request), let next = page["next"].number, let latest = page["job"].number
+        else { throw DesktopError.invalid }
+        if page["gap"].flag && cursor != 0 {
+            // Only a read from the start of the retained output can be reviewed after a gap.
+            let uncertain = writing, connected = !binding.isEmpty
+            handBack()
+            let warning = notice
+            reloadOutput()
+            notice = uncertain ? warning : connected ?
+                "Output arrived faster than it could be shown, so the keyboard was released. Review the terminal before taking it again." : ""
+            return
+        }
+        let changed = !data.isEmpty || page["gap"].flag || more || page["more"].flag || job != latest
+        if page["gap"].flag { screen.gap() }
+        screen.feed(data)
+        cursor = next
+        if missingOutput != screen.hasGap { missingOutput = screen.hasGap }
+        if more != page["more"].flag { more = page["more"].flag }
+        if inputReady != page["input_ready"].flag { inputReady = page["input_ready"].flag }
+        if job != latest {
+            job = latest
+            ready = false
+        }
+        if !binding.isEmpty, latest != attachedJob || !inputReady {
+            let uncertain = writing
+            handBack()
+            if !uncertain {
+                notice = "The program in front changed or couldn’t be checked, so the keyboard was released. Unsent typing was cleared. Review the terminal before taking it again."
+            }
+        }
+        if changed { invalidate() }
+        validateContact()
+    }
+
     func observe() async {
         guard let client = model?.chatClient, currentRun else { return }
+        if native {
+            if !recording { await observeNative(client) }
+            return
+        }
         do {
             while !Task.isCancelled && currentRun && !failed {
                 let request: J = ["chat_id": .string(target.id), "epoch": .string(target.epoch),
@@ -266,7 +365,8 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
                 let readRevision = revision
                 let page = try await client.read("/api/chat/read", body: request)
                 guard !Task.isCancelled, currentRun, !failed else { return }
-                guard let data = page.chatChunk(for: request), let next = page["next"].number else { throw DesktopError.invalid }
+                guard let data = page.chatChunk(for: request), let next = page["next"].number, page.fields["job"] == nil
+                else { throw DesktopError.invalid }
                 let pending: Bool? = recording ? nil : page["turn_pending"].flag
                 let changed = !data.isEmpty || page["gap"].flag || more || page["more"].flag || pending != turnPending
                 if pending != turnPending { turnPending = pending }
@@ -317,8 +417,15 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
             notice = "Scroll to the latest live output, clear any selection and review this chat before connecting."
             return
         }
+        guard !native || inputReady else {
+            notice = "Typing isn’t ready yet. Review the terminal and try again."
+            return
+        }
         let key = UUID().uuidString.lowercased()
         let output = cursor
+        let reviewedJob = job
+        attachedJob = reviewedJob
+        notice = ""
         binding = key
         expectedRevision = expected
         observedAttachment = false
@@ -332,16 +439,27 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
             do {
                 let fresh = try await client.read("/api/state")
                 guard self.binding == key, !Task.isCancelled else { return }
-                guard self.ownsBinding, self.ready, self.atLatest, !self.layoutPending, !self.more, self.cursor == output,
-                      !WorkspaceIndex(fresh).restoreHeld,
+                // Ordinary terminal output can continue here. A different program in front cannot.
+                let unchanged = self.native ? self.inputReady && self.job == reviewedJob :
+                    self.ready && self.atLatest && !self.more && self.cursor == output
+                guard self.ownsBinding, unchanged, self.native || !self.layoutPending, !WorkspaceIndex(fresh).restoreHeld,
                       self.target.row(in: fresh).matches(reviewed, "state", "attachment_revision", "limited", "folder", "project_id", "keyboard_available")
                 else { throw DesktopError.stale }
                 var attach = self.frame("attach", sequence: 0)
                 attach["expected_attachment_revision"] = .int(expected)
                 attach["expected_output"] = .int(output)
+                if let reviewedJob, self.native {
+                    self.attachingKey = key
+                    while self.reads > 0 { try await Task.sleep(nanoseconds: 5_000_000) }
+                    guard self.binding == key, !Task.isCancelled else { return }
+                    guard self.ownsBinding, self.job == reviewedJob, self.inputReady else { throw DesktopError.stale }
+                    attach["expected_output"] = .int(self.cursor)
+                    attach["expected_job"] = .int(reviewedJob)
+                }
                 self.attachSent = true
                 try await client.chatTerminal(attach)
                 guard self.binding == key, !Task.isCancelled else { return }
+                self.attachingKey = ""
                 let after = try await client.read("/api/state")
                 guard self.binding == key, !Task.isCancelled else { return }
                 let owner = self.target.row(in: after)
@@ -350,12 +468,17 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
                       owner["attachment_revision"].number == expected + 1 else { throw DesktopError.stale }
                 self.sending = nil
                 self.notice = ""
-                self.textVerified = after["chat"]["available"].flag && reviewed["keyboard_available"].flag && owner["keyboard_available"].flag
+                self.textVerified = reviewed["keyboard_available"].flag && self.keyboardAvailable(in: after)
                 self.attached = true
                 self.resize(self.size, force: true)
                 model.refresh()
             } catch {
-                if self.binding == key { self.fail() }
+                guard self.binding == key else { return }
+                guard self.native else { self.fail(); return }
+                self.handBack()
+                self.reloadOutput()
+                self.notice = "The keyboard wasn’t taken because the terminal changed. Review it and try again."
+                model.refresh()
             }
         }
     }
@@ -368,7 +491,7 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
     }
 
     private func invalidate() {
-        if !recording && ready { ready = false }
+        if !recording && !native && ready { ready = false }
         revision &+= 1
         display?.needsDisplay = true
     }
@@ -387,6 +510,13 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
             return
         }
         size = next
+        if native {
+            // Only the keyboard owner can resize the running terminal, so a watcher keeps its real size.
+            resizePending = attached
+            if pending { invalidate() }
+            pump()
+            return
+        }
         guard attached else {
             reflow(next)
             invalidate()
@@ -421,8 +551,102 @@ final class ChatTerminal: ObservableObject, TerminalDisplay {
         }
     }
 
+    func type(_ input: String) {
+        // AppKit reports unmapped function keys as private characters that no terminal understands.
+        guard !input.unicodeScalars.contains(where: { (0xF700...0xF8FF).contains($0.value) }) else { return }
+        enqueue(Data(input.utf8))
+    }
+
+    func acceptsPaste() -> Bool {
+        if typingEnabled && ownsBinding { return true }
+        if !binding.isEmpty { handBack() }
+        notice = "The keyboard was released. This typing was not sent. Review the terminal before taking it again."
+        return false
+    }
+
+    func paste(_ text: String) {
+        let allowed: Set<UInt32> = [9, 10, 13]
+        guard !text.unicodeScalars.contains(where: { $0.properties.generalCategory == .control && !allowed.contains($0.value) })
+        else { notice = "Paste plain text without control characters."; return }
+        guard screen.bracketedPaste || !text.contains(where: \.isNewline) else {
+            notice = "Paste one line at a time here. Press Return to run it."
+            return
+        }
+        let bytes = Data((screen.bracketedPaste ? "\u{1b}[200~" + text + "\u{1b}[201~" : text).utf8)
+        guard bytes.count <= Self.inputLimit else {
+            notice = "Paste up to 16 KiB at a time. This paste was not sent."
+            return
+        }
+        enqueue(bytes)
+    }
+
+    private func enqueue(_ bytes: Data) {
+        guard !bytes.isEmpty, acceptsPaste() else { return }
+        guard queued.reduce(bytes.count, { $0 + $1.count }) <= 4 * Self.inputLimit else {
+            handBack()
+            notice = "The terminal isn’t keeping up, so the keyboard was released. Some typing may have arrived. Nothing will be resent."
+            return
+        }
+        if !notice.isEmpty { notice = "" }
+        if !atLatest, let text = display?.documentView as? NSTextView {
+            text.setSelectedRange(NSRange(location: (text.string as NSString).length, length: 0))
+            text.scrollToEndOfDocument(nil)
+        }
+        queued.append(bytes)
+        pump()
+    }
+
+    // Each frame holds whole keys and pastes, so a refusal cannot leave a paste half open.
+    private func nextInput() -> Data {
+        var bytes = queued.removeFirst()
+        while let next = queued.first, bytes.count + next.count <= Self.inputLimit {
+            bytes.append(next)
+            queued.removeFirst()
+        }
+        return bytes
+    }
+
+    private func pump() {
+        guard native, attached, sending == nil, resizePending || !queued.isEmpty, let client = model?.chatClient else { return }
+        let key = binding
+        sending = Task {
+            do {
+                while self.resizePending || !self.queued.isEmpty {
+                    guard self.binding == key, !Task.isCancelled else { return }
+                    guard self.typingEnabled, self.ownsBinding, self.sequence < Int64.max - 1 else { throw DesktopError.stale }
+                    self.sequence += 1
+                    if self.resizePending {
+                        self.resizePending = false
+                        let dimensions = self.size
+                        var frame = self.frame("resize", sequence: self.sequence)
+                        frame["columns"] = .int(Int64(dimensions.columns))
+                        frame["rows"] = .int(Int64(dimensions.rows))
+                        try await client.chatTerminal(frame)
+                        Self.nativeSizes[self.target] = dimensions
+                        self.screen.resize(columns: dimensions.columns, rows: dimensions.rows)
+                        self.invalidate()
+                    } else {
+                        var frame = self.frame("input", sequence: self.sequence)
+                        frame["data"] = .string(self.nextInput().base64EncodedString())
+                        self.writing = true
+                        try await client.chatTerminal(frame)
+                        guard self.binding == key, !Task.isCancelled else { return }
+                        self.writing = false
+                    }
+                }
+                if self.binding == key { self.sending = nil }
+            } catch {
+                guard self.binding == key else { return }
+                let uncertain = self.writing
+                self.handBack()
+                if !uncertain { self.notice = "The terminal changed, so the keyboard was released. Review it before taking the keyboard again." }
+                self.model?.refresh()
+            }
+        }
+    }
+
     func sendMessage() {
-        guard canSend, let output = reviewedOutput, let client = model?.chatClient,
+        guard !native, canSend, let output = reviewedOutput, let client = model?.chatClient,
               let composer, !composer.hasMarkedText(), composer.string.utf8.elementsEqual(draft.utf8),
               sequence < Int64.max - 1 else { return }
         let key = binding

@@ -1,5 +1,8 @@
 mod launch;
 pub(crate) mod mobile;
+mod native;
+mod native_terminal;
+mod native_workspace;
 mod protection;
 mod protocol;
 mod recording;
@@ -11,6 +14,7 @@ mod tests;
 
 use crate::operations::Application;
 use anyhow::{ensure, Context, Result};
+pub(crate) use native_workspace::project_hold;
 pub(crate) use protection::{check_folders, Folder, FolderChecks};
 use serde_json::{json, Value};
 pub(crate) use sessions::{drain, owns_peer, recover, workers_quiet};
@@ -22,11 +26,16 @@ pub(crate) use terminal::{apply_observation_status, Runtime};
 #[error("{0}")]
 pub(crate) struct Refused(pub(crate) &'static str);
 
-pub(crate) fn available(app: &Application) -> Result<()> {
+fn service_ready(app: &Application) -> Result<()> {
     ensure!(
         app.dispatch_enabled() && !app.is_draining(),
         "Finish service recovery before opening Chat."
     );
+    Ok(())
+}
+
+pub(crate) fn available(app: &Application) -> Result<()> {
+    service_ready(app)?;
     protection::eligible(&app.store)?;
     Ok(())
 }
@@ -61,6 +70,10 @@ fn parse_command(body: &Value) -> Option<protocol::Command> {
 
 pub(crate) fn valid_command(body: &Value) -> bool {
     parse_command(body).is_some()
+}
+
+pub(crate) fn native_command(body: &Value) -> bool {
+    parse_command(body).is_some_and(|command| command.native())
 }
 
 fn close_target(body: &Value) -> Option<protocol::Target> {
@@ -176,7 +189,13 @@ impl Application {
                             return Ok(());
                         }
                         let db = store.lock()?;
-                        let changed = sessions::hold_for_exit(&db, &chat, &worker_epoch, version)?;
+                        let changed = sessions::hold_for_exit(
+                            &db,
+                            &chat,
+                            &worker_epoch,
+                            version,
+                            sessions::WAIT,
+                        )?;
                         ensure!(changed == 1, "Synthetic chat changed before the hold");
                         Ok(())
                     });
@@ -241,6 +260,7 @@ pub(crate) fn request(
     let invalid =
         |_: serde_json::Error| anyhow::anyhow!("Invalid chat request. Refresh and try again.");
     match path {
+        "/api/chat/native-review" => native::review(app, body),
         "/api/chat/close-receipt" => store::close_receipt(app, &body),
         "/api/chat/limits" => recording::limits(
             &*app.store.lock()?,

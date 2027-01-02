@@ -1,5 +1,6 @@
 use super::{close_active, extend_members, hold_for_exit, Close, Live, Members, LOST, STOPPED};
 use crate::{
+    chat::native_terminal::Foreground,
     store::Store,
     supervisor::{
         chat_observation::{
@@ -58,6 +59,7 @@ pub(super) struct Observer<'a> {
     // Valid only until a notice, a local transition or a deadline.
     state: Option<Tick>,
     next_check: Instant,
+    foreground: Option<Foreground>,
 }
 
 fn try_db(store: &Store) -> Result<Option<MutexGuard<'_, Connection>>> {
@@ -134,6 +136,7 @@ impl<'a> Observer<'a> {
             closing: None,
             state: None,
             next_check: Instant::now(),
+            foreground: None,
         })
     }
 
@@ -297,7 +300,8 @@ impl<'a> Observer<'a> {
         let (mut state, version) = self.read_state(&db)?;
         if self.expired(state, now) {
             if state == Tick::Closing {
-                let held = hold_for_exit(&db, self.id, &self.live.epoch, version);
+                let waiting = self.live.plan.wording().waiting;
+                let held = hold_for_exit(&db, self.id, &self.live.epoch, version, waiting);
                 if unless_busy(held)? != Some(1) {
                     return Ok(Tick::Busy);
                 }
@@ -413,6 +417,13 @@ impl<'a> Observer<'a> {
             self.members
                 .extend_snapshot(snapshot, &live.anchor)
                 .inspect_err(|_| self.lose(Instant::now()))?;
+            if live.plan.native.is_some() {
+                let group = live.foreground_group();
+                let observed = snapshot
+                    .group(group)
+                    .filter(|row| self.members.contains(row));
+                self.foreground = Some(Foreground::new(group, snapshot.captured_at(), observed));
+            }
         }
         // Keep this delivery in use across Store contention. tick retries
         // pending writes before we can derive the next generation.
@@ -437,7 +448,7 @@ impl<'a> Observer<'a> {
             return Ok(true);
         }
         let mut screen = live.terminal.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
-        if self.should_yield(state, Instant::now()) || screen.conversation.stopped() {
+        if self.should_yield(state, Instant::now()) || screen.stopped() {
             subscription.settle(loss, |_| false)?;
             return Ok(true);
         }
@@ -451,6 +462,9 @@ impl<'a> Observer<'a> {
                 return false;
             }
             screen.observe_shared(at);
+            if let Some(foreground) = &self.foreground {
+                screen.observe_job(live, foreground);
+            }
             true
         })? {
             self.lost_since = None;
@@ -661,6 +675,7 @@ mod tests {
     use crate::{
         chat::{
             apply_observation_status,
+            native::{Binding, Native},
             protection::{Launch, SessionMode},
             protocol::{Command, Read, Target, Terminal},
             sessions::{
@@ -668,6 +683,7 @@ mod tests {
                 StopSupervision, Worker,
             },
             store::{close_receipt, command, projection, update},
+            terminal::Screen,
             tests::{assert_incomplete_message, insert_chat, ready_screen, test_pipe, BOOT},
             Runtime,
         },
@@ -708,6 +724,7 @@ mod tests {
                 repository: None,
                 policy: String::new(),
                 boot: BOOT.into(),
+                native: None,
             },
             epoch: "c".into(),
             wakes: close.wake.listen()?,
@@ -718,6 +735,22 @@ mod tests {
             terminal: ready_screen()?.into(),
         };
         Ok((Arc::new(live), members))
+    }
+
+    fn shell_fixture(store: &Store) -> Result<(Arc<Live>, Members)> {
+        let (mut live, members) = fixture(store)?;
+        let owned = Arc::get_mut(&mut live).expect("the fixture is not shared yet");
+        let binding = json!({"version":1,"mode":"shell","profile":null,"session_id":null,
+            "executable":"/bin/bash","executable_sha256":"","predecessor":null,
+            "location":{"kind":"folder","path":"/fixture","folder_key":"c",
+                "project":null,"repository":null}});
+        owned.plan.native = Some(Native {
+            binding: Binding::parse(&binding.to_string())?,
+            environment: Vec::new(),
+            prior: None,
+        });
+        owned.terminal = Screen::new(true).into();
+        Ok((live, members))
     }
 
     fn healthy() -> Result<Option<Vec<ProcessInfo>>> {
@@ -749,15 +782,20 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn inert_command() -> std::process::Command {
+        let mut command = std::process::Command::new("/bin/sleep");
+        command.arg("30");
+        command
+    }
+
     // Gives the fixture a real foreground process on its own terminal.
     #[cfg(target_os = "macos")]
-    fn foreground_child(live: &mut Live) -> Result<InertChild> {
+    fn foreground_child(live: &mut Live, mut command: std::process::Command) -> Result<InertChild> {
         use std::os::{
             fd::{AsRawFd, FromRawFd},
             unix::process::CommandExt,
         };
-        use std::process::Stdio;
-
         let (mut primary, mut secondary) = (-1, -1);
         let opened = unsafe {
             libc::openpty(
@@ -776,12 +814,11 @@ mod tests {
             let set = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
             ensure!(set == 0, "Cannot isolate the test terminal.");
         }
-        let mut command = std::process::Command::new("/bin/sleep");
+        // Bash needs its interactive streams on the controlling terminal to manage jobs.
         command
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(slave)
-            .stderr(Stdio::null());
+            .stdin(slave.try_clone()?)
+            .stderr(slave.try_clone()?)
+            .stdout(slave);
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0
@@ -798,7 +835,7 @@ mod tests {
         live.anchor.pid = pid;
         live.anchor.process_group_id = pid as i32;
         live.birth = crate::supervisor::paired_generation_start(pid)?;
-        live.plan.image.canonical_path = "/bin/sleep".into();
+        live.plan.image.canonical_path = command.get_program().into();
         live.master = master;
         Ok(child)
     }
@@ -1025,6 +1062,107 @@ mod tests {
         assert!(!owner.sample(Tick::Closing, exited(), healthy())?);
         assert!(!owner.sample(Tick::Closing, exited(), malformed())?);
         assert!(owner.sample(Tick::Closing, exited(), absent())?);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_native_exit_waits_for_known_work_and_discloses_unobserved_work() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let (live, mut members) = shell_fixture(&store)?;
+        members
+            .committed
+            .push((43, "Mon Jan 5 09:08:08 2026".into(), 43));
+        let mut owner = Observer::new(&store, "c", &live, &mut members)?;
+        close(&store, &live, 1, Instant::now())?;
+        assert_eq!(owner.tick(Instant::now())?, Tick::HangUp);
+        assert_eq!(owner.tick(Instant::now())?, Tick::Closing);
+        assert!(live.terminal.lock().unwrap().stopped());
+        let proof = || {
+            Some(ExitProof {
+                reason: live.plan.wording().exited,
+                started: CaptureTime::now(),
+            })
+        };
+        let known = parse_supervisor_process_inventory(b"43 1 43 Mon Jan 5 09:08:08 2026 job\n")?;
+        assert!(!owner.sample(Tick::Closing, proof(), Ok(Some(known)))?);
+        assert!(!owner.sample(Tick::Closing, proof(), malformed())?);
+        // Process 80 was never observed as part of this terminal.
+        assert!(owner.sample(Tick::Closing, proof(), absent())?);
+        let closed = projection(&*store.lock()?, Some(Ok(())))?;
+        assert_eq!(closed["rows"][0]["state"], "closed");
+        assert!(closed["rows"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Background work you started can continue."));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn chat_native_input_needs_the_reviewed_foreground_job() -> Result<()> {
+        use std::io::Write;
+
+        // Close the PTY before reaping the shell, including on a failed assertion.
+        // The fixture has no output reader to drain a closing macOS terminal.
+        let _child;
+        let store = Store::open(Path::new(":memory:"))?;
+        let (mut live, _) = shell_fixture(&store)?;
+        let mut shell = std::process::Command::new("/bin/bash");
+        shell
+            .args(["--norc", "--noprofile", "-i", "-c"])
+            .arg("/usr/bin/head -n 1; /usr/bin/head -n 1; :")
+            .env("HISTFILE", "/dev/null");
+        let owned = Arc::get_mut(&mut live).expect("the fixture is not shared yet");
+        _child = foreground_child(owned, shell)?;
+        let leader = live.anchor.process_group_id;
+        let job_after = |previous: i32| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let group = live.foreground_group();
+                if group > 0 && group != leader && group != previous {
+                    return group;
+                }
+                assert!(Instant::now() < deadline, "the shell did not start a job");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let capture = |group: i32, at: SystemTime| -> Result<Foreground> {
+            let row = format!("{group} {leader} {group} Mon Jan 5 09:08:07 2026 head\n");
+            let rows = parse_supervisor_process_inventory(row.as_bytes())?;
+            Ok(Foreground::new(group, at, rows.iter()))
+        };
+        let peer = PeerProcessIdentity::new(77, "peer".into()).unwrap();
+        let read: Read = serde_json::from_value(json!({
+            "chat_id":"c","epoch":"c","cursor":0,"mode":"live"
+        }))?;
+        let attach = |revision: i64, page: &serde_json::Value| {
+            Terminal::parse(json!({"kind":"attach","chat_id":"c","epoch":"c",
+                "binding":Uuid::new_v4(),"sequence":0,"expected_attachment_revision":revision,
+                "expected_output":page["next"],"expected_job":page["job"]}))
+        };
+
+        let first = job_after(leader);
+        // An inventory older than the process cannot identify its generation.
+        assert!(capture(first, SystemTime::UNIX_EPOCH)?.job(&live).is_none());
+        let mut screen = live.terminal.lock().unwrap();
+        screen.observe(SystemTime::now());
+        screen.observe_job(&live, &capture(first, SystemTime::now())?);
+        let reviewed = screen.present(&peer, &read)?;
+        assert_eq!(reviewed["input_ready"], true);
+        let original = attach(0, &reviewed)?;
+        screen.attach(&peer, &original, 0)?;
+        assert!(screen.owns(&peer, &original, 1));
+
+        // Complete only the first read so the same shell starts the second job.
+        (&live.master).write_all(b"first\n")?;
+        let second = job_after(first);
+        screen.check_job(&live);
+        assert!(!screen.owns(&peer, &original, 1));
+        screen.observe_job(&live, &capture(second, SystemTime::now())?);
+        let changed = screen.present(&peer, &read)?;
+        assert_eq!(changed["input_ready"], true);
+        assert!(screen.attach(&peer, &attach(1, &reviewed)?, 1).is_err());
+        screen.attach(&peer, &attach(1, &changed)?, 1)?;
         Ok(())
     }
 
@@ -1393,7 +1531,7 @@ mod tests {
             store.lock()?.execute("DELETE FROM chats", [])?;
             let (mut live, mut members) = fixture(&store)?;
             let owned = Arc::get_mut(&mut live).expect("the fixture is not shared yet");
-            let _child = foreground_child(owned)?;
+            let _child = foreground_child(owned, inert_command())?;
             store
                 .lock()?
                 .execute("UPDATE chats SET state='opening' WHERE id='c'", [])?;
@@ -1433,7 +1571,7 @@ mod tests {
         let (root, app, _, _) = crate::server::web_operation_tests::server_test_application();
         let (mut live, mut members) = fixture(&app.store)?;
         let owned = Arc::get_mut(&mut live).expect("the fixture is not shared yet");
-        let child = foreground_child(owned)?;
+        let child = foreground_child(owned, inert_command())?;
         let mut owner = Observer::new(&app.store, "c", &live, &mut members)?;
         let size = || -> Result<(u16, u16)> {
             let mut size = std::mem::MaybeUninit::<libc::winsize>::zeroed();

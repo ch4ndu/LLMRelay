@@ -337,7 +337,9 @@ impl Record {
             let reader = store.independent_reader()?;
             let db = reader.lock()?;
             super::require_local_write(&db, &self.attempt)?;
-            ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM local_review_rounds r
+            let chat_hold =
+                crate::chat::project_hold("(SELECT project_id FROM tasks WHERE id=a.task_id)");
+            ensure!(db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM local_review_rounds r
                 JOIN freeze_intents f ON f.id=r.freeze_id AND f.state='capturing'
                 JOIN attempts a ON a.id=f.attempt_id AND a.id=r.attempt_id
                 JOIN claims c ON c.attempt_id=a.id AND c.state='running'
@@ -356,14 +358,15 @@ impl Record {
                  AND NOT EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=a.id)
                  AND NOT EXISTS(SELECT 1 FROM check_runs k WHERE k.attempt_id=a.id
                      AND k.status IN ('launch_reserved','running','recovery_required','launch_ambiguous'))
-                 AND NOT EXISTS(SELECT 1 FROM chat_project_leases l JOIN tasks t ON t.project_id=l.project_id WHERE t.id=a.task_id)
+                 AND NOT {chat_hold}
+                 AND NOT EXISTS(SELECT 1 FROM chat_blocked_attempts b WHERE b.attempt_id=a.id)
                  AND EXISTS(SELECT 1 FROM role_generations g JOIN sessions s ON s.role_generation_id=g.id
                    JOIN role_results rr ON rr.session_id=s.id AND rr.role_generation_id=g.id AND rr.consumed_at IS NULL
                    WHERE g.id=f.source_role_generation_id AND g.attempt_id=a.id AND s.status='exited' AND g.status='exited'
                      AND json_extract(s.exit_json,'$.process_group_quiescent')=1
                      AND ((a.phase='implementation' AND rr.outcome='candidate_ready' AND g.role='implementer')
                        OR (a.phase='result_submitted' AND EXISTS(SELECT 1 FROM workflow_result_bindings b
-                         WHERE b.attempt_id=a.id AND b.role_result_id=rr.id AND b.state='pending_quiescence')))))",
+                         WHERE b.attempt_id=a.id AND b.role_result_id=rr.id AND b.state='pending_quiescence')))))"),
                 params![self.freeze,self.attempt,self.binding,manifest.original_base,self.parent,self.commit,
                     !preview && (self.phase==Phase::Captured || self.commit==self.parent),self.operation,preview],
                 |r| r.get::<_,bool>(0))?,HOLD);

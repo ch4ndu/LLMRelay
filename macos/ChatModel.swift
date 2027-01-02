@@ -46,9 +46,9 @@ extension J {
             text.rangeOfCharacter(from: .controlCharacters) == nil
     }
 
-    private var chatBoolean: Bool { self == true || self == false }
-    private var chatCount: Bool { (number ?? -1) >= 0 }
-    private var chatPath: Bool {
+    var chatBoolean: Bool { self == true || self == false }
+    var chatCount: Bool { (number ?? -1) >= 0 }
+    var chatPath: Bool {
         text.hasPrefix("/") && text.utf8.count <= 4096 && text.rangeOfCharacter(from: .controlCharacters) == nil
     }
 
@@ -105,12 +105,13 @@ extension J {
               case .array(let rows) = self["rows"] else { return false }
         var seen = Set<String>()
         return rows.allSatisfy { row in
-            let checked = row.fields["folder_unverified"] != nil
-            return row.fields.count == (selectable ? 17 : 16) + (checked ? 1 : 0) &&
+            let checked = row.fields["folder_unverified"] != nil, native = row.nativeChat != nil
+            guard native ? selectable && row.validNativeRow : row.chatProfile.validChatProfile else { return false }
+            return row.fields.count == (selectable ? 17 : 16) + (checked ? 1 : 0) + (native ? 1 : 0) &&
                 (!checked || row["folder_unverified"].chatBoolean) &&
                 (!row["folder_unverified"].flag || row["state"] != "closed") &&
                 (row.fields["profile"] != nil) == selectable &&
-                row.chatProfile.validChatProfile && row["id"].chatIdentifier && seen.insert(row.id).inserted && row["epoch"].chatIdentifier &&
+                row["id"].chatIdentifier && seen.insert(row.id).inserted && row["epoch"].chatIdentifier &&
                 row["title"].present && row["folder"].chatPath && row.fields["project_id"] != nil &&
                 (row["project_id"].isNull || row["project_id"].chatIdentifier) &&
                 (row["version"].number ?? 0) > 0 && row["reason"].isString &&
@@ -144,6 +145,7 @@ extension J {
         case "limits":
             return fields.count == 7 && chatLimitsValid && fields["trim_key"] != nil &&
                 (self["trim_key"].isNull || self["trim_key"].present)
+        case "open_native_claude", "open_native_shell", "continue_native_claude": return validNativeCommand
         default: return false
         }
     }
@@ -183,9 +185,10 @@ extension J {
     }
 
     func chatChunk(for request: J) -> Data? {
-        let live = request["mode"] == "live"
-        guard request.validChatRead, fields.count == (live ? 8 : 7),
-              !live || self["turn_pending"].chatBoolean, matches(request, "chat_id", "epoch", "cursor"),
+        let live = request["mode"] == "live", native = live && fields["job"] != nil
+        let status = native ? self["job"].chatCount && self["input_ready"].chatBoolean : self["turn_pending"].chatBoolean
+        guard request.validChatRead, fields.count == (native ? 9 : live ? 8 : 7), !live || status,
+              matches(request, "chat_id", "epoch", "cursor"),
               let cursor = self["cursor"].number, let next = self["next"].number, next >= cursor,
               self["more"].chatBoolean, self["gap"].chatBoolean, case .string(let encoded) = self["data"],
               encoded.utf8.count <= 87_384, let bytes = Data(base64Encoded: encoded), bytes.count <= 65_536,
@@ -200,12 +203,19 @@ extension J {
               let binding = UUID(uuidString: self["binding"].text), binding.uuidString.lowercased() == self["binding"].text,
               let sequence = self["sequence"].number, sequence >= 0 else { return false }
         if self["kind"] == "attach" {
-            return sequence == 0 && fields.count == 7 && (self["expected_output"].number ?? 0) > 0 &&
+            let native = fields["expected_job"] != nil
+            guard native ? self["expected_job"].chatCount && self["expected_output"].chatCount :
+                (self["expected_output"].number ?? 0) > 0 else { return false }
+            return sequence == 0 && fields.count == (native ? 8 : 7) &&
                 self["expected_attachment_revision"].chatCount &&
                 self["expected_attachment_revision"].number != Int64.max
         }
         guard sequence > 0 else { return false }
         switch self["kind"].text {
+        case "input":
+            guard fields.count == 6, self["data"].text.utf8.count <= 21_848,
+                  let bytes = Data(base64Encoded: self["data"].text), (1...16_384).contains(bytes.count) else { return false }
+            return bytes.base64EncodedString() == self["data"].text
         case "message":
             guard fields.count == 7, (self["expected_output"].number ?? 0) > 0, self["data"].text.utf8.count <= 21_848,
                   let bytes = Data(base64Encoded: self["data"].text), (1...16_384).contains(bytes.count),
@@ -252,9 +262,13 @@ extension DesktopRequest {
         case "limits":
             guard chat["version"] == version else { return nil }
             pins.append(chat.chatLimitRequest)
+        case _ where opensNativeChat:
+            guard let native = nativeReviewPins(in: snapshot) else { return nil }
+            pins += native
         default:
             let row = chat.row("rows", body["chat_id"].text)
-            guard row.matches(body, "epoch"), row["version"] == version else { return nil }
+            guard row.matches(body, "epoch"), row["version"] == version,
+                  row.nativeChat == nil || kind == "close" || kind == "delete_recording" else { return nil }
             switch kind {
             case "close": guard row["state"].oneOf("open", "opening", "held") else { return nil }
             case "pause", "resume":
@@ -265,12 +279,14 @@ extension DesktopRequest {
             }
             pins += [row["title"], row["project_id"], row["folder"], row["state"], row["paused"], row["limited"], row.chatProfile]
             if kind == "delete_recording" { pins += [row["used_bytes"], row["dropped_bytes"], row["gaps"]] }
+            if let native = row.nativeChat { pins.append(native) }
         }
         return pins
     }
 
     func matchesChatReceipt(_ result: J) -> Bool {
         guard let body, body.validChatCommand, result.matches(body, "operation_id") else { return false }
+        if opensNativeChat { return matchesNativeReceipt(result) }
         if kind == "open" {
             return result["entity_kind"] == "chat" && result["entity_id"].chatIdentifier &&
                 result["version"] == 1 && result["state"] == "opening" &&
@@ -298,7 +314,9 @@ extension DesktopRequest {
             return "Chat limits saved."
         }
         let row = chat.row("rows", result["entity_id"].text)
-        if kind == "delete_recording" && row.isNull { return "Recording deleted." }
+        if opensNativeChat { return nativeOutcome(result, row: row, before: before) }
+        let native = before["chat"].row("rows", result["entity_id"].text).nativeChat != nil || row.nativeChat != nil
+        if kind == "delete_recording" && row.isNull { return native ? "Terminal removed from Chat." : "Recording deleted." }
         if closesChat && row.isNull {
             // The receipt alone proves the request was recorded. The missing row proves nothing about exit.
             guard matchesChatCloseLookup(["result": result]), result["entity_id"].sameChatBytes(body["chat_id"]),
@@ -309,7 +327,8 @@ extension DesktopRequest {
                       seen >= version - 1,
                       seen < version || prior["state"].oneOf("closing", "held", "closed") else { return nil }
             }
-            return "Close request recorded. This chat is no longer listed. Claude’s process exit is unconfirmed."
+            return native ? "Close request recorded. This terminal is no longer listed. Its exit is unconfirmed." :
+                "Close request recorded. This chat is no longer listed. Claude’s process exit is unconfirmed."
         }
         guard (row["version"].number ?? -1) >= version else { return nil }
         if kind == "open" {
@@ -328,7 +347,7 @@ extension DesktopRequest {
         case "pause": return row["state"] == "open" && row["paused"].flag ? "Recording paused. Output during the pause will be missing." : nil
         case "resume": return row["state"] == "open" && row["paused"] == false && !chat["full"].flag ? "Recording resumed." : nil
         case "delete_recording":
-            return row["state"] == "closed" && row["used_bytes"] == 0 ? "Recording deleted." : nil
+            return !native && row["state"] == "closed" && row["used_bytes"] == 0 ? "Recording deleted." : nil
         default: return nil
         }
     }
@@ -431,9 +450,13 @@ final class ChatWorkspaceReview: ObservableObject {
     struct Selection: Equatable {
         var checkout = J.null
         var branch = J.null
+        var project = J.null
+
+        var isEmpty: Bool { checkout.isNull && branch.isNull }
 
         static func == (left: Selection, right: Selection) -> Bool {
-            left.checkout.sameChatRow(right.checkout) && left.branch.sameChatRow(right.branch)
+            left.checkout.sameChatRow(right.checkout) && left.branch.sameChatRow(right.branch) &&
+                left.project.sameChatRow(right.project)
         }
     }
 
@@ -447,6 +470,7 @@ final class ChatWorkspaceReview: ObservableObject {
     // Changed evidence hides a reply until the user checks again.
     struct Context: Equatable {
         let origin: Origin
+        let project: J
         let evidence: [J]
         let query: J
     }
@@ -460,6 +484,7 @@ final class ChatWorkspaceReview: ObservableObject {
     @Published private var checked: Checked?
     @Published private var notes: [Scope: String] = [:]
     @Published private var selections: [Scope: Selection] = [:]
+    @Published private var clearedReasons: [Scope: String] = [:]
     @Published private(set) var checking = false
     @Published private(set) var failure: String?
     private var attempt = UUID()
@@ -487,7 +512,7 @@ final class ChatWorkspaceReview: ObservableObject {
         let tasks = model.state["tasks"].items.filter { sharing.contains($0["project_id"].text) }.map { task -> J in
             ["id": task["id"], "version": task["version"]]
         }
-        return Context(origin: origin, evidence: [project.chatProjectReview, .array(chats), .array(tasks)],
+        return Context(origin: origin, project: project.chatProjectReview, evidence: [.array(chats), .array(tasks)],
                        query: J.chatReviewQuery(project: project, checkout: origin.selection.checkout))
     }
 
@@ -500,8 +525,29 @@ final class ChatWorkspaceReview: ObservableObject {
     func setNote(_ text: String, for scope: Scope) { notes[scope] = text.isEmpty ? nil : text }
 
     func selection(for scope: Scope) -> Selection { selections[scope] ?? Selection() }
-    func select(checkout: J, for scope: Scope) { selections[scope, default: Selection()].checkout = checkout }
-    func select(branch: J, for scope: Scope) { selections[scope, default: Selection()].branch = branch }
+    func clearedReason(for scope: Scope) -> String? { clearedReasons[scope] }
+
+    func select(checkout: J, for context: Context) {
+        var selection = context.origin.selection
+        selection.checkout = checkout
+        choose(selection, for: context)
+    }
+
+    func select(branch: J, for context: Context) {
+        var selection = context.origin.selection
+        selection.branch = branch
+        choose(selection, for: context)
+    }
+
+    func clearSelections(for context: Context) { choose(Selection(), for: context) }
+
+    private func choose(_ selection: Selection, for context: Context, cleared reason: String? = nil) {
+        guard let scope = context.origin.scope else { return }
+        var selection = selection
+        selection.project = selection.isEmpty ? .null : context.project
+        selections[scope] = selection
+        clearedReasons[scope] = reason
+    }
 
     func clearStatus() {
         attempt = UUID()
@@ -513,13 +559,30 @@ final class ChatWorkspaceReview: ObservableObject {
     func check(_ model: DesktopModel) async {
         clearStatus()
         guard let context = self.context(in: model) else { return }
+        let selection = context.origin.selection
+        if !selection.isEmpty, !selection.project.sameChatRow(context.project) {
+            choose(Selection(), for: context, cleared: "The project changed, so the earlier selection was cleared. Choose again.")
+            return
+        }
         let token = attempt
         checking = true
         do {
             let reply = try await model.read(DesktopRequest.chatReviewPath, body: context.query)
             guard token == attempt else { return }
             guard context == self.context(in: model) else { throw CancellationError() }
-            checked = Checked(context: context, reply: reply, date: Date())
+            var kept = selection
+            if Self.outdated(selection.checkout, key: "path", in: reply["checkouts"].items, issue: reply["checkout_issue"]) {
+                kept.checkout = .null
+            }
+            if Self.outdated(selection.branch, key: "name", in: reply["branches"].items, issue: reply["branch_issue"]) {
+                kept.branch = .null
+            }
+            if kept == selection {
+                checked = Checked(context: context, reply: reply, date: Date())
+            } else {
+                // The changed selection starts another check, so this reply is no longer shown.
+                choose(kept, for: context, cleared: "A selected checkout or branch changed, so that selection was cleared. Choose again.")
+            }
         } catch {
             guard token == attempt else { return }
             failure = error is CancellationError ? "The workspace changed during this check. Choose Check again." :
@@ -528,10 +591,17 @@ final class ChatWorkspaceReview: ObservableObject {
         checking = false
     }
 
+    // A row missing from a limited or unreadable list may still exist, so that choice stays unverified.
+    nonisolated private static func outdated(_ selected: J, key: String, in rows: [J], issue: J) -> Bool {
+        guard !selected.isNull else { return false }
+        if let row = rows.first(where: { $0[key].sameChatBytes(selected[key]) }) { return !row.sameChatRow(selected) }
+        return issue.isNull || issue == "changed"
+    }
+
     nonisolated static func hold(_ selected: J, key: String, in rows: [J], issue: J) -> String? {
         guard !selected.isNull else { return nil }
         guard let row = rows.first(where: { $0[key].sameChatBytes(selected[key]) }) else {
-            return "This selection is missing from the latest check. Check again or choose another."
+            return "This selection isn’t in the partial list, so its current state is unknown. Check again or choose another."
         }
         if !row.sameChatRow(selected) { return "This selection changed. Review the current entry and choose it again." }
         return issue.oneOf("changed", "unavailable") ? "This selection couldn’t be fully checked. Check again." : nil

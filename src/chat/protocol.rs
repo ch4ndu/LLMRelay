@@ -1,3 +1,4 @@
+use super::{native, native_workspace};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::IgnoredAny, Deserialize, Serialize};
@@ -64,6 +65,29 @@ pub(super) enum Command {
         path: Option<String>,
         allow_limited: bool,
     },
+    OpenNativeClaude {
+        operation_id: String,
+        expected_version: i64,
+        title: String,
+        profile: Profile,
+        location: native_workspace::Selection,
+        consent: native::Consent,
+    },
+    OpenNativeShell {
+        operation_id: String,
+        expected_version: i64,
+        title: String,
+        location: native_workspace::Selection,
+        consent: native::Consent,
+    },
+    ContinueNativeClaude {
+        operation_id: String,
+        expected_version: i64,
+        title: String,
+        profile: Profile,
+        prior: native::Prior,
+        consent: native::Consent,
+    },
     Close(Target),
     Pause(Target),
     Resume(Target),
@@ -115,13 +139,65 @@ impl Command {
                 }
                 _ => false,
             },
+            Self::OpenNativeClaude {
+                profile,
+                location,
+                consent,
+                ..
+            } => native::profiles().contains(profile) && location.valid() && consent.valid(),
+            Self::OpenNativeShell {
+                location, consent, ..
+            } => location.valid() && consent.valid(),
+            Self::ContinueNativeClaude {
+                profile, consent, ..
+            } => native::profiles().contains(profile) && consent.valid(),
             _ => true,
         }
     }
 
+    // The reviewed settings version and title of any command that starts a process.
+    pub(super) fn opening(&self) -> Option<(i64, &str)> {
+        match self {
+            Self::Open {
+                expected_version,
+                title,
+                ..
+            }
+            | Self::OpenNativeClaude {
+                expected_version,
+                title,
+                ..
+            }
+            | Self::OpenNativeShell {
+                expected_version,
+                title,
+                ..
+            }
+            | Self::ContinueNativeClaude {
+                expected_version,
+                title,
+                ..
+            } => Some((*expected_version, title.as_str())),
+            _ => None,
+        }
+    }
+
+    pub(super) fn native(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenNativeClaude { .. }
+                | Self::OpenNativeShell { .. }
+                | Self::ContinueNativeClaude { .. }
+        )
+    }
+
     pub(super) fn id(&self) -> &str {
         match self {
-            Self::Open { operation_id, .. } | Self::Limits { operation_id, .. } => operation_id,
+            Self::Open { operation_id, .. }
+            | Self::OpenNativeClaude { operation_id, .. }
+            | Self::OpenNativeShell { operation_id, .. }
+            | Self::ContinueNativeClaude { operation_id, .. }
+            | Self::Limits { operation_id, .. } => operation_id,
             Self::Close(t) | Self::Pause(t) | Self::Resume(t) | Self::DeleteRecording(t) => {
                 &t.operation_id
             }
@@ -172,6 +248,7 @@ pub(super) struct Read {
 pub(super) enum Action {
     Attach,
     Message,
+    Input,
     Resize,
     Detach,
 }
@@ -186,6 +263,8 @@ pub(super) struct Terminal {
     pub sequence: i64,
     pub expected_attachment_revision: Option<i64>,
     pub expected_output: Option<i64>,
+    // Names the reviewed foreground job of a native terminal.
+    pub expected_job: Option<i64>,
     pub data: Option<String>,
     pub rows: Option<u16>,
     pub columns: Option<u16>,
@@ -198,10 +277,11 @@ impl Terminal {
             serde_json::from_value(body).map_err(|_| anyhow::anyhow!("Invalid chat action."))?;
         let valid = match action.kind {
             Action::Attach => {
-                count == 7
+                count == 7 + usize::from(action.expected_job.is_some())
                     && action.expected_attachment_revision.is_some()
                     && action.expected_output.is_some()
             }
+            Action::Input => count == 6 && action.data.is_some(),
             Action::Message => {
                 count == 7 && action.expected_output.is_some() && action.data.is_some()
             }

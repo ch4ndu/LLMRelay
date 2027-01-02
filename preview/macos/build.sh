@@ -3,7 +3,7 @@ set -eu
 umask 077
 export LC_ALL=C PATH=/usr/bin:/bin
 # Set only after review, to the digest declines.sh expects. Empty refuses every mode.
-reviewed_proof='8fee1262e5a592703e7f4c686674f1bbf2877f5cc099b31a3620c921de198413'
+reviewed_proof='1138247c412da8df9e1332e08c0c78ae1baf0ef6fb5081eea1e0565d87b6bd30'
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 cd "$root"
 if [ "$#" -ne 1 ]; then
@@ -129,8 +129,8 @@ def reviewed_pins(files):
     # Only shared sources can carry an exception, and each one must change its source.
     if not outputs or any(inputs.get(f'macos/{name}') in (None, value) for name, value in outputs.items()):
         refuse('a projection has no changed shared source')
-    if len(inputs) != 137 or len(outputs) != 27 or {name for name, value in outputs.items() if value == EMPTY} != OMITTED:
-        refuse('expected 137 inputs, 25 changed sources and the two reviewed omissions')
+    if len(inputs) != 139 or len(outputs) != 27 or {name for name, value in outputs.items() if value == EMPTY} != OMITTED:
+        refuse('expected 139 inputs, 25 changed sources and the two reviewed omissions')
     return outputs
 
 
@@ -190,8 +190,8 @@ def swift_sources(files):
             or fixture != sorted([*preview, 'scripts/check-macos-fixtures.swift'])):
         refuse('unexpected Preview fixture inputs')
     if (any(paths != sorted(set(paths)) for paths in (production, preview, fixture))
-            or (len(shared), len(production), len(preview), len(fixture)) != (102, 107, 109, 110)):
-        refuse('expected 102 shared, 5 production and 7 Preview sources')
+            or (len(shared), len(production), len(preview), len(fixture)) != (104, 109, 111, 112)):
+        refuse('expected 104 shared, 5 production and 7 Preview sources')
     leaves = {path for path in files if path.startswith('macos/')}
     resources = {path for path in leaves if path.startswith('macos/Icons/')} | {'macos/Info.plist', PLIST, ENTITLEMENTS, ROUTES}
     if leaves != {*production, *preview, *resources}:

@@ -2,9 +2,11 @@ use crate::config::InstancePaths;
 use crate::control::{
     ReaderConnection, ReaderFailure, ReaderReply, ReaderRequest, MAX_READER_REQUEST_BYTES,
 };
-use crate::operations::application_reads::{decode_object, Access, ReadQuery, ReadRefusal};
+use crate::operations::application_reads::{
+    decode_object, Access, Category, ReadQuery, ReadRefusal, Selection,
+};
 use anyhow::{bail, ensure, Context, Result};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -19,6 +21,10 @@ const STATUS_AFTER: Duration = Duration::from_secs(45);
 Then enter one JSON request per line, for example:
   {\"kind\":\"status\"}
   {\"kind\":\"read\",\"query\":{\"operation\":\"list\",\"category\":\"tasks\"}}
+To ask for task details as well, name each category you need:
+  agentpane read --tasks --details attempts,checks
+Access ends when anything in a shared category changes. Details can change often while agents work, for example when a task moves to its next phase or a decision is delivered. For steadier access, ask for tasks only. A category with more than 256 entries cannot be shared.
+Project knowledge, memory, reports, messages, commands and file locations are never shared.
 Closing the command ends its access. Each new command needs a new approval."
 )]
 pub(super) struct ReadArgs {
@@ -27,7 +33,10 @@ pub(super) struct ReadArgs {
     /// Ask for task titles, status, priority and shared dependencies.
     #[arg(long)]
     tasks: bool,
-    /// Ask to search the shared names and titles.
+    /// Ask for more facts about shared tasks. Separate categories with commas.
+    #[arg(long, value_enum, value_delimiter = ',', requires = "tasks")]
+    details: Vec<DetailChoice>,
+    /// Ask to search the shared information.
     #[arg(long)]
     search: bool,
     /// Ask for structured export.
@@ -36,6 +45,32 @@ pub(super) struct ReadArgs {
     /// Print the answer to one JSON query after approval, then exit.
     #[arg(long, value_name = "QUERY")]
     once: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DetailChoice {
+    /// Phase, status and creation time of each attempt.
+    Attempts,
+    /// Your recorded tool decisions, without the command.
+    Decisions,
+    /// Role, phase and status of each agent session.
+    Activity,
+    /// Whether each attempt uses a separate copy, and its recorded state.
+    Workspaces,
+    /// Outcome and finish time of past checks.
+    Checks,
+}
+
+impl From<DetailChoice> for Category {
+    fn from(choice: DetailChoice) -> Self {
+        match choice {
+            DetailChoice::Attempts => Self::Attempts,
+            DetailChoice::Decisions => Self::Decisions,
+            DetailChoice::Activity => Self::Activity,
+            DetailChoice::Workspaces => Self::Workspaces,
+            DetailChoice::Checks => Self::Checks,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -95,7 +130,7 @@ enum Waited {
 }
 
 impl ReadSession {
-    async fn open(paths: &InstancePaths, access: Access) -> Result<(Self, ReaderReply)> {
+    async fn open(paths: &InstancePaths, access: Selection) -> Result<(Self, ReaderReply)> {
         let mut session = Self {
             connection: ReaderConnection::connect(&paths.control_socket).await?,
             status_due: Instant::now(),
@@ -167,12 +202,12 @@ fn command_request(line: &[u8]) -> Result<ReaderRequest> {
     }
 }
 
-fn once_request(query: &str, access: Access) -> Result<ReaderRequest> {
+fn once_request(query: &str, access: impl Into<Selection>) -> Result<ReaderRequest> {
     const GUIDANCE: &str = "Pass one JSON object of at most 16 KiB to --once";
     let query: ReadQuery = decode_object(query.as_bytes()).ok().context(GUIDANCE)?;
     ensure!(
         query.permitted_by(access),
-        "Add --tasks, --search or --export for the information this query needs"
+        "Add --tasks, --details, --search or --export for the information this query needs"
     );
     let request = ReaderRequest::Read { query };
     // The request wraps the query, so a query near the limit may not fit.
@@ -189,6 +224,10 @@ pub(super) async fn read(args: ReadArgs) -> Result<()> {
         search: args.search,
         export: args.export,
     };
+    let details: Vec<Category> = args.details.into_iter().map(Category::from).collect();
+    let access = Selection::new(access, &details)
+        .ok()
+        .context("Name each --details category once, together with --tasks")?;
     let once = args
         .once
         .map(|query| once_request(&query, access))
@@ -300,14 +339,22 @@ enum McpAccess {
 
 fn mcp_tools() -> Value {
     let flag = |description: &str| json!({"type":"boolean","description":description});
+    let categories = [
+        &[Category::Project, Category::Tasks][..],
+        &Category::DETAILS,
+    ]
+    .concat();
     json!([
         {"name":"request_access",
          "description":"Ask the user to share one project's information. Show the user the returned label so they can compare it in AgentPane on their Mac. Only the user can approve. Works once per server process.",
          "inputSchema":{"type":"object","required":["tasks","search","export"],"additionalProperties":false,
             "properties":{
                 "tasks":flag("Ask for task titles, status, priority and dependencies between shared tasks. False asks for the project name only."),
-                "search":flag("Ask to search the shared names and titles."),
-                "export":flag("Ask for structured export.")}}},
+                "search":flag("Ask to search the shared information."),
+                "export":flag("Ask for structured export."),
+                "details":{"type":"array","uniqueItems":true,
+                    "items":{"type":"string","enum":Category::DETAILS},
+                    "description":"Optional facts about shared tasks. Requires tasks. Omit it for tasks only. attempts has phase, status and creation time. decisions has the user's recorded tool choices without the command. activity has each agent session's role, phase and status. workspaces has the kind of workspace and its state. checks has past outcomes, not current verification. Access ends when anything in a requested category changes, including a phase change or a decision's delivery, so ask only for what you need. A category with more than 256 entries cannot be shared. Project knowledge, memory and reports are never available."}}}},
         {"name":"access_status",
          "description":"Check whether the user has decided and how long access lasts.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
@@ -316,7 +363,7 @@ fn mcp_tools() -> Value {
          "inputSchema":{"type":"object","required":["operation","category"],"additionalProperties":false,
             "properties":{
                 "operation":{"type":"string","enum":["list","detail","search","export"]},
-                "category":{"type":"string","enum":["project","tasks"]},
+                "category":{"type":"string","enum":categories},
                 "reference":{"type":"string","description":"Required for detail only."},
                 "text":{"type":"string","description":"Required for search only. At most 128 bytes."},
                 "cursor":{"type":"string","description":"A next_cursor from the same operation and search."}}}}
@@ -555,6 +602,26 @@ mod tests {
                 json!({"tasks":true,"search":false,"export":false,"history":true}),
                 false,
             ),
+            (
+                json!({"tasks":true,"search":false,"export":false,"details":["checks","attempts"]}),
+                true,
+            ),
+            (
+                json!({"tasks":false,"search":false,"export":false,"details":["checks"]}),
+                false,
+            ),
+            (
+                json!({"tasks":true,"search":false,"export":false,"details":["checks","checks"]}),
+                false,
+            ),
+            (
+                json!({"tasks":true,"search":false,"export":false,"details":["knowledge"]}),
+                false,
+            ),
+            (
+                json!({"tasks":true,"search":false,"export":false,"details":null}),
+                false,
+            ),
         ] {
             let opened = json!({"kind":"open","access":access});
             assert_eq!(
@@ -563,6 +630,13 @@ mod tests {
             );
             let tool = tool_request(&json!({"name":"request_access","arguments":access}));
             assert_eq!(tool.is_ok(), accepted);
+        }
+        let checks = Selection::new(tasks, &[Category::Checks])?;
+        assert_eq!(json!(checks)["details"], json!(["checks"]));
+        assert_eq!(json!(Selection::from(tasks)), json!(tasks));
+        for (category, permitted) in [("checks", true), ("decisions", false)] {
+            let query = json!({"operation":"list","category":category}).to_string();
+            assert_eq!(once_request(&query, checks).is_ok(), permitted);
         }
         for (refusal, explained) in [
             (ReadRefusal::Full, true),

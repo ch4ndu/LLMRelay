@@ -1482,6 +1482,37 @@ exit 1
                 return Ok(());
             }
             if !discard {
+                if !legacy {
+                    let lock = admin.join("locked");
+                    let original = fs::read(&lock)?;
+                    let (ready, resume) = recovered.store.cleanup.pause_at("before-publication");
+                    std::thread::scope(|scope| -> Result<()> {
+                        let lock = &lock;
+                        let update = scope.spawn(move || -> Result<()> {
+                            ready.recv_timeout(std::time::Duration::from_secs(30))?;
+                            fs::write(lock, "personal")?;
+                            resume.send(())?;
+                            Ok(())
+                        });
+                        let result = recovered.execute_human_command(&command)?;
+                        update.join().unwrap()?;
+                        assert_eq!(result.state, "cleanup_held");
+                        Ok(())
+                    })?;
+                    assert_eq!(fs::read(&lock)?, b"personal");
+                    assert!(task_root.join("user-note").is_file());
+                    workspace::cleanup::require_live(&*recovered.store.lock()?, "task")?;
+                    fs::write(&lock, original)?;
+                    let renewed = query()?;
+                    assert_eq!(renewed["actions"], json!(["delete"]));
+                    command = HumanCommand::CleanupWorkspace {
+                        operation_id: Uuid::new_v4().to_string(),
+                        task_id: "task".into(),
+                        expected_version: version,
+                        action: "delete".into(),
+                        review_key: renewed["review_key"].as_str().unwrap().into(),
+                    };
+                }
                 workspace::branch::INTERRUPT_AFTER.set("workspace-root");
                 assert_eq!(
                     during_cleanup(&recovered, "removing", || recovered
@@ -1491,6 +1522,9 @@ exit 1
                 );
                 assert!(recovered.store.cleanup.prepare(&repo.identity)?.is_some());
                 assert!(!task_root.try_exists()? && admin.is_dir());
+                let before = fs::read(admin.join("locked")).ok();
+                assert!(workspace::cleanup::protect_registrations(&recovered).is_err());
+                assert_eq!(fs::read(admin.join("locked")).ok(), before);
                 let archive = HumanCommand::Archive {
                     operation_id: Uuid::new_v4().to_string(),
                     task_id: "task".into(),

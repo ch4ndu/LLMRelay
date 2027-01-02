@@ -8,10 +8,39 @@ actor PreviewChat {
         var recordingNext: Int64?
         var remaining = Data()
         var nextReply = 0
+        let native: J?
+        var line = 0
 
-        init(output: Data, revision: Int64) {
+        init(output: Data, revision: Int64, native: J?) {
             self.output = output
             self.revision = revision
+            self.native = native
+        }
+
+        // Only echoes the sample's own typing. Nothing leaves the Preview.
+        func echo(_ input: String) {
+            let shell = native?["mode"] == "shell"
+            let prompt = shell ? "tides % " : "❯ "
+            var shown = ""
+            for scalar in input.unicodeScalars {
+                switch scalar.value {
+                case 13:
+                    shown += "\r\n" + (line == 0 ? "" : shell ? "Sample only. No command ran.\r\n" :
+                        "Sample only. Claude wasn’t contacted.\r\n") + prompt
+                    line = 0
+                case 3:
+                    shown += "^C\r\n" + prompt
+                    line = 0
+                case 127 where line > 0:
+                    shown += "\u{8} \u{8}"
+                    line -= 1
+                case 32...126:
+                    shown.unicodeScalars.append(scalar)
+                    line += 1
+                default: break
+                }
+            }
+            remaining.append(Data(shown.utf8))
         }
 
         func reviewed(_ frame: J) -> Bool {
@@ -31,9 +60,10 @@ actor PreviewChat {
         seed = snapshot.state
         for (target, output) in snapshot.chatOutput {
             let row = target.row(in: snapshot.state)
-            guard let revision = row["attachment_revision"].number, row["used_bytes"].number == Int64(output.count)
+            guard let revision = row["attachment_revision"].number,
+                  row["used_bytes"].number == (row.nativeChat == nil ? Int64(output.count) : 0)
             else { throw DesktopError.invalid }
-            threads[target] = Conversation(output: output, revision: revision)
+            threads[target] = Conversation(output: output, revision: revision, native: row.nativeChat)
         }
     }
 
@@ -59,6 +89,7 @@ actor PreviewChat {
         for index in rows.indices {
             guard let thread = threads[ChatTarget(rows[index])] else { throw DesktopError.invalid }
             rows[index]["attachment_revision"] = .int(thread.revision)
+            guard thread.native == nil else { continue }
             rows[index]["used_bytes"] = .int(Int64(thread.output.count))
             used += Int64(thread.output.count)
         }
@@ -81,7 +112,7 @@ actor PreviewChat {
               let offset = Int(exactly: cursor) else { throw DesktopError.invalid }
         let thread = try conversation(query, target: target)
         let live = query["mode"] == "live"
-        guard offset <= thread.output.count else { throw DesktopError.stale }
+        guard live || thread.native == nil, offset <= thread.output.count else { throw DesktopError.stale }
         if live {
             guard target.row(in: seed)["state"] == "open", cursor == 0 || cursor == thread.presented else {
                 throw DesktopError.stale
@@ -98,7 +129,10 @@ actor PreviewChat {
         let more = offset + bytes.count < thread.output.count
         var page: J = ["chat_id": query["chat_id"], "epoch": query["epoch"], "cursor": query["cursor"],
                        "data": .string(bytes.base64EncodedString()), "next": .int(next), "more": .bool(more), "gap": false]
-        if live {
+        if live, thread.native != nil {
+            page["job"] = .int(Self.job)
+            page["input_ready"] = true
+        } else if live {
             page["turn_pending"] = .bool(thread.remaining.count > (streaming ? bytes.count : 0))
         }
         guard page.chatChunk(for: query) == bytes else { throw DesktopError.invalid }
@@ -132,12 +166,15 @@ actor PreviewChat {
               binding.uuid.6 >> 4 == 4, binding.uuid.8 & 0xc0 == 0x80 else { throw DesktopError.invalid }
         let thread = try conversation(frame, target: target)
         let row = target.row(in: seed)
-        guard seed["chat"]["available"].flag, row["state"] == "open", row["keyboard_available"].flag else {
+        let native = thread.native != nil
+        guard native || seed["chat"]["available"].flag, row["state"] == "open", row["keyboard_available"].flag else {
             throw DesktopError.unavailable
         }
+        guard request.kind != (native ? "message" : "input") else { throw DesktopError.unsupported }
         try Task.checkCancellation()
         if request.kind == "attach" {
-            guard frame["expected_attachment_revision"].number == thread.revision, thread.reviewed(frame),
+            guard frame.fields["expected_job"] == (native ? J.int(Self.job) : nil),
+                  frame["expected_attachment_revision"].number == thread.revision, thread.reviewed(frame),
                   usedBindings.count < 8192, !usedBindings.contains(binding) else { throw DesktopError.stale }
             // A lost detach on a switch cannot leave a second keyboard owner.
             if let old = owner, old.target != target, let other = threads[old.target] {
@@ -166,6 +203,11 @@ actor PreviewChat {
                 try Task.checkCancellation()
                 thread.remaining = bytes
                 thread.nextReply = (thread.nextReply + 1) % Self.replies.count
+            case "input":
+                guard let bytes = Data(base64Encoded: frame["data"].text),
+                      Int64(thread.output.count + thread.remaining.count + 64 * bytes.count) <= J.chatMiB
+                else { throw DesktopError.tooLarge }
+                thread.echo(String(decoding: bytes, as: UTF8.self))
             case "resize", "detach":
                 break
             default:
@@ -177,6 +219,7 @@ actor PreviewChat {
                 "binding": frame["binding"], "sequence": frame["sequence"]]
     }
 
+    private static let job: Int64 = 1
     private static let replies = [
         "Try “North Pier · 00:15”. Keep the date on its own line.",
         """

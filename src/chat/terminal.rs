@@ -1,5 +1,6 @@
 use super::{
     launch,
+    native_terminal::{Foreground, Keyboard},
     protection::Launch,
     protocol::{Action, Conversation, Mode, Read, Terminal, STOPPED},
     recording,
@@ -75,8 +76,18 @@ impl Live {
         }
     }
 
+    pub(super) fn foreground_group(&self) -> i32 {
+        unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) }
+    }
+
+    // A native terminal can have another job in front. Its keyboard checks that job.
     pub fn foreground(&self) -> bool {
-        unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) == self.anchor.process_group_id }
+        let group = self.foreground_group();
+        if self.plan.native.is_some() {
+            group > 0
+        } else {
+            group == self.anchor.process_group_id
+        }
     }
     fn output_pending(&self) -> bool {
         let mut fd = libc::pollfd {
@@ -109,6 +120,7 @@ impl Live {
                 && !crate::workflow::start::restore_held(db)?,
             "Chat input is paused."
         );
+        // A native key relies on the lease triggers instead of this wider query.
         if matches!(request.kind, Action::Attach | Action::Message) {
             self.plan.check_lease(db, &request.chat_id)?;
         }
@@ -142,6 +154,10 @@ impl Live {
             || app.is_draining()
         {
             screen.invalidate();
+            ensure!(
+                self.plan.native.is_none(),
+                "The terminal changed. Take the keyboard again."
+            );
             anyhow::bail!("Claude or the foreground terminal changed. No input was sent.");
         }
         ensure!(request.data.is_none(), "Unexpected input.");
@@ -170,6 +186,8 @@ enum Observation {
 pub(super) struct Screen {
     pub(super) conversation: Conversation,
     pub(super) input: Option<Arc<std::process::ChildStdin>>,
+    // Present only for a native terminal, which has no message stream.
+    pub(super) keyboard: Option<Keyboard>,
     tail: VecDeque<u8>,
     end: i64,
     owner: Option<Owner>,
@@ -180,6 +198,12 @@ pub(super) struct Screen {
 }
 
 impl Screen {
+    pub(super) fn new(native: bool) -> Self {
+        Self {
+            keyboard: native.then(Keyboard::default),
+            ..Self::default()
+        }
+    }
     pub(super) fn observe(&mut self, at: SystemTime) {
         self.record_observation(Observation::Direct(at));
     }
@@ -201,7 +225,7 @@ impl Screen {
     pub(super) fn observation_expired(&self) -> bool {
         self.observed.is_some() && !self.fresh()
     }
-    fn fresh(&self) -> bool {
+    pub(super) fn fresh(&self) -> bool {
         self.observed.is_some_and(|observation| match observation {
             Observation::Direct(at) => at.elapsed().is_ok_and(|age| age < Duration::from_secs(4)),
             Observation::Shared(at) => at.fresh(),
@@ -214,6 +238,55 @@ impl Screen {
         self.lose_observation();
         self.input = None;
         self.conversation.stop();
+        if let Some(keyboard) = &mut self.keyboard {
+            keyboard.ended = true;
+        }
+    }
+    pub(super) fn stopped(&self) -> bool {
+        self.keyboard
+            .as_ref()
+            .map_or_else(|| self.conversation.stopped(), |keyboard| keyboard.ended)
+    }
+    // A limited chat may end cleanly only between replies.
+    pub(super) fn can_end(&self) -> bool {
+        self.keyboard.is_some() || self.conversation.ready()
+    }
+    pub(super) fn observe_job(&mut self, live: &Live, foreground: &Foreground) {
+        if self
+            .keyboard
+            .as_mut()
+            .is_some_and(|keyboard| keyboard.observe(live, foreground))
+        {
+            self.invalidate();
+        }
+    }
+    pub(super) fn check_job(&mut self, live: &Live) {
+        if self
+            .keyboard
+            .as_mut()
+            .is_some_and(|keyboard| keyboard.check(live))
+        {
+            self.invalidate();
+        }
+    }
+    pub(super) fn owns(
+        &self,
+        peer: &PeerProcessIdentity,
+        request: &Terminal,
+        revision: i64,
+    ) -> bool {
+        self.owner.as_ref().is_some_and(|owner| {
+            owner.peer == *peer && owner.revision == revision && owner.binding == request.binding
+        })
+    }
+    pub(super) fn release(&mut self, peer: &PeerProcessIdentity, binding: &str) {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.peer == *peer && owner.binding == binding)
+        {
+            self.invalidate();
+        }
     }
     fn detach_peer(&mut self, peer: &PeerProcessIdentity) -> bool {
         let owned = self.owner.as_ref().is_some_and(|owner| owner.peer == *peer);
@@ -223,6 +296,10 @@ impl Screen {
         owned
     }
     pub(super) fn receive(&mut self, bytes: &[u8]) -> Result<Option<String>> {
+        if self.keyboard.is_some() {
+            self.output(bytes);
+            return Ok(None);
+        }
         // Publish readiness and the corresponding output under the same screen lock.
         let display = self.conversation.receive(bytes)?;
         if let Some(text) = &display {
@@ -261,7 +338,12 @@ impl Screen {
             self.end,
             request.cursor < first,
         );
-        page["turn_pending"] = Value::Bool(self.conversation.turn_pending());
+        if let Some(keyboard) = &self.keyboard {
+            page["job"] = keyboard.revision().into();
+            page["input_ready"] = (keyboard.ready() && self.fresh()).into();
+        } else {
+            page["turn_pending"] = Value::Bool(self.conversation.turn_pending());
+        }
         Ok(page)
     }
     pub(super) fn present(&mut self, peer: &PeerProcessIdentity, request: &Read) -> Result<Value> {
@@ -291,16 +373,31 @@ impl Screen {
         request: &Terminal,
         revision: i64,
     ) -> Result<()> {
+        // A program can repaint without pause. Native input follows an unbroken
+        // display of this job, while a limited chat needs settled output.
+        let reviewed = match &self.keyboard {
+            Some(keyboard) => {
+                keyboard.ready()
+                    && request.expected_job == Some(keyboard.revision())
+                    && self.presented.as_ref().is_some_and(|(reader, next)| {
+                        reader == peer && request.expected_output == Some(*next)
+                    })
+            }
+            None => {
+                request.expected_job.is_none()
+                    && self.end > 0
+                    && request.expected_output == Some(self.end)
+                    && self
+                        .presented
+                        .as_ref()
+                        .is_some_and(|(reader, next)| reader == peer && *next == self.end)
+            }
+        };
         ensure!(
             self.fresh()
                 && request.sequence == 0
                 && request.expected_attachment_revision == Some(revision)
-                && self.end > 0
-                && request.expected_output == Some(self.end)
-                && self
-                    .presented
-                    .as_ref()
-                    .is_some_and(|(reader, next)| reader == peer && *next == self.end)
+                && reviewed
                 && request.data.is_none()
                 && request.rows.is_none()
                 && request.columns.is_none()
@@ -314,6 +411,9 @@ impl Screen {
             sequence: 0,
             revision: revision + 1,
         });
+        if let Some(keyboard) = &mut self.keyboard {
+            keyboard.writing = false;
+        }
         Ok(())
     }
     pub(super) fn advance(
@@ -334,6 +434,16 @@ impl Screen {
         if owner.sequence.checked_add(1) != Some(request.sequence) {
             self.invalidate();
             anyhow::bail!("Terminal sequence changed. Attach again without replaying input.")
+        }
+        if matches!(request.kind, Action::Input)
+            && !(self.keyboard.as_ref().is_some_and(|k| !k.writing)
+                && self
+                    .presented
+                    .as_ref()
+                    .is_some_and(|(reader, _)| reader == peer))
+        {
+            self.invalidate();
+            anyhow::bail!("Terminal input was out of order. Take the keyboard again.");
         }
         if matches!(request.kind, Action::Message)
             && (self.end == 0
@@ -416,7 +526,7 @@ pub(crate) fn apply_observation_status(runtime: &Runtime, chat: &mut Value) -> R
                 "Process monitoring is unavailable. Input is paused until monitoring resumes.";
             row["keyboard_available"] = false.into();
             row["keyboard_reason"] = warning.into();
-            if row["paused"] == false {
+            if row["paused"] == false || live.plan.native.is_some() {
                 let reason = row["reason"].as_str().unwrap_or_default();
                 row["reason"] = format!("{reason} {warning}").into();
             }
@@ -450,6 +560,10 @@ pub(super) fn read(app: &Application, peer: &PeerProcessIdentity, request: Read)
         return terminal.present(peer, &request);
     }
     let db = app.store.lock()?;
+    ensure!(
+        super::native::records_output(&db, &request.chat_id),
+        "AgentPane does not record this terminal."
+    );
     let (revision, version, end, gaps, paused, retained_end): (i64, i64, i64, i64, bool, i64) = db
         .query_row(
             "SELECT recording_revision,version,used_bytes+dropped_bytes,gaps,paused,
@@ -518,7 +632,12 @@ pub(super) fn send(
         binding.to_string() == request.binding && binding.get_version_num() == 4,
         "Use a new attachment."
     );
+    if handle.plan.native.is_some() {
+        let kind = super::native_terminal::send(app, &handle, peer, &request)?;
+        return Ok(reply(kind, &request));
+    }
     let identity = match request.kind {
+        Action::Input => anyhow::bail!("This chat accepts only complete messages."),
         Action::Detach => Ok(()),
         Action::Attach | Action::Message => handle
             .plan
@@ -601,31 +720,10 @@ pub(super) fn send(
             }
             drop(db);
             drop(screen);
-            // A lost detach on selection change must not leave an input owner behind.
-            let others = app
-                .chats
-                .live
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Chat inventory unavailable."))?
-                .iter()
-                .filter(|(id, _)| *id != &request.chat_id)
-                .map(|(id, other)| (id.clone(), other.clone()))
-                .collect::<Vec<_>>();
-            for (id, other) in others {
-                if other
-                    .terminal
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Terminal unavailable."))?
-                    .detach_peer(peer)
-                {
-                    app.store.lock()?.execute(
-                        "UPDATE chats SET attachment_revision=attachment_revision+1 WHERE id=?1",
-                        [id],
-                    )?;
-                }
-            }
+            release_others(app, peer, &request.chat_id)?;
             "attach"
         }
+        Action::Input => anyhow::bail!("This chat accepts only complete messages."),
         Action::Resize => {
             handle.resize(app, screen, db, peer, &request, revision)?;
             "resize"
@@ -644,8 +742,41 @@ pub(super) fn send(
             "detach"
         }
     };
-    Ok(
-        json!({"kind":kind,"chat_id":request.chat_id,"epoch":request.epoch,
-        "binding":request.binding,"sequence":request.sequence}),
-    )
+    Ok(reply(kind, &request))
+}
+
+fn reply(kind: &str, request: &Terminal) -> Value {
+    json!({"kind":kind,"chat_id":request.chat_id,"epoch":request.epoch,
+        "binding":request.binding,"sequence":request.sequence})
+}
+
+// A lost detach on selection change must not leave an input owner behind.
+pub(super) fn release_others(
+    app: &Application,
+    peer: &PeerProcessIdentity,
+    chat: &str,
+) -> Result<()> {
+    let others = app
+        .chats
+        .live
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Chat inventory unavailable."))?
+        .iter()
+        .filter(|(id, _)| *id != chat)
+        .map(|(id, other)| (id.clone(), other.clone()))
+        .collect::<Vec<_>>();
+    for (id, other) in others {
+        if other
+            .terminal
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Terminal unavailable."))?
+            .detach_peer(peer)
+        {
+            app.store.lock()?.execute(
+                "UPDATE chats SET attachment_revision=attachment_revision+1 WHERE id=?1",
+                [id],
+            )?;
+        }
+    }
+    Ok(())
 }

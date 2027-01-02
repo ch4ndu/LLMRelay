@@ -6,7 +6,7 @@ use crate::store::Store;
 use crate::workflow::board::VISIBLE_TASKS;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::{value::MapAccessDeserializer, DeserializeOwned, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -14,6 +14,9 @@ use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+mod activity;
+use activity::{DetailRow, Details};
 
 const PENDING_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const ACCESS_LIFETIME: Duration = Duration::from_secs(10 * 60);
@@ -47,6 +50,10 @@ pub(crate) enum ReadRefusal {
     StaleCursor,
     #[error("The project information could not be read within the sharing limits.")]
     Unreadable,
+    #[error("The {} category has more than {} entries in this project, so it cannot be shared. Start a new review without it or with just tasks.", .0.label(), activity::MAX_ROWS)]
+    CategoryFull(Category),
+    #[error("The selected information is over the sharing limits. Start a new review with fewer categories or just tasks.")]
+    SelectionFull,
     #[error("The shared information changed. Request a new review.")]
     Changed,
     #[error("This read access ended. Start a new request.")]
@@ -65,13 +72,22 @@ impl ReadRefusal {
             Self::NotFound => "not_found",
             Self::StaleCursor => "stale_cursor",
             Self::Unreadable => "unreadable",
+            Self::CategoryFull(_) | Self::SelectionFull => "over_limit",
             Self::Changed => "changed",
             Self::Ended => "ended",
         }
     }
 
+    /// A failed read keeps the grant. Only a view that no longer matches its review retires it.
+    fn retires_view(self) -> bool {
+        matches!(
+            self,
+            Self::Changed | Self::CategoryFull(_) | Self::SelectionFull
+        )
+    }
+
     pub(crate) fn ends_access(self) -> bool {
-        matches!(self, Self::Changed | Self::Ended)
+        self.retires_view() || self == Self::Ended
     }
 }
 
@@ -129,8 +145,7 @@ pub(crate) fn decode_object<T: DeserializeOwned>(input: &[u8]) -> Result<T, Read
 }
 
 /// Optional parts of a request. The project name is always shared.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Access {
     pub(crate) tasks: bool,
     pub(crate) search: bool,
@@ -150,6 +165,126 @@ impl Access {
 pub(crate) enum Category {
     Project,
     Tasks,
+    Attempts,
+    Decisions,
+    Activity,
+    Workspaces,
+    Checks,
+}
+
+impl Category {
+    /// Categories a request must name one by one, in their shared order.
+    pub(crate) const DETAILS: [Self; 5] = [
+        Self::Attempts,
+        Self::Decisions,
+        Self::Activity,
+        Self::Workspaces,
+        Self::Checks,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Project => "Project",
+            Self::Tasks => "Tasks",
+            Self::Attempts => "Task attempts",
+            Self::Decisions => "Tool decisions",
+            Self::Activity => "Agent sessions",
+            Self::Workspaces => "Workspaces",
+            Self::Checks => "Check results",
+        }
+    }
+}
+
+/// Everything one request or approval covers. Omitted details mean none were requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SelectionFields")]
+pub(crate) struct Selection {
+    #[serde(flatten)]
+    access: Access,
+    #[serde(
+        skip_serializing_if = "no_details",
+        serialize_with = "serialize_details"
+    )]
+    details: [bool; Category::DETAILS.len()],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectionFields {
+    tasks: bool,
+    search: bool,
+    export: bool,
+    #[serde(default)]
+    details: Vec<Category>,
+}
+
+impl TryFrom<SelectionFields> for Selection {
+    type Error = ReadRefusal;
+
+    fn try_from(fields: SelectionFields) -> Result<Self, ReadRefusal> {
+        let access = Access {
+            tasks: fields.tasks,
+            search: fields.search,
+            export: fields.export,
+        };
+        Self::new(access, &fields.details)
+    }
+}
+
+impl From<Access> for Selection {
+    fn from(access: Access) -> Self {
+        Self {
+            access,
+            details: Default::default(),
+        }
+    }
+}
+
+impl Selection {
+    /// Details describe shared tasks, so they need tasks and each may appear once.
+    pub(crate) fn new(access: Access, details: &[Category]) -> Result<Self, ReadRefusal> {
+        let mut selection = Self::from(access);
+        for category in details {
+            let position = Category::DETAILS
+                .iter()
+                .position(|detail| detail == category)
+                .filter(|position| access.tasks && !selection.details[*position])
+                .ok_or(ReadRefusal::Invalid)?;
+            selection.details[position] = true;
+        }
+        Ok(selection)
+    }
+
+    fn details(self) -> impl Iterator<Item = Category> {
+        Category::DETAILS
+            .into_iter()
+            .zip(self.details)
+            .filter_map(|(category, selected)| selected.then_some(category))
+    }
+
+    fn shares(self, category: Category) -> bool {
+        match category {
+            Category::Project => true,
+            Category::Tasks => self.access.tasks,
+            detail => self.details().any(|selected| selected == detail),
+        }
+    }
+
+    fn includes(self, other: Self) -> bool {
+        self.access.includes(other.access) && other.details().all(|detail| self.shares(detail))
+    }
+}
+
+fn no_details(details: &[bool; Category::DETAILS.len()]) -> bool {
+    !details.contains(&true)
+}
+
+fn serialize_details<S: Serializer>(
+    details: &[bool; Category::DETAILS.len()],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let selected = Category::DETAILS.iter().zip(details);
+    serializer.collect_seq(selected.filter_map(|(category, selected)| selected.then_some(category)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,13 +313,14 @@ pub(crate) enum ReadQuery {
 }
 
 impl ReadQuery {
-    pub(crate) fn permitted_by(&self, access: Access) -> bool {
+    pub(crate) fn permitted_by(&self, selection: impl Into<Selection>) -> bool {
+        let selection = selection.into();
         let (category, operation) = match self {
             Self::List { category, .. } | Self::Detail { category, .. } => (category, true),
-            Self::Search { category, .. } => (category, access.search),
-            Self::Export { category, .. } => (category, access.export),
+            Self::Search { category, .. } => (category, selection.access.search),
+            Self::Export { category, .. } => (category, selection.access.export),
         };
-        operation && (*category == Category::Project || access.tasks)
+        operation && selection.shares(*category)
     }
 }
 
@@ -208,6 +344,7 @@ struct TaskRow {
 enum Row<'a> {
     Project(&'a ProjectRow),
     Task(&'a TaskRow),
+    Detail(&'a DetailRow),
 }
 
 impl<'a> Row<'a> {
@@ -215,6 +352,7 @@ impl<'a> Row<'a> {
         match self {
             Self::Project(row) => &row.reference,
             Self::Task(row) => &row.reference,
+            Self::Detail(row) => &row.reference,
         }
     }
 
@@ -222,6 +360,7 @@ impl<'a> Row<'a> {
         match self {
             Self::Project(row) => &row.name,
             Self::Task(row) => &row.title,
+            Self::Detail(row) => &row.terms,
         }
     }
 }
@@ -294,6 +433,7 @@ fn known_lifecycle(value: &str) -> &'static str {
 struct View {
     project: ProjectRow,
     tasks: Vec<TaskRow>,
+    details: Vec<Details>,
     revision: String,
 }
 
@@ -302,8 +442,14 @@ impl View {
         store: &Store,
         project_id: &str,
         project_version: i64,
-        include_tasks: bool,
+        selection: Selection,
     ) -> Result<Self, ReadRefusal> {
+        // A tasks-only view keeps its original refusal, which does not end access.
+        let overflow = if selection.details().next().is_none() {
+            ReadRefusal::Unreadable
+        } else {
+            ReadRefusal::SelectionFull
+        };
         let reader = store.independent_reader()?;
         let mut connection = reader.lock()?;
         let snapshot = connection.savepoint()?;
@@ -320,27 +466,33 @@ impl View {
             reference: reference("project", project_id, project_id)?,
             name,
         };
-        let (sources, tasks) = if include_tasks {
-            task_rows(&snapshot, project_id)?
+        let (sources, tasks) = if selection.access.tasks {
+            task_rows(&snapshot, project_id, overflow)?
         } else {
             Default::default()
         };
+        let details = selection
+            .details()
+            .map(|category| activity::load(&snapshot, project_id, category))
+            .collect::<Result<Vec<_>, _>>()?;
         snapshot.commit()?;
         let material = serde_json::to_vec(&(
             "application-read-view-v1",
             project_id,
             project_version,
             &project,
-            include_tasks,
+            selection.access.tasks,
             &sources,
             &tasks,
+            &details,
         ))?;
         if material.len() > MAX_SCOPE_BYTES {
-            return Err(ReadRefusal::Unreadable);
+            return Err(overflow);
         }
         Ok(Self {
             project,
             tasks,
+            details,
             revision: hex::encode(Sha256::digest(&material)),
         })
     }
@@ -349,6 +501,12 @@ impl View {
         match category {
             Category::Project => vec![Row::Project(&self.project)],
             Category::Tasks => self.tasks.iter().map(Row::Task).collect(),
+            detail => self
+                .details
+                .iter()
+                .filter(|details| details.category == detail)
+                .flat_map(|details| details.rows.iter().map(Row::Detail))
+                .collect(),
         }
     }
 
@@ -437,7 +595,7 @@ impl View {
             category,
             revision: &self.revision,
             format: exporting.then_some("agentpane-application-read-v1"),
-            project: (exporting && category == Category::Tasks).then_some(&self.project),
+            project: (exporting && category != Category::Project).then_some(&self.project),
             total: rows.len(),
             rows: page,
             next_cursor: if next < rows.len() {
@@ -454,6 +612,7 @@ type TaskSources = Vec<(String, i64)>;
 fn task_rows(
     snapshot: &Connection,
     project_id: &str,
+    overflow: ReadRefusal,
 ) -> Result<(TaskSources, Vec<TaskRow>), ReadRefusal> {
     let mut statement = snapshot.prepare(&format!(
         "{VISIBLE_TASKS} SELECT t.id,t.version,t.title,t.priority,t.lifecycle FROM visible t
@@ -465,7 +624,7 @@ fn task_rows(
     let mut positions = HashMap::new();
     while let Some(row) = selected.next()? {
         if tasks.len() == MAX_TASKS {
-            return Err(ReadRefusal::Unreadable);
+            return Err(overflow);
         }
         let id: String = row.get(0)?;
         positions.insert(id.clone(), tasks.len());
@@ -495,7 +654,7 @@ fn task_rows(
         let dependency = tasks[dependency].reference.clone();
         bytes += dependency.len();
         if bytes > MAX_SCOPE_BYTES {
-            return Err(ReadRefusal::Unreadable);
+            return Err(overflow);
         }
         tasks[task].depends_on.push(dependency);
     }
@@ -508,7 +667,7 @@ pub(crate) struct Scope {
     secret: String,
     project_id: String,
     project_version: i64,
-    access: Access,
+    access: Selection,
     revision: String,
 }
 
@@ -535,8 +694,8 @@ pub(crate) struct ReaderStatus {
     pub(crate) kind: &'static str,
     pub(crate) label: String,
     pub(crate) state: ReadState,
-    pub(crate) requested: Access,
-    pub(crate) allowed: Option<Access>,
+    pub(crate) requested: Selection,
+    pub(crate) allowed: Option<Selection>,
     pub(crate) seconds_left: Option<u64>,
 }
 
@@ -546,7 +705,7 @@ struct ReviewedScope {
     project_id: String,
     review: String,
     revision: String,
-    access: Access,
+    access: Selection,
 }
 
 #[derive(Debug, Serialize)]
@@ -555,7 +714,7 @@ pub(crate) struct RequestRow {
     request: String,
     label: String,
     state: ReadState,
-    requested: Access,
+    requested: Selection,
     shared: Option<ReviewedScope>,
     seconds_left: Option<u64>,
 }
@@ -609,7 +768,7 @@ enum State {
 struct Entry<P> {
     id: String,
     label: String,
-    requested: Access,
+    requested: Selection,
     peer: Arc<P>,
     state: State,
 }
@@ -850,9 +1009,10 @@ impl<P> Registry<P> {
 
     pub(crate) fn open(
         self: &Arc<Self>,
-        requested: Access,
+        requested: impl Into<Selection>,
         peer: Arc<P>,
     ) -> Result<ReaderGuard<P>, ReadRefusal> {
+        let requested = requested.into();
         let mut live = self.lock();
         let now = self.now(&mut live)?;
         let until = now
@@ -943,7 +1103,7 @@ impl<P> Registry<P> {
             store,
             &scope.project_id,
             scope.project_version,
-            scope.access.tasks,
+            scope.access,
         )
         .and_then(|view| {
             if view.revision == scope.revision {
@@ -952,7 +1112,7 @@ impl<P> Registry<P> {
                 Err(ReadRefusal::Changed)
             }
         });
-        if matches!(loaded, Err(ReadRefusal::Changed)) {
+        if matches!(&loaded, Err(refusal) if refusal.retires_view()) {
             self.retire(id, scope);
         }
         loaded
@@ -986,15 +1146,16 @@ impl<P> Registry<P> {
         id: &str,
         project_id: String,
         project_version: i64,
-        access: Access,
+        access: impl Into<Selection>,
     ) -> Result<(Value, Handoff<P>), ReadRefusal> {
+        let access = access.into();
         let require_pending = |entry: &Entry<P>| match entry.state() {
             ReadState::Pending if entry.requested.includes(access) => Ok(()),
             ReadState::Pending => Err(ReadRefusal::Invalid),
             _ => Err(ReadRefusal::Ended),
         };
         self.with_entry(id, |entry, _| require_pending(entry))?;
-        let view = View::load(store, &project_id, project_version, access.tasks)?;
+        let view = View::load(store, &project_id, project_version, access)?;
         let scope = Arc::new(Scope {
             token: uuid::Uuid::new_v4().to_string(),
             secret: uuid::Uuid::new_v4().to_string(),
@@ -1003,7 +1164,7 @@ impl<P> Registry<P> {
             access,
             revision: view.revision.clone(),
         });
-        let category = if access.tasks {
+        let category = if access.access.tasks {
             Category::Tasks
         } else {
             Category::Project
@@ -1130,7 +1291,7 @@ pub(crate) enum AdminCommand {
         project_id: String,
         project_version: i64,
         #[serde(deserialize_with = "named_fields")]
-        access: Access,
+        access: Selection,
     },
     Read {
         request: String,
@@ -1274,8 +1435,9 @@ mod tests {
                VALUES('t10','t11','2026-01-01'),('t10','old','2026-01-01');",
         )?;
         let requests = Arc::new(Registry::<()>::default());
-        let grant = |access: Access| -> Result<ReaderGuard<()>, ReadRefusal> {
-            let guard = requests.open(ALL, Arc::new(()))?;
+        let everything = Selection::new(ALL, &Category::DETAILS)?;
+        let grant = |access: Selection| -> Result<ReaderGuard<()>, ReadRefusal> {
+            let guard = requests.open(everything, Arc::new(()))?;
             let (_, review) = requests.propose(&store, guard.id(), "p".into(), 1, access)?;
             requests.allow(guard.id(), &review.scope.token)?;
             Ok(guard)
@@ -1286,7 +1448,7 @@ mod tests {
                 .read(&store, guard.id(), Audience::Reader, &query)
                 .map(|(answer, _)| answer)
         };
-        let reader = grant(ALL)?;
+        let reader = grant(ALL.into())?;
         let first = read(&reader, json!({"operation":"list","category":"tasks"}))?;
         assert_eq!(first["total"], 30);
         assert_eq!(first["rows"].as_array().map(Vec::len), Some(25));
@@ -1338,10 +1500,13 @@ mod tests {
             assert_eq!(named_fields::<_, AdminCommand>(review).is_ok(), accepted);
         }
 
-        let project_only = grant(Access {
-            tasks: false,
-            ..ALL
-        })?;
+        let project_only = grant(
+            Access {
+                tasks: false,
+                ..ALL
+            }
+            .into(),
+        )?;
         let tasks = json!({"operation":"list","category":"tasks"});
         assert_eq!(
             read(&project_only, tasks.clone()),
@@ -1356,10 +1521,75 @@ mod tests {
             "UPDATE tasks SET lifecycle='in_progress',version=version+1 WHERE id='t10'",
             [],
         )?;
-        assert_eq!(read(&reader, tasks), Err(ReadRefusal::Changed));
+        assert_eq!(read(&reader, tasks.clone()), Err(ReadRefusal::Changed));
         assert_eq!(requests.status(reader.id())?.state, ReadState::Changed);
         let project = json!({"operation":"list","category":"project"});
         assert_eq!(read(&project_only, project.clone())?["total"], 1);
+
+        store.lock()?.execute_batch(
+            r#"INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+                 VALUES('a','t12','private','implementation','base',1,'running','2026-01-02T00:00:00Z','2026-01-02'),
+                       ('archived','old','private','planning','base',1,'done','2026-01-02T00:00:00Z','2026-01-02');
+               INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+                 VALUES('g','a','implementer','claude',1,1,'running','private','2026-01-02','2026-01-02');
+               INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
+                 VALUES('s','g','claude','private state','{}','private','private','2026-01-02','2026-01-02');
+               INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+                 VALUES('w','a','repo','/private','base','base',
+                   '{"workspace_mode":"isolated_worktree","workspace_ownership":"owned_worktree"}','ready','2026-01-02','2026-01-02');
+               INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,exit_code,created_at)
+                 VALUES('c','a','private','private','[]','/private','finished',0,'2026-01-02');
+               WITH actors(id,actor) AS (VALUES('human','authenticated_human'),('rule','human_rule'))
+               INSERT INTO permission_requests(id,hook_invocation_nonce,connection_nonce,provider,project_id,task_id,attempt_id,
+                   session_id,role_generation_id,role,service_boot_id,native_session_id,cwd,policy_fingerprint,tool_name,
+                   input_digest,input_json,created_at,deadline_at,state,revision,decision_kind,decision_actor,decided_at,updated_at)
+                 SELECT id,id,'private','claude','p','t12','a','s','g','implementer','private','private','/private','private',
+                   'Bash','private','{}','2026-01-02','2026-01-02','denied',2,'deny',actor,'2026-01-03T00:00:00Z','2026-01-03' FROM actors;"#,
+        )?;
+        let detailed = grant(everything)?;
+        let checks_only = grant(Selection::new(ALL, &[Category::Checks])?)?;
+        let tasks_only = grant(ALL.into())?;
+        let list = |category: Category| json!({"operation":"list","category":category});
+        for (category, fact) in Category::DETAILS.into_iter().zip([
+            json!({"type":"task_attempt","phase":"implementation","status":"running","created_at":"2026-01-02T00:00:00Z"}),
+            json!({"type":"tool_decision","choice":"denied","revision":2,"decided_at":"2026-01-03T00:00:00Z"}),
+            json!({"type":"agent_session","role":"implementer","phase":"implementation","status":"unknown"}),
+            json!({"type":"workspace","kind":"separate_copy","state":"ready"}),
+            json!({"type":"verification_run","outcome":"passed","finished_at":null}),
+        ]) {
+            let page = read(&detailed, list(category))?;
+            let mut expected = fact;
+            expected["reference"] = page["rows"][0]["reference"].clone();
+            expected["task"] = json!(reference("task", "p", "t12")?);
+            assert_eq!(page["rows"], json!([expected]));
+            assert_eq!(
+                read(&tasks_only, list(category)),
+                Err(ReadRefusal::NotShared)
+            );
+        }
+        store.lock()?.execute(
+            "UPDATE sessions SET updated_at='2026-02-01',transcript_last_sequence=9",
+            [],
+        )?;
+        assert!(read(&detailed, list(Category::Activity)).is_ok());
+        store
+            .lock()?
+            .execute("UPDATE attempts SET phase='code_review' WHERE id='a'", [])?;
+        let moved = read(&detailed, list(Category::Checks));
+        assert_eq!(moved, Err(ReadRefusal::Changed));
+        assert_eq!(read(&checks_only, list(Category::Checks))?["total"], 1);
+        store.lock()?.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<256)
+             INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,created_at)
+               SELECT 'c'||i,'a','private','private','[]','/private','running','2026-01-02' FROM n",
+            [],
+        )?;
+        let full = ReadRefusal::CategoryFull(Category::Checks);
+        assert_eq!(read(&checks_only, tasks.clone()), Err(full));
+        let ended = requests.status(checks_only.id())?.state;
+        assert_eq!(ended, ReadState::Changed);
+        assert_eq!(grant(everything).err(), Some(full));
+        assert_eq!(read(&tasks_only, tasks)?["total"], 30);
 
         // Opening reads the clock once and proposing reads it twice.
         let readings = Arc::new(AtomicU64::new(3));
@@ -1379,12 +1609,12 @@ mod tests {
             request: id.to_owned(),
             label: label(0),
             state: ReadState::Allowed,
-            requested: ALL,
+            requested: ALL.into(),
             shared: Some(ReviewedScope {
                 project_id: "p".into(),
                 review: review.scope.token.clone(),
                 revision: review.scope.revision.clone(),
-                access: ALL,
+                access: ALL.into(),
             }),
             seconds_left: Some(600),
         };
@@ -1421,7 +1651,7 @@ mod tests {
             read(&project_only, project.clone()),
             Err(ReadRefusal::Ended)
         );
-        let fresh = grant(ALL)?;
+        let fresh = grant(ALL.into())?;
         assert_eq!(read(&fresh, project)?["total"], 1);
         #[cfg(target_os = "macos")]
         for (tv_sec, tv_nsec) in [(-1, 0), (0, -1), (0, 1_000_000_000)] {

@@ -1,4 +1,6 @@
-use super::{launch, protection, protocol::*, recording, sessions, store, terminal::Screen};
+use super::{
+    launch, native, protection, protocol::*, recording, sessions, store, terminal::Screen,
+};
 use crate::{domain::PeerProcessIdentity, store::Store};
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -403,6 +405,7 @@ fn chat_terminal_takeover_refuses_old_peer_binding_and_replay() -> Result<()> {
         sequence: 0,
         expected_attachment_revision: Some(0),
         expected_output: Some(0),
+        expected_job: None,
         data: None,
         rows: None,
         columns: None,
@@ -1241,6 +1244,301 @@ fn chat_linked_checkouts_preserve_identity_and_admit_only_separate_claims() -> R
         .to_string()
         .contains("moved or changed identity"));
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn chat_native_policy_guards_the_app_and_leaves_the_limited_policy_intact() -> Result<()> {
+    let (root, app, ..) = crate::server::web_operation_tests::server_test_application();
+    let home = Path::new("/synthetic-cli-home");
+    let folder = home.join("project");
+    let native = native::policy(&app, home, &folder)?;
+    let app_root = app.paths.root.display();
+    let sockets = app.paths.socket_dir.display();
+    let program = std::env::current_exe()?.canonicalize()?;
+    let program = program.display();
+    let (owner, ..) = crate::service::owner_identity()?;
+    let owner = owner.display();
+    let repository = crate::workspace::RepositoryInfo {
+        root: folder.clone(),
+        common_directory: folder.join(".git"),
+        identity: "git:/synthetic-cli-home/project/.git".into(),
+        head: "base".into(),
+        branch: None,
+        dirty: false,
+    };
+    let terminal = format!(
+        r##"(version 1)
+(allow default)
+(deny network-outbound (remote unix-socket (regex #"/(control|role)[.]sock$")))
+(deny file-read* file-write* (regex #"^/(private/)?tmp/agentpane-[0-9a-f]+/")
+    (regex #"/(AgentPane[.]app|[.]agentpane|[.]trip|trip-explorer-workflow|Application Support/AgentPane|hooks/v1)(/|$)")
+    (regex #"/(state/agentpane[.]sqlite3|run/instance[.](json|lock)|agentpane[.]jsonl|database[.]sqlite3|transcripts/|artifacts/)"))
+(deny file-write* (regex #"/([.]git|AGENTS[.]md|CLAUDE[.]md)(/|$)"))
+(deny file-read* file-write* (subpath "{app_root}"))
+(deny file-read* file-write* (subpath "{sockets}"))
+(deny file-read* file-write* (subpath "{app_root}.backups"))
+(deny file-read* file-write* (subpath "{program}"))
+(deny file-read* file-write* (subpath "/Applications/AgentPane.app"))
+(deny file-read* file-write* (subpath "{owner}/Library/Application Support/AgentPane"))
+(deny file-read* file-write* (subpath "{owner}/Library/Caches/AgentPane"))
+(deny file-read* file-write* (subpath "{owner}/Library/Logs/AgentPane"))
+(deny file-read* file-write* (subpath "{owner}/Library/LaunchAgents"))
+(deny file-read* file-write* (subpath "{owner}/Applications/AgentPane.app"))
+(deny file-read* file-write* (subpath "{owner}/.ssh"))
+(deny file-read* file-write* (subpath "{owner}/.aws"))
+(deny file-read* file-write* (subpath "{owner}/.codex"))
+(deny file-read* file-write* (subpath "{owner}/.claude/skills/trip-explorer-workflow"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Application Support/AgentPane"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Caches/AgentPane"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Logs/AgentPane"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/LaunchAgents"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Applications/AgentPane.app"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.ssh"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.aws"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.codex"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.claude/skills/trip-explorer-workflow"))
+(deny file-write* (subpath "/synthetic-cli-home/project/.git"))
+"##
+    );
+    let print = format!(
+        r##"(version 1)
+(allow default)
+(deny network-outbound (remote unix-socket (regex #"/(control|role)[.]sock$")))
+(deny file-read* file-write* (regex #"^/(private/)?tmp/agentpane-[0-9a-f]+/")
+    (regex #"/(AgentPane[.]app|[.]agentpane|[.]trip|trip-explorer-workflow|Application Support/AgentPane|hooks/v1)(/|$)")
+    (regex #"/(state/agentpane[.]sqlite3|run/instance[.](json|lock)|agentpane[.]jsonl|database[.]sqlite3|transcripts/|artifacts/)"))
+(deny file-write* (regex #"/([.]git|AGENTS[.]md|CLAUDE[.]md)(/|$)"))
+(deny file-read* file-write* (subpath "{app_root}"))
+(deny file-read* file-write* (subpath "{sockets}"))
+(deny file-read* file-write* (subpath "{app_root}.backups"))
+(deny file-read* file-write* (subpath "{program}"))
+(deny file-read* file-write* (subpath "/Applications/AgentPane.app"))
+(deny file-read* file-write* (subpath "{owner}/Library/Keychains"))
+(deny file-read* file-write* (subpath "{owner}/Library/Application Support/AgentPane"))
+(deny file-read* file-write* (subpath "{owner}/Library/Caches/AgentPane"))
+(deny file-read* file-write* (subpath "{owner}/Library/Logs/AgentPane"))
+(deny file-read* file-write* (subpath "{owner}/Library/LaunchAgents"))
+(deny file-read* file-write* (subpath "{owner}/Applications/AgentPane.app"))
+(deny file-read* file-write* (subpath "{owner}/.ssh"))
+(deny file-read* file-write* (subpath "{owner}/.aws"))
+(deny file-read* file-write* (subpath "{owner}/.codex"))
+(deny file-read* file-write* (subpath "{owner}/.claude/skills/trip-explorer-workflow"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Keychains"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Application Support/AgentPane"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Caches/AgentPane"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Logs/AgentPane"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/LaunchAgents"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Applications/AgentPane.app"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.ssh"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.aws"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.codex"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.claude/skills/trip-explorer-workflow"))
+(deny file-write* (subpath "/synthetic-cli-home/project/.git"))
+"##
+    );
+    for (mode, expected) in [
+        (protection::SessionMode::Terminal, &terminal),
+        (protection::SessionMode::Print, &print),
+    ] {
+        let limited = protection::policy(&app, home, &folder, Some(&repository), mode)?;
+        assert_eq!(&limited, expected);
+    }
+    for rule in [
+        format!(r#"(deny file-read* file-write* (subpath "{app_root}"))"#),
+        r#"(remote unix-socket (regex #"/(control|role)[.]sock$"))"#.into(),
+    ] {
+        assert!(native.contains(&rule), "{rule}");
+    }
+    for rule in [
+        "[.]trip|trip-explorer-workflow",
+        "AGENTS[.]md",
+        "/synthetic-cli-home/.ssh",
+        "/synthetic-cli-home/.claude/skills/trip-explorer-workflow",
+    ] {
+        assert!(terminal.contains(rule), "{rule}");
+        assert!(!native.contains(rule), "{rule}");
+    }
+    for refused in [app.paths.root.join("state"), home.join(".ssh/keys")] {
+        assert!(native::policy(&app, home, &refused).is_err());
+    }
+
+    let mut open = json!({"kind":"open_native_shell","operation_id":uuid::Uuid::new_v4(),
+        "expected_version":1,"title":"Shell","location":{"kind":"scratch"},
+        "consent":{"review_key":"a".repeat(64),"allow_account_access":true}});
+    assert!(super::native_command(&open));
+    open["consent"]["allow_account_access"] = false.into();
+    assert!(!super::valid_command(&open));
+    std::fs::remove_dir(&app.paths.socket_dir)?;
+    drop(app);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn chat_native_protects_managed_worktrees_from_git_prune() -> Result<()> {
+    use crate::workspace::{self, cleanup};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (root, app, ..) = crate::server::web_operation_tests::server_test_application();
+    let project = crate::server::web_operation_tests::server_test_repository(&root, 1);
+    let git = |arguments: &[&str]| -> Result<String> {
+        let output = workspace::workspace_git_command(&project.root)?
+            .args(arguments)
+            .output()?;
+        let text = String::from_utf8([output.stdout, output.stderr].concat())?;
+        assert!(output.status.success(), "{text}");
+        Ok(text)
+    };
+    let lock = |name: &str| {
+        project
+            .common_directory
+            .join("worktrees")
+            .join(name)
+            .join("locked")
+    };
+    let copies = app.paths.artifacts.join("worktrees");
+    app.store.lock()?.execute(
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+         VALUES('locks','Locks',?1,?2,?3,'now','now')",
+        params![project.root.to_str(), project.identity, project.head],
+    )?;
+    for name in ["managed", "personal"] {
+        let copy = copies.join(name);
+        let path = copy.to_str().unwrap();
+        workspace::create_detached_worktree(&project, &copy, &project.head)?;
+        assert_eq!(
+            std::fs::read_to_string(lock(name))?,
+            format!("AgentPane task copy {name}\n")
+        );
+        git(&["worktree", "unlock", path])?;
+        app.store.lock()?.execute_batch(&format!(
+            "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+               VALUES('{name}','locks','{name}','ready','now','now');
+             INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+               VALUES('{name}','{name}','{name}','ready','base',1,'running','now','now');
+             INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+               VALUES('{name}','{name}','{}','{path}','base','base',
+                 json_object('workspace_ownership','owned_worktree'),'ready','now','now');",
+            project.identity
+        ))?;
+    }
+    let personal = copies.join("personal");
+    git(&[
+        "worktree",
+        "lock",
+        "--reason",
+        "mine",
+        personal.to_str().unwrap(),
+    ])?;
+    let control = app.paths.root.join("control");
+    workspace::create_detached_worktree(&project, &control.join("unlocked"), &project.head)?;
+    assert!(!lock("unlocked").exists());
+
+    app.store.lock()?.execute(
+        "INSERT INTO workspace_cleanup VALUES('personal','cleanup_held','',1,NULL,'saved')",
+        [],
+    )?;
+    let refusal = cleanup::protect_registrations(&app).err().unwrap();
+    assert!(refusal.to_string().contains("personal"), "{refusal:#}");
+    assert!(!lock("managed").exists(), "a refused opening adds no lock");
+    app.store
+        .lock()?
+        .execute("DELETE FROM workspace_cleanup", [])?;
+
+    drop(cleanup::protect_registrations(&app)?);
+    assert_eq!(
+        std::fs::read_to_string(lock("managed"))?,
+        "AgentPane task copy managed\n"
+    );
+    assert_eq!(std::fs::read_to_string(lock("personal"))?, "mine\n");
+
+    let permit = |mode| -> Result<()> {
+        for folder in [&copies, &control] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    };
+    permit(0o000)?;
+    let pruned = git(&[
+        "worktree",
+        "prune",
+        "--dry-run",
+        "--verbose",
+        "--expire",
+        "now",
+    ]);
+    permit(0o700)?;
+    let pruned = pruned?;
+    assert!(pruned.contains("worktrees/unlocked"), "{pruned}");
+    assert!(!pruned.contains("worktrees/managed"), "{pruned}");
+    assert!(!pruned.contains("worktrees/personal"), "{pruned}");
+
+    std::fs::remove_dir(&app.paths.socket_dir)?;
+    drop(app);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn chat_native_checkout_coexists_only_with_a_separate_task_workspace() -> Result<()> {
+    let store = Store::open(Path::new(":memory:"))?;
+    let mut db = store.lock()?;
+    db.execute_batch("INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+        VALUES('p','Project','/repo','git:/repo/.git','base','now','now');
+        INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at) VALUES('t','p','Task','ready','now','now');
+        INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+        VALUES('a','t','context','ready','base',1,'running','now','now');")?;
+    let open_terminal = |db: &rusqlite::Connection, folder: &str, recorded: &str| -> Result<()> {
+        db.execute(
+            "INSERT INTO chats(id,epoch,title,project_id,folder,folder_key,repository_identity,boot,keyboard_requested,state,reason)
+             VALUES('c','c','Personal','p',?1,'1:2','git:/repo/.git',?2,1,'open','')",
+            params![folder, BOOT],
+        )?;
+        let receipt = json!({"entity_id":"c","entity_kind":"chat","state":"opening",
+            "detail":{"native":{"version":1,"location":{"kind":"checkout","path":recorded,
+                "folder_key":"1:2","project":{"id":"p","version":1},
+                "repository":{"identity":"git:/repo/.git"}}}}});
+        db.execute(
+            "INSERT INTO operation_receipts VALUES('open','desktop_chat','chat_command','hash',?1,'now')",
+            [receipt.to_string()],
+        )?;
+        Ok(())
+    };
+    let start_task = |db: &rusqlite::Connection| {
+        db.execute_batch("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+            VALUES('w','a','git:/repo/.git','/worktree','base','base','{\"workspace_mode\":\"isolated_worktree\",\"workspace_ownership\":\"owned_worktree\"}','reserved','now','now');
+            INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+            VALUES('claim','t','a','git:/repo/.git','reserved','now','now');")
+    };
+    let held = |db: &rusqlite::Connection| {
+        let hold = super::project_hold("'p'");
+        db.query_row(&format!("SELECT {hold}"), [], |r| r.get::<_, bool>(0))
+    };
+
+    for terminal_first in [true, false] {
+        let order = db.transaction()?;
+        if terminal_first {
+            open_terminal(&order, "/repo", "/repo")?;
+            start_task(&order)?;
+        } else {
+            start_task(&order)?;
+            open_terminal(&order, "/repo", "/repo")?;
+        }
+        protection::check_lease(&order, "c")?;
+        assert!(!held(&order)?);
+        order.execute("UPDATE chats SET state='held'", [])?;
+        assert!(held(&order)?, "a lost terminal keeps the whole project");
+    }
+    {
+        let unproven = db.transaction()?;
+        open_terminal(&unproven, "/repo", "/elsewhere")?;
+        assert!(held(&unproven)?);
+    }
+    let overlap = db.transaction()?;
+    start_task(&overlap)?;
+    open_terminal(&overlap, "/worktree", "/worktree")?;
+    assert!(protection::check_lease(&overlap, "c").is_err());
     Ok(())
 }
 

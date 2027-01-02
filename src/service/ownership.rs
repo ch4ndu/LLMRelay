@@ -373,6 +373,8 @@ fn desktop_forms(file: &Value, key: &str, generation: u32) -> bool {
 fn desktop_chat_command(generation: Option<u64>, body: &Value) -> bool {
     match generation {
         Some(4) if body["kind"] == "open" => {}
+        // Older journals predate native terminals.
+        Some(4..=5) if crate::chat::native_command(body) => return false,
         Some(4..=6) => return crate::chat::valid_command(body),
         _ => return false,
     }
@@ -1011,9 +1013,14 @@ impl Created {
                     "The backup contains other files. Keep it."
                 );
             }
-            Origin::Worktree { admin, .. } => {
+            Origin::Worktree { path, admin, .. } => {
                 let first = entries.len();
                 collect(admin, deadline, &mut entries)?;
+                ensure!(
+                    crate::workspace::worktree_lock(path, admin)?
+                        != crate::workspace::WorktreeLock::Personal,
+                    "This Git registration has a personal lock. Unlock it in Git before removal."
+                );
                 for entry in &entries[first..] {
                     let name = entry
                         .path
@@ -1030,6 +1037,7 @@ impl Created {
                                     | "ORIG_HEAD"
                                     | "commondir"
                                     | "gitdir"
+                                    | "locked"
                                     | "logs"
                                     | "logs/HEAD"
                                     | "agentpane-owner"
@@ -1334,6 +1342,16 @@ pub(crate) fn verify_task_origin(
     path: &Path,
     proof: &str,
 ) -> Result<()> {
+    verify_worktree_origin(paths, repository, path, Some(proof))
+}
+
+// Validation copies have a creation record but no task generation.
+pub(crate) fn verify_worktree_origin(
+    paths: &InstancePaths,
+    repository: &crate::workspace::RepositoryInfo,
+    path: &Path,
+    proof: Option<&str>,
+) -> Result<()> {
     let origin = worktree_origin(repository, path)?;
     origin.validate(paths)?;
     if cfg!(target_os = "macos") {
@@ -1348,10 +1366,10 @@ pub(crate) fn verify_task_origin(
                 "The workspace owner changed."
             );
             ensure!(
-                recorded
+                proof.is_none_or(|proof| recorded
                     .task_owners
                     .get(path)
-                    .is_some_and(|saved| saved == proof),
+                    .is_some_and(|saved| saved == proof)),
                 "The saved task workspace generation changed."
             );
             let created = recorded

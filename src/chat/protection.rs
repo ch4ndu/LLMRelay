@@ -381,7 +381,7 @@ pub(crate) fn check_folders(store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn safe_path(path: &Path) -> Result<&str> {
+pub(super) fn safe_path(path: &Path) -> Result<&str> {
     let s = path
         .to_str()
         .context("Choose a folder with a valid UTF-8 path.")?;
@@ -432,6 +432,28 @@ pub(super) fn private_folder(home: &Path, id: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(super) fn scratch_folder(app: &Application, home: &Path, id: &str) -> Result<PathBuf> {
+    let base = home.join("AgentPane Chats");
+    ensure!(
+        !overlap(&base, &app.paths.root)
+            && (!base.try_exists()? || fs::symlink_metadata(&base)?.is_dir())
+            && repository(&base)?.is_none(),
+        "The general chat folder must be separate from projects and app storage."
+    );
+    private_folder(home, id)
+}
+
+pub(super) fn outside_app_storage(folder: &Path) -> Result<()> {
+    for ancestor in folder.ancestors() {
+        ensure!(
+            !ancestor.join("state/agentpane.sqlite3").try_exists()?
+                && !ancestor.join("run/instance.json").try_exists()?,
+            "Choose a folder outside AgentPane data and control directories."
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SessionMode {
     Terminal,
@@ -450,6 +472,34 @@ pub(super) struct Launch {
     pub repository: Option<String>,
     pub policy: String,
     pub boot: String,
+    // Present only for a personal interactive terminal.
+    pub native: Option<super::native::Native>,
+}
+
+pub(super) fn deny_roots(profile: &mut String, folder: &Path, guarded: Vec<PathBuf>) -> Result<()> {
+    for path in guarded {
+        if path.try_exists()? {
+            ensure!(
+                path.canonicalize()? == path,
+                "A protected folder has an alias. Check storage before opening Chat."
+            );
+        }
+        ensure!(
+            !overlap(folder, &path),
+            "Chat cannot use an AgentPane data, control or support folder."
+        );
+        let path = serde_json::to_string(safe_path(&path)?)?;
+        profile.push_str(&format!("(deny file-read* file-write* (subpath {path}))\n"));
+    }
+    Ok(())
+}
+
+pub(super) fn check_policy_size(profile: &str) -> Result<()> {
+    ensure!(
+        profile.len() <= 64 * 1024,
+        "Too many protected folders to start a safe chat."
+    );
+    Ok(())
 }
 
 pub(super) fn policy(
@@ -508,28 +558,12 @@ pub(super) fn policy(
 (deny file-write* (regex #"/([.]git|AGENTS[.]md|CLAUDE[.]md)(/|$)"))
 "##,
     );
-    for path in guarded {
-        if path.try_exists()? {
-            ensure!(
-                path.canonicalize()? == path,
-                "A protected folder has an alias. Check storage before opening Chat."
-            );
-        }
-        ensure!(
-            !overlap(folder, &path),
-            "Chat cannot use an AgentPane data, control or support folder."
-        );
-        let path = serde_json::to_string(safe_path(&path)?)?;
-        profile.push_str(&format!("(deny file-read* file-write* (subpath {path}))\n"));
-    }
+    deny_roots(&mut profile, folder, guarded)?;
     if let Some(repo) = repo {
         let path = serde_json::to_string(safe_path(&repo.common_directory)?)?;
         profile.push_str(&format!("(deny file-write* (subpath {path}))\n"));
     }
-    ensure!(
-        profile.len() <= 64 * 1024,
-        "Too many protected folders to start a safe chat."
-    );
+    check_policy_size(&profile)?;
     Ok(profile)
 }
 
@@ -608,27 +642,12 @@ pub(super) fn prepare(app: &Application, cmd: &Command, id: &str) -> Result<Laun
             )
         }
         (None, Some(path)) => (PathBuf::from(path), None),
-        (None, None) => {
-            let base = home.join("AgentPane Chats");
-            ensure!(
-                !overlap(&base, &app.paths.root)
-                    && (!base.try_exists()? || fs::symlink_metadata(&base)?.is_dir())
-                    && repository(&base)?.is_none(),
-                "The general chat folder must be separate from projects and app storage."
-            );
-            (private_folder(&home, id)?, None)
-        }
+        (None, None) => (scratch_folder(app, &home, id)?, None),
         _ => anyhow::bail!("Choose one project or one folder."),
     };
     safe_path(&folder)?;
     let key = folder_key(&folder)?;
-    for ancestor in folder.ancestors() {
-        ensure!(
-            !ancestor.join("state/agentpane.sqlite3").try_exists()?
-                && !ancestor.join("run/instance.json").try_exists()?,
-            "Choose a folder outside AgentPane data and control directories."
-        );
-    }
+    outside_app_storage(&folder)?;
     ensure!(
         !folder.components().any(|c| matches!(
             c.as_os_str().to_str(),
@@ -666,6 +685,7 @@ pub(super) fn prepare(app: &Application, cmd: &Command, id: &str) -> Result<Laun
         repository: identity,
         policy,
         boot: crate::supervisor::system_boot_identity()?,
+        native: None,
     })
 }
 
@@ -681,7 +701,22 @@ pub(super) fn checked_home(app: &Application) -> Result<PathBuf> {
 }
 
 impl Launch {
+    pub(super) fn project_id(&self) -> Option<&str> {
+        match &self.native {
+            Some(native) => native
+                .binding
+                .location
+                .project
+                .as_ref()
+                .map(|project| project.id.as_str()),
+            None => self.project.as_ref().map(|(id, _)| id.as_str()),
+        }
+    }
+
     pub(super) fn check_input(&self, app: &Application) -> Result<()> {
+        if let Some(native) = &self.native {
+            return native.check_input(app, self);
+        }
         ensure!(
             app.dispatch_enabled()
                 && !app.is_draining()
@@ -692,6 +727,9 @@ impl Launch {
         Ok(())
     }
     pub(super) fn revalidate(&self, app: &Application) -> Result<()> {
+        if let Some(native) = &self.native {
+            return native.revalidate(app, self);
+        }
         self.check_input(app)?;
         let repo = repository(&self.folder)?;
         ensure!(
@@ -707,6 +745,9 @@ impl Launch {
         if let Some((project, review)) = &self.project {
             review.require_project(db, project, Some(id))?;
         }
+        if let Some(native) = &self.native {
+            native.binding.location.require_registered(db, id)?;
+        }
         let reserved = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM chats WHERE id=?1 AND state IN ('opening','open')
              AND keyboard_requested=?7 AND folder=?2
@@ -716,7 +757,7 @@ impl Launch {
                 safe_path(&self.folder)?,
                 self.key,
                 self.repository,
-                self.project.as_ref().map(|(id, _)| id),
+                self.project_id(),
                 self.boot,
                 self.mode == SessionMode::Terminal
             ],
@@ -726,11 +767,17 @@ impl Launch {
             reserved,
             Refused("The chat folder reservation changed. Review it again.")
         );
-        check_lease(db, id)
+        // An admitted native terminal shares Git with separate worktrees, so
+        // their own captures do not conflict with its folder.
+        lease(db, id, self.native.is_some())
     }
 }
 
 pub(super) fn check_lease(db: &Connection, id: &str) -> Result<()> {
+    lease(db, id, false)
+}
+
+fn lease(db: &Connection, id: &str, admitted_native: bool) -> Result<()> {
     let conflict:bool=db.query_row(
             "SELECT EXISTS(SELECT 1 FROM chats c JOIN chats other ON other.id!=c.id AND other.state!='closed'
                WHERE c.id=?1 AND (c.folder_key=other.folder_key OR c.repository_identity=other.repository_identity
@@ -742,7 +789,8 @@ pub(super) fn check_lease(db: &Connection, id: &str) -> Result<()> {
                WHERE c.id=?1 AND c.state!='closed')
              OR EXISTS(SELECT 1 FROM chat_project_leases l JOIN tasks t ON t.project_id=l.project_id
                JOIN attempts a ON a.task_id=t.id JOIN checkout_mutations m ON m.attempt_id=a.id
-               WHERE l.chat_id=?1)
+               WHERE l.chat_id=?1 AND (?2=0 OR EXISTS(SELECT 1 FROM chat_blocked_attempts b
+                 WHERE b.chat_id=?1 AND b.attempt_id=a.id)))
              OR EXISTS(SELECT 1 FROM chat_project_leases l JOIN projects p ON p.id=l.project_id
                WHERE l.chat_id=?1 AND p.internal_purpose IS NOT NULL)
              OR EXISTS(SELECT 1 FROM chat_blocked_attempts b WHERE b.chat_id=?1 AND (
@@ -761,7 +809,7 @@ pub(super) fn check_lease(db: &Connection, id: &str) -> Result<()> {
                AND (NOT EXISTS(SELECT 1 FROM projects p WHERE p.repository_path=w.path)
                  OR EXISTS(SELECT 1 FROM occupied_claims a WHERE a.attempt_id=w.attempt_id
                    AND a.state IN ('reserved','launching','running','unknown','stopping'))))",
-             [id],|r|r.get(0))?;
+             params![id,admitted_native],|r|r.get(0))?;
     ensure!(
         !conflict,
         Refused("This folder conflicts with another chat, a task workspace, an Original folder run, active work or a pending delivery. Choose another folder or resolve the conflict first.")

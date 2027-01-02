@@ -1,4 +1,4 @@
-use super::{branch, read_only_git_command, reservation, setup};
+use super::{branch, read_only_git_command, reservation, setup, WorktreeLock};
 use crate::domain::{HumanCommand, OperationResult};
 use crate::{config::InstancePaths, service::ownership, store::Store};
 use crate::{delivery, operations::Application, store::json_hash};
@@ -831,6 +831,10 @@ fn inspect_copy(
     let mut entries = ownership::freeze_tree(root, deadline, true)?;
     runtime.running()?;
     entries.extend(ownership::freeze_tree(&owner.admin, deadline, true)?);
+    ensure!(
+        super::worktree_lock(root, &owner.admin)? != WorktreeLock::Personal,
+        "This task copy has a personal Git lock. Unlock it in Git, then review cleanup again."
+    );
     runtime.running()?;
     let baseline = db
         .query_row(
@@ -909,6 +913,7 @@ fn inspect_copy(
                             | "ORIG_HEAD"
                             | "commondir"
                             | "gitdir"
+                            | "locked"
                             | "logs/HEAD"
                             | "agentpane-owner"
                             | "agentpane-attached"
@@ -1121,6 +1126,23 @@ impl CopyPlan {
                 .context(HOLD)?
                 .check_parent()?;
         }
+        Ok(())
+    }
+
+    // An interrupted removal may already have deleted the reviewed lock.
+    fn check_lock(&self, progress: &Progress) -> Result<()> {
+        let path = self.admin.join("locked");
+        let remaining = if progress.complete {
+            &[][..]
+        } else {
+            self.entries.get(progress.next..).context(HOLD)?
+        };
+        let reviewed = remaining.iter().find(|item| item.entry.path == path);
+        let unchanged = match reviewed {
+            Some(item) => registration_file(&path).as_ref() == Some(item),
+            None => absent(&path)?,
+        };
+        ensure!(unchanged, CHANGED);
         Ok(())
     }
 
@@ -2098,6 +2120,8 @@ fn run_cleanup(
         delivery::regular(&staged, LIMIT)? == serde_json::to_vec(&review.plan)?,
         HOLD
     );
+    #[cfg(test)]
+    job.runtime.checkpoint("before-publication");
     let Some(_owner) = job.runtime.acquire(&repo.identity, true)? else {
         return hold(app, q, request);
     };
@@ -2122,6 +2146,9 @@ fn run_cleanup(
             ensure!(absent(&path)?, CHANGED);
         }
         job.runtime.running()?;
+        for (copy, position) in review.plan.copies.iter().zip(&review.positions) {
+            copy.check_lock(position)?;
+        }
         fs::rename(&staged, &path)?;
         published = true;
         fs::File::open(&dir)?.sync_all()?;
@@ -2344,6 +2371,204 @@ pub(crate) fn allow_version_change(db: &Connection, task: &str) -> Result<()> {
         ensure!(absent(&intent_path(&paths_for(db)?, task)?)?, RETIRING);
     }
     Ok(())
+}
+
+const CLEANUP_UNFINISHED: &str =
+    "A task has unfinished cleanup. Finish or retry it in the task before opening a terminal.";
+const COPY_MISSING: &str =
+    "A task copy is missing without finished cleanup. Check recovery before opening a terminal.";
+const COPY_UNVERIFIED: &str =
+    "A task copy's Git registration could not be confirmed. Check recovery before opening a terminal.";
+const REPOSITORY_BUSY: &str =
+    "Another Git operation is using a task's repository. Try again after it finishes.";
+
+#[derive(Debug, thiserror::Error)]
+#[error("{title} ({task}) · {reason}")]
+pub(crate) struct HeldRegistration {
+    task: String,
+    title: String,
+    pub(crate) reason: &'static str,
+}
+
+struct ManagedCopy {
+    task: String,
+    title: String,
+    attempt: String,
+    root: PathBuf,
+}
+
+impl ManagedCopy {
+    fn held(&self, reason: &'static str) -> HeldRegistration {
+        HeldRegistration {
+            task: self.task.clone(),
+            // The desktop limits an error message to 512 bytes.
+            title: self.title.chars().take(72).collect(),
+            reason,
+        }
+    }
+
+    fn retired(&self, db: &Connection, paths: &InstancePaths, repository: &str) -> Result<bool> {
+        let Some(plan) = saved(paths, &self.task)? else {
+            return Ok(false);
+        };
+        let key = plan.key()?;
+        let settled: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=?1 AND intent=?2
+             AND remaining_count=0 AND state IN ('workspace_cleaned','result_discarded'))",
+            params![self.task, key],
+            |r| r.get(0),
+        )?;
+        let copy = plan.copies.iter().find(|c| c.attempt == self.attempt);
+        let Some(copy) = copy.filter(|_| settled) else {
+            return Ok(false);
+        };
+        copy.verify_recorded_owner(db, paths, &self.task, repository)?;
+        ensure!(
+            copy.root == self.root
+                && copy.progress(paths, &key)?.complete
+                && absent(&copy.root)?
+                && absent(&copy.admin)?,
+            HOLD
+        );
+        Ok(true)
+    }
+
+    // Returns the project only when its verified registration still needs a lock.
+    fn unlocked(
+        &self,
+        db: &Connection,
+        paths: &InstancePaths,
+        common: &Path,
+    ) -> Result<Option<super::RepositoryInfo>> {
+        ensure!(
+            self.root == paths.artifacts.join("worktrees").join(&self.attempt),
+            HOLD
+        );
+        let missing = absent(&self.root)?;
+        if missing {
+            let materialized: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspaces w
+                 LEFT JOIN task_branch_owners o ON o.workspace_id=w.id
+                 LEFT JOIN delivery_workspaces d ON d.workspace_id=w.id
+                 WHERE w.attempt_id=?1 AND (d.workspace_id IS NOT NULL OR o.state!='reserved'))",
+                [&self.attempt],
+                |r| r.get(0),
+            )?;
+            if materialized {
+                return Err(self.held(COPY_MISSING).into());
+            }
+        } else {
+            ensure!(self.root.canonicalize()? == self.root, HOLD);
+            let admin = super::linked_admin(&self.root, common)?;
+            if super::worktree_lock(&self.root, &admin)? != WorktreeLock::Missing {
+                return Ok(None);
+            }
+        }
+        let (project, _) = reservation::project(db, &self.task)?;
+        ensure!(project.common_directory == common, HOLD);
+        if missing {
+            // A reservation that never reached Git is locked when it is created.
+            branch::unregistered(&project, &self.root)?;
+            return Ok(None);
+        }
+        ownership::verify_worktree_origin(paths, &project, &self.root, None)?;
+        Ok(Some(project))
+    }
+}
+
+fn managed_copies(
+    db: &Connection,
+    paths: &InstancePaths,
+) -> Result<BTreeMap<String, Vec<ManagedCopy>>> {
+    let folder = paths.artifacts.join("worktrees");
+    let mut statement = db.prepare(
+        "SELECT w.repository_identity,t.id,t.title,w.attempt_id,w.path,
+         coalesce(json_extract(w.policy_json,'$.workspace_ownership')='owned_worktree',0)
+         FROM workspaces w JOIN attempts a ON a.id=w.attempt_id JOIN tasks t ON t.id=a.task_id
+         ORDER BY w.rowid",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut repositories = BTreeMap::<_, Vec<_>>::new();
+    while let Some(row) = rows.next()? {
+        let root = PathBuf::from(row.get::<_, String>(4)?);
+        if !row.get::<_, bool>(5)? && !root.starts_with(&folder) {
+            continue;
+        }
+        let repository: String = row.get(0)?;
+        let copy = ManagedCopy {
+            task: row.get(1)?,
+            title: row.get(2)?,
+            attempt: row.get(3)?,
+            root,
+        };
+        if !copy
+            .retired(db, paths, &repository)
+            .map_err(|error| error.context(copy.held(CLEANUP_UNFINISHED)))?
+        {
+            repositories.entry(repository).or_default().push(copy);
+        }
+    }
+    Ok(repositories)
+}
+
+// A personal terminal cannot see managed copies, so its Git could prune them.
+// Keep the returned guards until admission commits. They hold off cleanup.
+pub(crate) fn protect_registrations(app: &Application) -> Result<Vec<RepositoryGuard>> {
+    let runtime = &app.store.cleanup;
+    let reader = app.store.independent_reader()?;
+    let db = reader.lock()?;
+    let repositories = managed_copies(&db, &app.paths)?;
+    let mut guards = Vec::new();
+    let mut writes = Vec::new();
+    for (identity, copies) in &repositories {
+        for copy in copies {
+            let phase = runtime
+                .jobs
+                .lock()
+                .map_err(|_| anyhow::anyhow!(HOLD))?
+                .get(&copy.task)
+                .copied();
+            if phase.is_some_and(|phase| phase != "preview") {
+                return Err(copy.held(CLEANUP_UNFINISHED).into());
+            }
+        }
+        let first = copies.first().context(HOLD)?;
+        let guard = runtime
+            .prepare(identity)
+            .map_err(|error| error.context(first.held(COPY_UNVERIFIED)))?
+            .ok_or_else(|| first.held(CLEANUP_UNFINISHED))?;
+        guards.push(guard);
+        let common = Path::new(identity.strip_prefix("git:").context(HOLD)?);
+        writes.push(
+            crate::snapshot::comparison::delivery::repository_lock(common)
+                .map_err(|error| error.context(first.held(REPOSITORY_BUSY)))?,
+        );
+        for copy in copies {
+            require_live(&db, &copy.task)
+                .map_err(|error| error.context(copy.held(CLEANUP_UNFINISHED)))?;
+        }
+    }
+    // Finish every check before adding the first lock.
+    let mut pending = Vec::new();
+    for (identity, copies) in &repositories {
+        let common = Path::new(identity.strip_prefix("git:").context(HOLD)?);
+        for copy in copies {
+            let project = copy.unlocked(&db, &app.paths, common).map_err(|error| {
+                if error.is::<HeldRegistration>() {
+                    error
+                } else {
+                    error.context(copy.held(COPY_UNVERIFIED))
+                }
+            })?;
+            pending.extend(project.map(|project| (copy, project)));
+        }
+    }
+    for (copy, project) in pending {
+        super::lock_managed_worktree(&project, &copy.root)
+            .map_err(|error| error.context(copy.held(COPY_UNVERIFIED)))?;
+    }
+    drop(writes);
+    Ok(guards)
 }
 
 fn verify_complete(db: &Connection, paths: &InstancePaths, plan: &Plan, key: &str) -> Result<()> {
@@ -2864,6 +3089,80 @@ pub(crate) fn capture_reference(db: &Connection, entry: &mut Value) -> Result<()
         entry["identity"] = identity.into();
         entry["admin"] = json!(owner.admin);
     }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn cleanup_binds_the_reviewed_lock_and_resumes_after_removing_it() -> Result<()> {
+    let (root, app, ..) = crate::server::web_operation_tests::server_test_application();
+    let project = crate::server::web_operation_tests::server_test_repository(&root, 1);
+    let paths = &app.paths;
+    let copy = paths.artifacts.join("worktrees/copy");
+    super::create_detached_worktree(&project, &copy, &project.head)?;
+    let admin = super::linked_admin(&copy, &project.common_directory)?;
+    let lock = admin.join("locked");
+    let review = || -> Result<CopyPlan> {
+        let entries = frozen(&copy, &admin, true)?;
+        let unexpected = Vec::new();
+        Ok(CopyPlan {
+            attempt: "copy".into(),
+            generation: "generation".into(),
+            physical: String::new(),
+            proof: String::new(),
+            root: copy.clone(),
+            admin: admin.clone(),
+            head: project.head.clone(),
+            branch: String::new(),
+            inventory: json_hash(&(&entries, &unexpected))?,
+            count: entries.len(),
+            unexpected,
+            entries,
+        })
+    };
+    let start = Progress::default();
+
+    let locked = review()?;
+    locked.check_lock(&start)?;
+    super::command(
+        &project.root,
+        &["worktree", "unlock", copy.to_str().context(HOLD)?],
+    )?;
+    assert!(locked.check_lock(&start).is_err());
+    let unlocked = review()?;
+    unlocked.check_lock(&start)?;
+    super::lock_managed_worktree(&project, &copy)?;
+    assert!(unlocked.check_lock(&start).is_err());
+    assert!(copy.join("file-0").exists() && lock.exists());
+
+    // The process stopped after deleting the lock but before recording it.
+    let plan = review()?;
+    plan.check_lock(&start)?;
+    let next = plan
+        .entries
+        .iter()
+        .position(|item| item.entry.path == lock)
+        .context(HOLD)?;
+    for item in &plan.entries[..=next] {
+        item.unlink(Instant::now() + Duration::from_secs(5))?;
+    }
+    directory(paths, true)?;
+    let interrupted = Progress {
+        plan: "plan".into(),
+        next,
+        intent: true,
+        ..Default::default()
+    };
+    save(&plan.record(paths)?, &interrupted)?;
+    let runtime = Runtime::default();
+    let position = plan.remaining(plan.progress(paths, "plan")?, &runtime)?;
+    plan.check_lock(&position)?;
+    plan.remove(paths, "plan", &position, None, &runtime)?;
+    assert!(absent(&copy)? && absent(&admin)?);
+
+    fs::remove_dir(&paths.socket_dir)?;
+    drop(app);
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 

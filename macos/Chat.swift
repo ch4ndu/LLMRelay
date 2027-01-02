@@ -19,6 +19,7 @@ extension DesktopModel {
         guard request.chatCommand, let body = request.body, chatBlock() == nil else { return false }
         if request.kind == "limits" { return page == .overview && settingsSection == .chats }
         guard page == .chat else { return false }
+        if request.opensNativeChat { return nativeContextMatches(body) }
         if request.kind == "open" {
             return state["chat"]["available"].flag && chatTarget == nil &&
                 (body["project_id"].isNull || body["project_id"].text == projectID)
@@ -58,13 +59,15 @@ extension DesktopModel {
         else { showError(DesktopError.stale.localizedDescription); return }
         var command = target.request(kind)
         command["expected_version"] = row["version"]
+        let native = row.nativeChat
         let title: String
         var effect: String
         var lookup = ""
         switch kind {
         case "close":
-            title = row["state"] == "held" ? "Retry close" : "Close chat"
-            effect = "Stop Claude and end this conversation. Keep the recording. The folder stays reserved until exit is verified."
+            title = row["state"] == "held" ? "Retry close" : native == nil ? "Close chat" : "Close terminal"
+            effect = native != nil ? "End this terminal and its tracked work. Background jobs you started can continue. Argus Prime kept no recording. The folder stays reserved until exit is verified." :
+                "Stop Claude and end this conversation. Keep the recording. The folder stays reserved until exit is verified."
         case "pause":
             title = "Pause recording"
             effect = "Claude keeps running. New output will be missing from this recording until you resume."
@@ -73,9 +76,12 @@ extension DesktopModel {
             effect = "Save new terminal output, including any text Claude displays. Missing output stays missing. This does not start a session."
         case "delete_recording":
             guard row["state"] == "closed", target.row(in: state) == row else { showError(DesktopError.stale.localizedDescription); return }
-            title = "Delete recording"
+            title = native == nil ? "Delete recording" : "Remove from Chat"
             effect = "Permanently remove \(chatBytes(row["used_bytes"])) of saved output from Argus Prime."
-            if row.planThread.validPlanThread {
+            if let native {
+                effect = "Remove this closed terminal from the list. Files and background jobs aren’t changed." +
+                    (native["mode"] == "claude" ? " Claude keeps its own history, but you can’t continue this conversation from Chat afterward." : "")
+            } else if row.planThread.validPlanThread {
                 lookup = row.planThread.planStatusCommand
                 effect += "\n\nSaved plans and decisions remain. Without a linked Idea or task, this removes the last link to them in the app." +
                     "\nBefore deleting, open Technical details and choose Copy technical details. Keep the read-only command for this workspace." +
@@ -110,14 +116,12 @@ struct ChatView: View {
         let covered = inspecting && model.terminalOwner.isEmpty
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: studio.gap) {
-                if chat["available"].flag {
-                    Button {
-                        inspecting = false
-                        model.showChats(project: model.projectID)
-                    } label: {
-                        Label("New chat", systemImage: "plus")
-                    }.desktopAction(.primary).disabled(!model.terminalOwner.isEmpty || model.pending != nil)
-                }
+                Button {
+                    inspecting = false
+                    model.showChats(project: model.projectID)
+                } label: {
+                    Label("New chat", systemImage: "plus")
+                }.desktopAction(.primary).disabled(!model.terminalOwner.isEmpty || model.pending != nil)
                 Button { inspecting.toggle() } label: {
                     Label(covered ? "Close inspection" : "Inspect workspace", systemImage: "folder.badge.questionmark")
                 }.desktopAction(.secondary).disabled(!model.terminalOwner.isEmpty)
@@ -146,7 +150,7 @@ struct ChatView: View {
                                     Text(verbatim: row["title"].text).fontWeight(.semibold).lineLimit(2)
                                     Text(verbatim: (project["display_name"].present ? project["display_name"].text : row["folder"].text))
                                         .lineLimit(1).truncationMode(.middle)
-                                    Text(verbatim: row.chatProfile.chatModelLabel + " · " + row.chatStatus).font(studio.secondary).foregroundColor(studio.muted)
+                                    Text(verbatim: row.chatModeLabel + " · " + row.chatStatus).font(studio.secondary).foregroundColor(studio.muted)
                                 }.padding(studio.gap).frame(maxWidth: .infinity, alignment: .leading)
                                     .background(selected ? studio.colors.soft : Color.clear, in: RoundedRectangle(cornerRadius: studio.radius))
                                     .contentShape(Rectangle())
@@ -161,15 +165,12 @@ struct ChatView: View {
             VStack(alignment: .leading, spacing: studio.gap) {
                 if let target = model.chatTarget, !target.row(in: model.state).isNull {
                     GeometryReader { area in
-                        ChatDetail(model: model, row: target.row(in: model.state), terminalHeight: max(160, area.size.height - 400))
+                        let row = target.row(in: model.state), height = area.size.height
+                        ChatDetail(model: model, row: row, terminalHeight: row.nativeChat == nil ? max(160, height - 400) : max(280, height - 190))
                             .id(target)
                     }
-                } else if chat["available"].flag {
-                    NewChat(model: model).id(model.projectID)
                 } else {
-                    if !rows.isEmpty { Text("Select a chat to review its status or saved output.").font(.headline) }
-                    ChatWarning(chat.chatUnavailableReason)
-                    Button("Refresh") { model.refresh() }
+                    NewChat(model: model) { inspecting = true }.id(model.projectID)
                 }
             }.padding(studio.inset).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .disabled(covered).accessibilityHidden(covered)
@@ -214,8 +215,11 @@ private struct WorkspaceInspection: View {
                 }
                 Text("This review stays on this Mac. It doesn’t open a chat, send a message or change files.")
                     .font(studio.secondary).foregroundColor(studio.muted)
+                Text("A checkout you choose here can start a Claude session or workspace terminal from New chat. Text-only chat doesn’t use it and refuses linked checkouts.")
+                    .font(studio.secondary)
                 pendingRequest
                 provider
+                capabilities
                 if model.projectID.isEmpty {
                     Text("No project selected").font(.headline)
                     Text("There’s no checkout to check, so this review covers scratch work only and creates nothing. New chat can still use a folder you choose.")
@@ -254,6 +258,23 @@ private struct WorkspaceInspection: View {
             .font(studio.secondary).foregroundColor(studio.muted)
     }
 
+    @ViewBuilder private var capabilities: some View {
+        Text("What Chat supports").font(.headline)
+        capability("Claude session", "Check in New chat", "Runs your installed Claude Code in a terminal with your normal Mac account access. You can continue a closed conversation.")
+        capability("Workspace terminal", "Check in New chat", "Runs your login shell, separate from Claude.")
+        capability("Text-only chat", chat["available"].flag ? "Available with limits" : "Unavailable",
+                   "Claude receives only the text you send. Tools, hooks, skills and slash commands are off.")
+        capability("Skills, tools and child agents", "Managed by Claude", "Use them inside a Claude session. Argus Prime doesn’t list them or track what they do.")
+        capability("New checkout", "Not available", "Create a worktree with Git, then choose it here.")
+    }
+
+    private func capability(_ name: String, _ availability: String, _ reason: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: name + " · " + availability)
+            Text(verbatim: reason).foregroundColor(studio.muted)
+        }.font(studio.secondary).accessibilityElement(children: .combine)
+    }
+
     @ViewBuilder private func status(_ context: ChatWorkspaceReview.Context, scope: ChatWorkspaceReview.Scope) -> some View {
         let selection = context.origin.selection
         HStack {
@@ -261,6 +282,7 @@ private struct WorkspaceInspection: View {
             Spacer()
             Button("Check again") { request = UUID() }.disabled(review.checking)
         }
+        if let reason = review.clearedReason(for: scope) { ChatWarning(reason) }
         if let (reply, date) = review.reply(for: context) {
             Text("Checked at \(date.formatted(date: .omitted, time: .standard)). Later changes in Git appear only after another check.")
                 .font(studio.secondary).foregroundColor(studio.muted)
@@ -269,8 +291,8 @@ private struct WorkspaceInspection: View {
             Text(holdLabel(reply["task_hold"], "Active task claim"))
             Text("Delivery and configuration weren’t checked. These results don’t clear the workspace for use.")
                 .font(studio.secondary).foregroundColor(studio.muted)
-            checkouts(reply, selected: selection.checkout, scope: scope)
-            proposal(reply, selected: selection.branch, scope: scope)
+            checkouts(reply, selected: selection.checkout, context: context)
+            proposal(reply, selected: selection.branch, context: context)
         } else {
             if review.checking {
                 Text("Checking workspace…")
@@ -279,12 +301,7 @@ private struct WorkspaceInspection: View {
             }
             if !selection.checkout.isNull { unverified("Checkout", selection.checkout["path"].text) }
             if !selection.branch.isNull { unverified("Starting branch", selection.branch["name"].text) }
-            if selection != ChatWorkspaceReview.Selection() {
-                Button("Clear selections") {
-                    review.select(checkout: .null, for: scope)
-                    review.select(branch: .null, for: scope)
-                }
-            }
+            if !selection.isEmpty { Button("Clear selections") { review.clearSelections(for: context) } }
         }
     }
 
@@ -309,14 +326,18 @@ private struct WorkspaceInspection: View {
         }
     }
 
-    @ViewBuilder private func checkouts(_ reply: J, selected: J, scope: ChatWorkspaceReview.Scope) -> some View {
+    private func emptyList(_ issue: J, _ names: String) -> String {
+        issue.isNull ? "No \(names) found." : "No \(names) could be confirmed. Some may exist."
+    }
+
+    @ViewBuilder private func checkouts(_ reply: J, selected: J, context: ChatWorkspaceReview.Context) -> some View {
         let rows = reply["checkouts"].items
         Text("Existing checkouts").font(.headline)
         incomplete(reply["checkout_issue"], "checkout")
-        if rows.isEmpty { Text("No checkouts were returned.") }
+        if rows.isEmpty { Text(verbatim: emptyList(reply["checkout_issue"], "checkouts")) }
         ForEach(rows, id: \.id) { row in
             let chosen = row.sameChatRow(selected)
-            Button { review.select(checkout: row, for: scope) } label: {
+            Button { review.select(checkout: row, for: context) } label: {
                 VStack(alignment: .leading, spacing: studio.rowGap) {
                     Text(verbatim: row["path"].text).fontWeight(.semibold)
                     Text(verbatim: (row["branch"].isNull ? "Detached" : row["branch"].text) + " · " + row["head"].text)
@@ -327,13 +348,13 @@ private struct WorkspaceInspection: View {
             }.buttonStyle(.plain).accessibilityAddTraits(chosen ? .isSelected : [])
         }
         if selected.isNull {
-            Text("Choose a checkout to review it.").foregroundColor(studio.muted)
+            if !rows.isEmpty { Text("Choose a checkout to review it.").foregroundColor(studio.muted) }
         } else {
-            Text(verbatim: "Selected checkout · " + selected["path"].text)
+            Text(verbatim: "Selected for review · " + selected["path"].text)
             if let reason = ChatWorkspaceReview.hold(selected, key: "id", in: rows, issue: reply["checkout_issue"]) {
                 ChatWarning(reason)
             }
-            Button("Clear checkout") { review.select(checkout: .null, for: scope) }
+            Button("Clear checkout") { review.select(checkout: .null, for: context) }
         }
     }
 
@@ -346,18 +367,18 @@ private struct WorkspaceInspection: View {
         }
     }
 
-    @ViewBuilder private func proposal(_ reply: J, selected: J, scope: ChatWorkspaceReview.Scope) -> some View {
+    @ViewBuilder private func proposal(_ reply: J, selected: J, context: ChatWorkspaceReview.Context) -> some View {
         let rows = reply["branches"].items, base = reply["default_branch"]
         Text("Proposed new checkout").font(.headline)
         Text("This is a description only. The destination and preparation are pending. Nothing is created.")
         incomplete(reply["branch_issue"], "branch")
         Text(verbatim: "Default branch · " + (base.isNull ? "Unknown" : base.text))
         if rows.isEmpty {
-            Text("No local branches were returned.")
+            Text(verbatim: emptyList(reply["branch_issue"], "local branches"))
         } else {
             Picker("Starting branch", selection: Binding(
                 get: { rows.firstIndex { $0.sameChatRow(selected) } ?? -1 },
-                set: { review.select(branch: rows.indices.contains($0) ? rows[$0] : .null, for: scope) }
+                set: { review.select(branch: rows.indices.contains($0) ? rows[$0] : .null, for: context) }
             )) {
                 Text("No current selection").tag(-1)
                 ForEach(rows.indices, id: \.self) { Text(verbatim: rows[$0]["name"].text).tag($0) }
@@ -369,7 +390,7 @@ private struct WorkspaceInspection: View {
             Text(verbatim: "Selected commit · " + selected["head"].text)
             if let reason = ChatWorkspaceReview.hold(selected, key: "name", in: rows, issue: reply["branch_issue"]) {
                 ChatWarning(reason)
-                Button("Clear branch") { review.select(branch: .null, for: scope) }
+                Button("Clear branch") { review.select(branch: .null, for: context) }
             }
             ForEach(matches, id: \.id) { Text(verbatim: "Already checked out · " + $0["path"].text) }
             if matches.isEmpty {
@@ -399,10 +420,19 @@ private func chatMode(_ profile: J) -> String {
 }
 private let chatProjectWarning = "Claude Code may still reach task files and shared Git data. Close any chat that uses this project before you publish, update or merge a pull request."
 
+private enum NewChatMode: String, CaseIterable {
+    case claude = "Claude session"
+    case shell = "Workspace terminal"
+    case text = "Text-only chat"
+}
+
 @MainActor
 private struct NewChat: View {
     @ObservedObject var model: DesktopModel
+    let inspect: () -> Void
     @Environment(\.studio) private var studio
+    @State private var mode = NewChatMode.claude
+    @State private var nativePlace: NativeChatPlace?
     @State private var title = ""
     @State private var selection = J.originalChatProfile.chatModelLabel
     private var profile: J { chat.chatProfiles.first { $0.chatModelLabel == selection } ?? .null }
@@ -424,6 +454,11 @@ private struct NewChat: View {
         if !usesProject { return "General folder" }
         return project.isNull ? "Selected project unavailable" : project["display_name"].text
     }
+    private var startingPoint: String {
+        if !path.isEmpty { return "Claude starts in the folder you chose. A linked checkout is refused." }
+        if !usesProject { return "Claude starts in a private folder with no project." }
+        return "Claude starts in this project’s registered folder. No copy or branch is created."
+    }
     private var name: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var issue: String? {
         if let reason = model.chatBlock() { return reason }
@@ -431,10 +466,7 @@ private struct NewChat: View {
         if profile.isNull { return "Choose an available model and effort." }
         if Int64(chat.chatActiveCount) >= (chat["open_limit"].number ?? 0) { return "Close a chat or increase the open chat limit in Settings." }
         if usesProject && project.isNull { return "Choose an active project or another folder." }
-        if name.isEmpty { return "Give this chat a title." }
-        if !J.string(title).validChatTitle {
-            return "Use one line without control characters, up to 200 Unicode scalars and 512 UTF-8 bytes."
-        }
+        if let reason = title.chatTitleIssue { return reason }
         if !textOnly || !allowLimited { return "Review the chat mode and folder access before opening." }
         return nil
     }
@@ -445,55 +477,73 @@ private struct NewChat: View {
             VStack(alignment: .leading, spacing: studio.gap) {
                 VStack(spacing: studio.rowGap) {
                     Text("New chat").font(studio.title).accessibilityAddTraits(.isHeader)
-                    if folio {
+                    if folio && mode == .text {
                         Text(verbatim: place).foregroundColor(studio.muted).multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                }.frame(maxWidth: .infinity, alignment: folio ? .center : .leading).padding(.vertical, folio ? studio.inset : 0)
-                VStack(alignment: .leading, spacing: studio.gap) {
-                    Picker("Model and effort", selection: $selection) {
-                        ForEach(chat.chatProfiles, id: \.chatModelLabel) { option in
-                            Text(verbatim: option.chatModelLabel).tag(option.chatModelLabel)
-                        }
-                    }.accessibilityLabel("Chat model and effort")
-                    Text("This choice applies to the new conversation. To change it later, open a new chat.")
-                        .font(studio.secondary).foregroundColor(studio.muted)
-                    TextField("Chat title", text: $title).textFieldStyle(.roundedBorder)
-                    Text("Starting folder").font(studio.heading(.headline))
-                    HStack {
-                        if !model.project.isNull {
-                            Button(model.project["display_name"].text) { choose("", general: false) }
-                        }
-                        Button("Choose folder…") { chooseFolder() }
-                        Button("General folder") { choose("", general: true) }
-                    }
-                    Text(verbatim: location).textSelection(.enabled)
-                }.folioPanel()
-                Text("Claude Code uses its normal Mac sign-in. If needed, sign in through the Claude CLI. Opening sends no message. Each Send may use paid credits or quota.")
-                Text("This conversation has no tools, shell, hooks or slash commands. Argus Prime supplies no task or folder instructions. Include any instructions you want Claude to follow in your message.")
-                Toggle("Open a text-only chat with Claude", isOn: $textOnly)
-                ChatWarning(chatProjectWarning + " Active Original folders and related folders stay reserved.")
-                Toggle("Allow this chat if task files may be reachable", isOn: $allowLimited)
-                ChatQuota(model: model, row: nil)
-                Text("This chat uses no task slot. Claude’s session ends when you close the chat. Argus Prime records output only. Replies can repeat your words or contain private information.")
-                Text("Codex and Antigravity haven’t passed the required isolation checks. Ask separately is unavailable because read-only access hasn’t been verified for the CLI and its tools.")
-                    .font(studio.secondary).foregroundColor(studio.muted)
-                if let issue { Text(verbatim: issue).foregroundColor(studio.colors.warning) }
-                HStack {
-                    Button("Open chat…") { open() }.desktopAction(.primary).disabled(issue != nil)
+                }.frame(maxWidth: .infinity, alignment: folio ? .center : .leading)
+                    .padding(.vertical, folio && mode == .text ? studio.inset : 0)
+                Picker("Chat type", selection: $mode) {
+                    ForEach(NewChatMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Chat type")
+                if mode != .text {
+                    NativeChatForm(model: model, workspace: model.chatWorkspace, shell: mode == .shell, title: $title,
+                                   place: $nativePlace, chooseFolder: chooseFolder, inspect: inspect).id(mode)
+                } else if !chat["available"].flag {
+                    ChatWarning(chat.chatUnavailableReason)
                     Button("Refresh") { model.refresh() }
-                    Button("AI tools") { model.openSettings(.tools) }
-                }
+                } else { textForm }
             }.padding(4).frame(maxWidth: folio ? 680 * studio.textScale : .infinity, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: folio ? .center : .leading)
         }.onChange(of: title) { _ in track() }.onChange(of: path) { _ in track() }
+            .onChange(of: nativePlace) { _ in track() }
+            .onChange(of: mode) { _ in allowLimited = false; textOnly = false }
             .onChange(of: selection) { _ in allowLimited = false; textOnly = false }
             .onChange(of: project.chatProjectReview) { _ in allowLimited = false }
             .onDisappear { model.trackEdits(editor, name: "new chat", dirty: false) }
     }
 
+    @ViewBuilder private var textForm: some View {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Picker("Model and effort", selection: $selection) {
+                ForEach(chat.chatProfiles, id: \.chatModelLabel) { option in
+                    Text(verbatim: option.chatModelLabel).tag(option.chatModelLabel)
+                }
+            }.accessibilityLabel("Chat model and effort")
+            Text("This choice applies to the new conversation. To change it later, open a new chat.")
+                .font(studio.secondary).foregroundColor(studio.muted)
+            TextField("Chat title", text: $title).textFieldStyle(.roundedBorder)
+            Text("Starting folder").font(studio.heading(.headline))
+            HStack {
+                if !model.project.isNull {
+                    Button(model.project["display_name"].text) { choose("", general: false) }
+                }
+                Button("Choose folder…") { chooseFolder() }
+                Button("General folder") { choose("", general: true) }
+            }
+            Text(verbatim: location).textSelection(.enabled)
+            Text(verbatim: startingPoint + " Selections in Inspect workspace aren’t used.")
+                .font(studio.secondary).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
+        }.folioPanel()
+        Text("Claude Code uses its normal Mac sign-in. If needed, sign in through the Claude CLI. Opening sends no message. Each Send may use paid credits or quota.")
+        Text("This conversation has no tools, shell, hooks, skills or slash commands. It can’t start child agents, and a closed conversation can’t be resumed. Argus Prime supplies no task or folder instructions. Include any instructions you want Claude to follow in your message.")
+        Toggle("Open a text-only chat with Claude", isOn: $textOnly)
+        ChatWarning(chatProjectWarning + " Active Original folders and related folders stay reserved.")
+        Toggle("Allow this chat if task files may be reachable", isOn: $allowLimited)
+        ChatQuota(model: model, row: nil)
+        Text("This chat uses no task slot. Claude’s session ends when you close the chat. Argus Prime records output only. Replies can repeat your words or contain private information.")
+        Text("Codex and Antigravity haven’t passed the required isolation checks. Ask separately is unavailable because read-only access hasn’t been verified for the CLI and its tools.")
+            .font(studio.secondary).foregroundColor(studio.muted)
+        if let issue { Text(verbatim: issue).foregroundColor(studio.colors.warning) }
+        HStack {
+            Button("Open chat…") { open() }.desktopAction(.primary).disabled(issue != nil)
+            Button("Refresh") { model.refresh() }
+            Button("AI tools") { model.openSettings(.tools) }
+        }
+    }
+
     private func track() {
-        model.trackEdits(editor, name: "new chat", dirty: !title.isEmpty || !path.isEmpty)
+        model.trackEdits(editor, name: "new chat", dirty: !title.isEmpty || !path.isEmpty || nativePlace != nil)
     }
 
     private func choose(_ value: String, general: Bool) {
@@ -511,7 +561,7 @@ private struct NewChat: View {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url, url.isFileURL, model.preparationRoute == origin,
               model.chatTarget == nil, !model.busy, model.confirmation == nil else { return }
-        choose(url.path, general: false)
+        if mode == .text { choose(url.path, general: false) } else { nativePlace = .folder(url.path) }
     }
 
     private func open() {
@@ -550,10 +600,11 @@ private struct ChatDetail: View {
     @ViewBuilder private var detail: some View {
         let live = row["state"] == "open"
         let blocked = model.chatBlock() != nil
+        let native = row.nativeChat != nil
         if row["limited"].flag && row["state"] != "closed" {
             ChatWarning(chatProjectWarning)
         }
-        if live && !saved && model.state["chat"]["full"].flag {
+        if live && !saved && !native && model.state["chat"]["full"].flag {
             ChatWarning("The shared limit stopped recording. Live output continues with a gap in the recording.")
         }
         ScrollView {
@@ -564,14 +615,14 @@ private struct ChatDetail: View {
                     StudioBadge(row.chatStatus)
                     Button("Refresh") { model.refresh() }.disabled(!model.terminalOwner.isEmpty)
                     if row["state"].oneOf("open", "opening", "held") {
-                        Button(row["state"] == "held" ? "Retry close…" : "Close chat…") {
+                        Button(row["state"] == "held" ? "Retry close…" : native ? "Close terminal…" : "Close chat…") {
                             model.changeChat("close", row: row)
                         }.desktopAction(.destructive).disabled(blocked)
                     }
                 }
-                Text(verbatim: chatMode(row.chatProfile) + " · " + row["folder"].text)
+                Text(verbatim: (native ? row.chatModeLabel : chatMode(row.chatProfile)) + " · " + row["folder"].text)
                     .font(studio.secondary).textSelection(.enabled)
-                if model.state.planSupported, row.planThread.validPlanThread, row["state"].oneOf("open", "closed"),
+                if !native, model.state.planSupported, row.planThread.validPlanThread, row["state"].oneOf("open", "closed"),
                    !row["folder_unverified"].flag, let project = model.state.chatProject(row["project_id"].text),
                    project["repository_path"] == row["folder"] {
                     ChatPlanButton(model: model, thread: row.planThread)
@@ -582,28 +633,44 @@ private struct ChatDetail: View {
                         .disabled(blocked || model.refreshing || row["state"] == "closing")
                 }
                 if row["reason"].present { Text(verbatim: row["reason"].text).textSelection(.enabled) }
-                if row["state"] == "held" { ChatWarning("Claude may still be running. The folder stays reserved. Review the hold, then retry close.") }
+                if row["state"] == "held" { ChatWarning((native ? "Programs from this terminal" : "Claude") + " may still be running. The folder stays reserved. Review the hold, then retry close.") }
                 if row["state"].oneOf("opening", "open"), !row["keyboard_available"].flag {
                     let reason = row["keyboard_reason"].present ? row["keyboard_reason"].text : "Messages are unavailable."
                     if !row["reason"].text.hasSuffix(reason) { Text(verbatim: reason) }
                 }
-                if live {
-                    Picker("Show terminal output", selection: $saved) {
-                        Text("Live terminal").tag(false)
-                        Text("Saved recording").tag(true)
-                    }.pickerStyle(.segmented).disabled(!model.terminalOwner.isEmpty)
-                }
-                if live && !saved || (row["used_bytes"].number ?? 0) > 0 {
-                    ChatDisplay(model: model, row: row, recording: !live || saved, height: terminalHeight)
-                        .id([model.preparationRoute.freshness.uuidString, live && !saved ? "live" : "recording"])
-                } else { Text("No recorded output is available.") }
-                ChatQuota(model: model, row: row)
-                ChatRecordingControls(model: model, row: row)
+                if native { nativeOutput } else { recordedOutput }
                 if let reason = model.chatBlock(), model.terminalOwner.isEmpty { Text(verbatim: reason) }
                 Text("Closing the window leaves open chats running. Quit asks before stopping them. No conversation is resumed automatically.")
                     .font(studio.secondary).foregroundColor(studio.muted)
             }.padding(4).frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    @ViewBuilder private var nativeOutput: some View {
+        if row["state"] == "open" {
+            ChatDisplay(model: model, row: row, recording: false, height: terminalHeight)
+                .id(model.preparationRoute.freshness)
+            Text("Argus Prime doesn’t record this terminal. Typing here never approves a task or a request in Needs you.")
+                .font(studio.secondary)
+        } else if row["state"] == "closed" {
+            NativeChatClosed(model: model, row: row)
+        }
+    }
+
+    @ViewBuilder private var recordedOutput: some View {
+        let live = row["state"] == "open"
+        if live {
+            Picker("Show terminal output", selection: $saved) {
+                Text("Live terminal").tag(false)
+                Text("Saved recording").tag(true)
+            }.pickerStyle(.segmented).disabled(!model.terminalOwner.isEmpty)
+        }
+        if live && !saved || (row["used_bytes"].number ?? 0) > 0 {
+            ChatDisplay(model: model, row: row, recording: !live || saved, height: terminalHeight)
+                .id([model.preparationRoute.freshness.uuidString, live && !saved ? "live" : "recording"])
+        } else { Text("No recorded output is available.") }
+        ChatQuota(model: model, row: row)
+        ChatRecordingControls(model: model, row: row)
     }
 }
 
@@ -633,6 +700,17 @@ private struct ChatDisplay: View {
                     Text("Saved output").font(.headline)
                     if terminal.ready { Button("Reload from start") { page = 0; retry += 1 } }
                     if terminal.more { Button("Next page") { page += 1 } }
+                } else if terminal.native {
+                    if !model.terminalOwner.isEmpty {
+                        Button("Release keyboard ⌘.") { terminal.handBack() }.keyboardShortcut(".", modifiers: .command)
+                            .accessibilityHint("Clear unsent typing and leave the terminal running.")
+                    } else {
+                        Button("Take keyboard ⌘↩") { terminal.take(row) }.desktopAction(.primary)
+                            .keyboardShortcut(.return, modifiers: .command)
+                            .disabled(!row["keyboard_available"].flag || !terminal.ready || !terminal.inputReady || terminal.more ||
+                                model.chatBlock() != nil)
+                            .accessibilityHint("Type into the program now in front. Press Command Period to release.")
+                    }
                 } else if !model.terminalOwner.isEmpty {
                     Button("Disconnect ⌘.") { terminal.handBack() }.keyboardShortcut(".", modifiers: .command)
                         .accessibilityHint("Clear unsent text and leave the chat running.")
@@ -650,13 +728,24 @@ private struct ChatDisplay: View {
             WatchTerminalView(terminal: terminal)
                 .frame(height: height).background(Color(white: 0.07))
                 .clipShape(RoundedRectangle(cornerRadius: studio.radius))
-                .accessibilityLabel(terminal.recording ? "Saved Claude output" : "Claude terminal")
+                .accessibilityLabel(terminal.recording ? "Saved Claude output" :
+                    row["native"]["mode"] == "shell" ? "Workspace terminal" : "Claude terminal")
             if !terminal.notice.isEmpty { Text(verbatim: terminal.notice) }
-            if !terminal.recording && !terminal.failed { messageControls }
+            if terminal.native {
+                if !terminal.failed { Text(keyboardStatus).font(studio.secondary) }
+            } else if !terminal.recording && !terminal.failed { messageControls }
         }.task(id: [page, retry]) {
             if terminal.failed || (retry > 0 && page == 0) { terminal.reloadOutput() }
             await terminal.observe()
         }.onDisappear { terminal.handBack() }
+    }
+
+    private var keyboardStatus: String {
+        if terminal.connecting { return "Checking this terminal…" }
+        if terminal.attached { return "Typing goes to the program in front. Escape goes there too. Release the keyboard to close this terminal." }
+        if !terminal.ready || terminal.more { return "Waiting for the latest live output…" }
+        if !terminal.inputReady { return "Checking the program in front before typing is available…" }
+        return "Take the keyboard to type. Argus Prime releases it when another program comes to the front."
     }
 
     @ViewBuilder private var messageControls: some View {

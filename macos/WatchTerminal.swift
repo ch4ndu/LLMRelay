@@ -754,7 +754,7 @@ final class WatchTerminal: ObservableObject {
         enqueue(input, action: .typing)
     }
 
-    fileprivate func acceptsInput(_ action: WatchOutput.Action) -> Bool {
+    func acceptsInput(_ action: WatchOutput.Action) -> Bool {
         guard mode == .typing, decision(action) != .deny else {
             discardPending()
             notice = "Input paused. This typing was not sent. Check the latest output or choose Finish typing."
@@ -1236,9 +1236,9 @@ private final class TerminalText: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
-        guard focused, let terminal = terminal as? WatchTerminal, terminal.acceptsInput(.paste),
+        guard focused, let keyboard = terminal as? any TerminalKeyboard, keyboard.acceptsPaste(),
               let string = NSPasteboard.general.string(forType: .string) else { return }
-        terminal.paste(string)
+        if let chat = keyboard as? ChatTerminal { chat.paste(string) } else { (keyboard as? WatchTerminal)?.paste(string) }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -1258,7 +1258,7 @@ private final class TerminalText: NSTextView {
             window?.makeFirstResponder(nil)
             return
         }
-        guard focused, let terminal = terminal as? WatchTerminal,
+        guard focused, let terminal = terminal as? any TerminalKeyboard,
               !event.modifierFlags.contains(.command) else {
             super.keyDown(with: event)
             return
@@ -1286,5 +1286,13 @@ private final class TerminalText: NSTextView {
             } else { input = event.characters ?? "" }
         }
         terminal.type(input)
+    }
+}
+
+extension WatchTerminal {
+    // Hiding or replacing the display, or reconnecting, changes this identity.
+    var visibleAttachment: WatchOutput.View? {
+        guard wire != nil, mode == .watching || mode == .occupied, scroll?.watchVisible == true else { return nil }
+        return view
     }
 }

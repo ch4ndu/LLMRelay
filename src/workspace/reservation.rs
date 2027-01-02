@@ -102,13 +102,14 @@ pub(crate) fn ordinary(db: &Connection, task: &str) -> Result<bool> {
 }
 
 fn can_review(db: &Connection, task: &str, version: i64) -> Result<bool> {
+    let chat_hold = crate::chat::project_hold("t.project_id");
     Ok(!crate::workflow::start::restore_held(db)? && db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=?1 AND version=?2 AND archived_at IS NULL
+        &format!("SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=?1 AND version=?2 AND archived_at IS NULL
          AND lifecycle IN ('backlog','ready') AND attention IN ('none','queued_capacity','blocked','needs_input','run_next_requested')
          AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id)
          AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
-         AND NOT EXISTS(SELECT 1 FROM chat_project_leases WHERE project_id=t.project_id)
-         AND NOT EXISTS(SELECT 1 FROM recipe_schedule_fires WHERE task_id=t.id AND authorization_id IS NOT NULL))",
+         AND NOT {chat_hold}
+         AND NOT EXISTS(SELECT 1 FROM recipe_schedule_fires WHERE task_id=t.id AND authorization_id IS NOT NULL))"),
         params![task, version], |r| r.get::<_, bool>(0))?)
 }
 

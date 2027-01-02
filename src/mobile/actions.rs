@@ -532,6 +532,7 @@ fn permission_delivery(
         .query_row(
             "SELECT pr.state,pr.delivery_state,pr.reserved_behavior,pr.revision
              FROM permission_requests pr
+             JOIN attempts a ON a.id=pr.attempt_id AND a.task_id=pr.task_id
              JOIN audit_events e ON e.entity_kind='permission_request' AND e.entity_id=pr.id
              WHERE pr.id=?1 AND pr.project_id=?2 AND pr.task_id=?3 AND pr.decision_kind=?4
                AND pr.decision_actor='authenticated_human' AND pr.matching_rule_id IS NULL
@@ -583,7 +584,11 @@ pub(crate) fn status(app: &Application, scope: &Scope, key: &Operation) -> Resul
     let mut receipt = json!({"key":key});
     let (state, reason) = if key.kind == Kind::Decide {
         let recorded = recorded.context(Failure::Unknown)?;
-        permission_delivery(&db, scope, key, &recorded)?
+        let delivery = permission_delivery(&db, scope, key, &recorded)?;
+        if delivery.0 == "UNKNOWN" {
+            receipt["decisionRecorded"] = json!(true);
+        }
+        delivery
     } else {
         let recorded = recorded?;
         let guidance = match key.kind {

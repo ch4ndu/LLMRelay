@@ -94,7 +94,11 @@ empty folder before pairing. See [retained data](../docs/OPERATIONS.md#start-fre
   or **Deny**. This decision cannot create a permanent rule. Use the Mac
   for terminal prompts, unsupported actions and questions from other roles.
 - If an answer is uncertain, check its status and the Mac before doing
-  anything again. A recorded decision does not prove the tool ran.
+  anything again. **Decision saved on the Mac** means your choice was
+  recorded. Delivery can still be unknown. Even confirmed delivery
+  leaves the command outcome open. If guidance was changed or replaced,
+  check the original message on the Mac. Removing a reminder from your
+  phone does not send or cancel anything.
 
 ## Choose what to share
 

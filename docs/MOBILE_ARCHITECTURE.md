@@ -62,6 +62,14 @@ and every five seconds while active. Unconfirmed state disables decisions.
 | Edit or cancel | Same grant, eligible ordinary guidance and matching revision before reservation | A held reply or a reserved message stays locked. |
 | Allow once or deny | Exact supported tool request, boot, session, generation, revision and workspace | Recording the choice precedes delivery. Neither proves command success. |
 
+A decision status can include `decisionRecorded: true` when the Mac
+can match the stored choice to the original operation, device grant,
+request and revision but cannot establish delivery. The phone shows that
+the Mac saved the choice. Delivery stays `UNKNOWN`, the reminder stays
+open and no command outcome is implied. An absent field gives no extra
+evidence. A changed guidance revision stays `UNCERTAIN` with `REPLACED`.
+Neither case triggers another submission.
+
 Only supported running Managers can receive guidance. Use Watch on the Mac
 for terminal-only input. Role results carry a free-form summary. Only a
 small list of fixed standalone questions can be shown without exposing

@@ -198,14 +198,27 @@ struct BackgroundFixture {
         await review.check(model)
         precondition(current() != nil)
 
-        review.select(checkout: chatCheckout, for: scope)
+        guard let context = review.context(in: model) else { preconditionFailure() }
+        review.select(checkout: chatCheckout, for: context)
         precondition(current() == nil, "A new selection kept the old status")
         var changed = chatReview
         changed["checkouts"] = []
         changed["checkout_issue"] = "changed"
         await service.offer(chat: chat, review: changed)
         await review.check(model)
-        precondition(current()?["checkout_issue"] == "changed" && review.selection(for: scope).checkout == chatCheckout)
+        precondition(current() == nil && review.selection(for: scope).checkout.isNull)
+        precondition(review.clearedReason(for: scope) != nil)
+
+        // A partial list cannot prove the selected checkout changed.
+        await service.offer(chat: chat, review: chatReview)
+        await review.check(model)
+        guard let fresh = review.context(in: model), current() != nil else { preconditionFailure() }
+        review.select(checkout: chatCheckout, for: fresh)
+        changed["checkout_issue"] = "limited"
+        await service.offer(chat: chat, review: changed)
+        await review.check(model)
+        precondition(current()?["checkout_issue"] == "limited" && review.selection(for: scope).checkout == chatCheckout)
+        precondition(review.clearedReason(for: scope) == nil)
 
         await service.advance(to: 111, taskVersion: 2, holding: DesktopRequest.chatReviewPath)
         let late = Task { await review.check(model) }

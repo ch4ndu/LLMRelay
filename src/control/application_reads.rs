@@ -7,8 +7,8 @@ use crate::config::InstancePaths;
 use crate::diagnostics::baseline::Stage;
 use crate::domain::PeerProcessIdentity;
 use crate::operations::application_reads::{
-    confirm_release, decode_object, named_fields, Access, Audience, Handoff, ReadQuery,
-    ReadRefusal, ReaderGuard, Registry,
+    confirm_release, decode_object, named_fields, Audience, Handoff, ReadQuery, ReadRefusal,
+    ReaderGuard, Registry, Selection,
 };
 use crate::operations::Application;
 use crate::protocol::ClientKind;
@@ -127,7 +127,7 @@ fn generation_start(proof: &PeerAdmissionProof) -> Result<(i64, i64)> {
 pub(crate) enum ReaderRequest {
     Open {
         #[serde(deserialize_with = "named_fields")]
-        access: Access,
+        access: Selection,
     },
     Status {},
     Read {
@@ -277,7 +277,7 @@ async fn run_admitted<T: Send + 'static>(
 async fn open_reader(
     app: &Application,
     proof: Option<PeerAdmissionProof>,
-    access: Access,
+    access: Selection,
 ) -> Result<Result<LiveReader, ReadRefusal>> {
     let verified = run_admitted(app, ControlWork::Ordinary, move |app| {
         VerifiedPeer::verify(app, proof.as_ref(), InstalledImage::Helper)

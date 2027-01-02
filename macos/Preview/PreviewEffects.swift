@@ -1,6 +1,32 @@
+import Foundation
+
+// Replays fixed sample output. It opens no terminal and refuses everything except watching.
+private final class PreviewWatchConnection: WatchConnection {
+    func connect(_ identity: DesktopIdentity, complete: @escaping @MainActor @Sendable (Bool) -> Void) {
+        Task { @MainActor in complete(true) }
+    }
+
+    func submit(_ commands: [J], complete: @escaping @MainActor @Sendable (Result<J, Error>) -> Void) {
+        let result = Result { try Self.reply(commands) }
+        Task { @MainActor in complete(result) }
+    }
+
+    func close() {}
+
+    private static func reply(_ commands: [J]) throws -> J {
+        guard commands.count == 1, let command = commands.first else { throw DesktopError.unsupported }
+        if command["kind"] == "attach", command["view_only"] == true {
+            return ["mode": "watch", "control_available": false]
+        }
+        guard command["kind"] == "attachment_transcript", let sequence = command["after_sequence"].number
+        else { throw DesktopError.unsupported }
+        return try PreviewSnapshot.watchPage(epoch: command["after_epoch"], after: sequence)
+    }
+}
+
 @MainActor
 final class PreviewEffects {
-    nonisolated static let makeWatchConnection: WatchConnectionFactory = { nil }
+    nonisolated static let makeWatchConnection: WatchConnectionFactory = { PreviewWatchConnection() }
 
     let preferences: MacPreferences
     let slack: SlackAlerts
@@ -28,6 +54,8 @@ final class PreviewEffects {
             let observation = try BoundWorkspace(owner: model, client: client, status: snapshot.status,
                                                  attention: snapshot.attention, workspace: snapshot.workspace)
             bound = observation
+            // Watch binds sample runs to this path. Nothing exists there.
+            model.managedDataDirectory = snapshot.status.data_dir
             return observation
         }
     }

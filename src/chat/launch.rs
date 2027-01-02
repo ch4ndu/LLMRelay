@@ -1,3 +1,4 @@
+use super::native::Capability;
 use super::protection::{verified_version, Launch};
 use crate::operations::Application;
 use anyhow::{ensure, Context, Result};
@@ -67,18 +68,23 @@ pub(super) fn sandbox(plan: &Launch, pty: bool) -> Result<Command> {
         .arg(&plan.image.canonical_path)
         .current_dir(&plan.folder)
         .env_clear()
-        .env("HOME", &plan.home)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("TERM", "xterm-256color")
-        .env("LANG", "en_US.UTF-8")
-        .env("PWD", &plan.folder)
-        .env("DISABLE_AUTOUPDATER", "1")
-        .env("DISABLE_UPDATES", "1")
-        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .env("CMUX_CODEX_HOOKS_DISABLED", "1");
-    for key in ["USER", "LOGNAME", "SHELL", "TMPDIR"] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
+        .env("PWD", &plan.folder);
+    if let Some(native) = &plan.native {
+        command.envs(native.environment());
+    } else {
+        command
+            .env("HOME", &plan.home)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("TERM", "xterm-256color")
+            .env("LANG", "en_US.UTF-8")
+            .env("DISABLE_AUTOUPDATER", "1")
+            .env("DISABLE_UPDATES", "1")
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .env("CMUX_CODEX_HOOKS_DISABLED", "1");
+        for key in ["USER", "LOGNAME", "SHELL", "TMPDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
         }
     }
     // Mark every descriptor beyond stdio, including descriptors opened without CLOEXEC
@@ -130,44 +136,57 @@ pub(super) fn matches_version(digest: Option<&str>, output: &[u8]) -> bool {
 
 pub(super) fn spawn(app: &Application, plan: &Launch, id: &str) -> Result<(Child, File)> {
     plan.revalidate(app)?;
+    if let Some(native) = &plan.native {
+        native.admit(app, plan)?;
+    }
     require_opening(app, id, plan)?;
-    let (status, output) = crate::providers::bounded_inspection(
-        sandbox(plan, false)?.arg("--version"),
-        "inspect protected Claude",
-        Duration::from_secs(10),
-    )?;
-    ensure!(
-        status.success() && matches_version(plan.image.sha256.as_deref(), &output),
-        "Installed Claude version changed."
-    );
+    let shell = plan
+        .native
+        .as_ref()
+        .is_some_and(|native| native.binding.mode == Capability::Shell);
+    if !shell {
+        let (status, output) = crate::providers::bounded_inspection(
+            sandbox(plan, false)?.arg("--version"),
+            "inspect protected Claude",
+            Duration::from_secs(10),
+        )?;
+        ensure!(
+            status.success() && matches_version(plan.image.sha256.as_deref(), &output),
+            "Installed Claude version changed."
+        );
+    }
     let mut command = sandbox(plan, true)?;
-    command.args([
-        "--model",
-        &plan.profile.model,
-        "--effort",
-        &plan.profile.effort,
-        "--strict-mcp-config",
-        "--mcp-config",
-        r#"{"mcpServers":{}}"#,
-        "--setting-sources",
-        "",
-        "--disable-slash-commands",
-        "--permission-mode",
-        "dontAsk",
-        "--tools",
-        "",
-        "--no-session-persistence",
-        "--session-id",
-        &plan.session_id.to_string(),
-        "--settings",
-        r#"{"disableAllHooks":true}"#,
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "-p",
-    ]);
+    if let Some(native) = &plan.native {
+        command.args(native.arguments()?);
+    } else {
+        command.args([
+            "--model",
+            &plan.profile.model,
+            "--effort",
+            &plan.profile.effort,
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--setting-sources",
+            "",
+            "--disable-slash-commands",
+            "--permission-mode",
+            "dontAsk",
+            "--tools",
+            "",
+            "--no-session-persistence",
+            "--session-id",
+            &plan.session_id.to_string(),
+            "--settings",
+            r#"{"disableAllHooks":true}"#,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "-p",
+        ]);
+    }
     let mut primary = -1;
     let mut secondary = -1;
     let mut initial = size(34, 112)?;
@@ -190,23 +209,30 @@ pub(super) fn spawn(app: &Application, plan: &Launch, id: &str) -> Result<(Child
             "Cannot isolate terminal descriptors."
         );
     }
-    // Stream JSON must cross the output PTY without line-discipline translation.
-    let mut attrs = std::mem::MaybeUninit::<libc::termios>::uninit();
-    ensure!(
-        unsafe { libc::tcgetattr(secondary, attrs.as_mut_ptr()) } == 0,
-        "Cannot read terminal settings."
-    );
-    let mut attrs = unsafe { attrs.assume_init() };
-    unsafe { libc::cfmakeraw(&mut attrs) };
-    ensure!(
-        unsafe { libc::tcsetattr(secondary, libc::TCSANOW, &attrs) } == 0,
-        "Cannot disable terminal echo."
-    );
     nonblocking(&master)?;
-    command
-        .stdin(Stdio::piped())
-        .stdout(slave)
-        .stderr(Stdio::null());
+    if plan.native.is_some() {
+        command
+            .stdin(slave.try_clone()?)
+            .stderr(slave.try_clone()?)
+            .stdout(slave);
+    } else {
+        // Stream JSON must cross the output PTY without line-discipline translation.
+        let mut attrs = std::mem::MaybeUninit::<libc::termios>::uninit();
+        ensure!(
+            unsafe { libc::tcgetattr(secondary, attrs.as_mut_ptr()) } == 0,
+            "Cannot read terminal settings."
+        );
+        let mut attrs = unsafe { attrs.assume_init() };
+        unsafe { libc::cfmakeraw(&mut attrs) };
+        ensure!(
+            unsafe { libc::tcsetattr(secondary, libc::TCSANOW, &attrs) } == 0,
+            "Cannot disable terminal echo."
+        );
+        command
+            .stdin(Stdio::piped())
+            .stdout(slave)
+            .stderr(Stdio::null());
+    }
     plan.revalidate(app)?;
     let _admission = app
         .intake_lock

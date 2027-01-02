@@ -194,6 +194,15 @@ pub(crate) fn authenticated(
         if request.method != "POST" || !request.body.is_object() {
             return invalid_request();
         }
+        let native = request.path == "/api/chat/native-review"
+            || (request.path == "/api/chat/command" && crate::chat::native_command(&request.body))
+            || (request.path == "/api/chat/terminal"
+                && (request.body["kind"] == "input" || !request.body["expected_job"].is_null()));
+        if native {
+            if let Err(response) = require_feature(features, protocol::NATIVE_CHAT_FEATURE) {
+                return response;
+            }
+        }
         let operation_id = if request.path == "/api/chat/command" {
             let Some(id) = request.body["operation_id"]
                 .as_str()
@@ -210,12 +219,19 @@ pub(crate) fn authenticated(
             Err(cause) => {
                 if let Some(id) = operation_id {
                     let refusal = cause.downcast_ref::<crate::chat::Refused>();
+                    let held = cause
+                        .downcast_ref::<crate::workspace::cleanup::HeldRegistration>()
+                        .map(ToString::to_string);
+                    let message = refusal.map_or(
+                        "Chat could not confirm the outcome. Refresh and check the result before continuing.",
+                        |r| r.0,
+                    );
                     return super::checked_operation_error_response(
                         StatusCode::CONFLICT,
                         &id,
                         refusal.is_none(),
                         false,
-                        refusal.map_or("Chat could not confirm the outcome. Refresh and check the result before continuing.", |r| r.0),
+                        held.as_deref().unwrap_or(message),
                     );
                 }
                 if cause.is::<rusqlite::Error>() || cause.is::<std::io::Error>() {

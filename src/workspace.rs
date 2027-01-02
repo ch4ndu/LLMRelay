@@ -226,6 +226,57 @@ pub(crate) fn linked_admin(root: &Path, common: &Path) -> Result<PathBuf> {
     Ok(admin)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorktreeLock {
+    Missing,
+    Managed,
+    Personal,
+}
+
+fn managed_lock_reason(root: &Path) -> Option<String> {
+    if !root.parent()?.ends_with("artifacts/worktrees") {
+        return None;
+    }
+    let attempt = root.file_name()?.to_str()?;
+    Some(format!("AgentPane task copy {attempt}"))
+}
+
+pub(crate) fn worktree_lock(root: &Path, admin: &Path) -> Result<WorktreeLock> {
+    let file = admin.join("locked");
+    match file.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WorktreeLock::Missing)
+        }
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    let recorded = crate::delivery::regular(&file, 4096)?;
+    let managed = managed_lock_reason(root)
+        .is_some_and(|reason| recorded == format!("{reason}\n").as_bytes());
+    Ok(if managed {
+        WorktreeLock::Managed
+    } else {
+        WorktreeLock::Personal
+    })
+}
+
+// The caller holds the repository lock and has verified who created this worktree.
+fn lock_managed_worktree(repository: &RepositoryInfo, root: &Path) -> Result<()> {
+    let admin = linked_admin(root, &repository.common_directory)?;
+    let reason = managed_lock_reason(root).context("This is not a managed task copy.")?;
+    let path = root.to_str().context("worktree path must be UTF-8")?;
+    command(
+        &repository.root,
+        &["worktree", "lock", "--reason", &reason, "--", path],
+    )?;
+    if linked_admin(root, &repository.common_directory)? != admin
+        || worktree_lock(root, &admin)? != WorktreeLock::Managed
+    {
+        bail!("The task worktree registration changed. Review the workspace.")
+    }
+    Ok(())
+}
+
 pub(crate) fn create_worktree(
     repository: &RepositoryInfo,
     destination: &Path,
@@ -287,20 +338,19 @@ pub(crate) fn create_worktree(
     {
         bail!("The project or workspace folder changed before creation.")
     }
-    command(
-        &repository.root,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            "--no-checkout",
-            "--",
-            target
-                .to_str()
-                .context("worktree destination must be UTF-8")?,
-            base,
-        ],
-    )?;
+    let lock_reason = managed_lock_reason(&target);
+    let mut add = vec!["worktree", "add", "--detach", "--no-checkout"];
+    if let Some(reason) = &lock_reason {
+        add.extend(["--lock", "--reason", reason.as_str()]);
+    }
+    add.extend([
+        "--",
+        target
+            .to_str()
+            .context("worktree destination must be UTF-8")?,
+        base,
+    ]);
+    command(&repository.root, &add)?;
     let created = inspect_for_registration(destination)?;
     require_isolated_worktree(&repository.root, &created.root)?;
     if created.root != target
@@ -312,6 +362,9 @@ pub(crate) fn create_worktree(
     }
     let identity = checkout_identity(&created)?;
     let admin = linked_admin(&created.root, &created.common_directory)?;
+    if lock_reason.is_some() && worktree_lock(&created.root, &admin)? != WorktreeLock::Managed {
+        bail!("Git did not lock the new task worktree. Review the workspace.")
+    }
     let verify_roots = || -> Result<()> {
         if destination.canonicalize()? != target
             || checkout_identity(repository)? != original

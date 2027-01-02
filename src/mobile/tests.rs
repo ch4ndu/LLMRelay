@@ -2073,7 +2073,7 @@ fn permission_case(decision: &str, original_folder: bool, mac_first: bool) -> Re
         crate::permissions::expire_deadlines(&app.store)?;
         assert_eq!(
             actions::status(&app, &device, &reviewed.key)?,
-            json!({"key": reviewed.key, "state": "UNKNOWN"})
+            json!({"key": reviewed.key, "state": "UNKNOWN", "decisionRecorded": true})
         );
         assert_eq!(
             crate::permissions::reserve_connection_denial(&app.store, "connection", "expired")?,

@@ -92,7 +92,8 @@ final class TerminalSocket: WatchConnection, @unchecked Sendable {
         "control_requests_v1", "native_companion_v1", "native_desktop_v1", "workspace_setup_v1", "desktop_target_v1",
         "history_view_v1", "provider_validation_v1", "multi_workflow_v1", "single_agent_presets_v1",
         "task_interactions_v1", "history_insights_v1", "workflow_comparisons_v1",
-        "schedule_execution_authorization_v1", "schedule_occurrence_stop_intent_v1", "project_knowledge_v1"
+        "schedule_execution_authorization_v1", "schedule_occurrence_stop_intent_v1", "project_knowledge_v1",
+        "native_chat_v1"
     ]
 
     static func chatDesktop(_ request: J, root: String, identity: DesktopIdentity,

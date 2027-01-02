@@ -1,5 +1,10 @@
 # Permission and provider signals
 
+A live terminal can show the service’s permission request beside its
+output. Check the owning session and review the exact action. An answer
+recorded by the service may still await delivery. Confirmed delivery
+does not establish the outcome of the requested command.
+
 Use **Queue** to find the task. Open **Review permission** for a specific
 request or [Watch](TASKDECK_MANAGER.md) for a prompt inside the agent’s
 terminal. Open **Tasks → Sessions and permissions** to inspect the session

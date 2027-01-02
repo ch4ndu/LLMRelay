@@ -106,29 +106,24 @@ stay separate from shared project history.
 
 ## 3. Choose where work happens
 
-**Where to work** belongs on every task, for both workflows. I can see and
-change it before queueing. Editing, switching agents, reopening a draft or
-restarting the app must preserve my choice. If the new team cannot use it,
-show the blocking role and my alternatives. Never silently switch folders.
+Each new managed task uses its own Git worktree and task branch. This
+applies to Single agent and TRIP. I choose a project’s default local branch
+and can change the starting branch for one task. I see the commit and can
+review setup steps, individual ignored files and specific staged or working
+versions of unfinished edits. Unselected edits and my index stay in my
+checkout. Recovery and rework keep the agreed starting point.
 
-| My choice | What happens | What I need to know |
-| --- | --- | --- |
-| **Original folder** | The agent works where I already work. I can see changes in my editor as they happen. | Local changes and files Git ignores may be visible. I approve the actual folder for this task. I should save important work and avoid editing the same files at the same time. Stopping leaves changes on disk. |
-| **Separate workspace** | I can set a default local branch for a project and choose a different starting branch for a task. AgentPane creates a task branch and a separate Git worktree. Recovery and rework keep the starting commit. | My checkout stays on its current branch with my files and staging intact. I can review optional setup commands and individual ignored files. Those private files stay out of the result. I can also select staged or working versions of unfinished edits as a separate starting point. |
+Personal CLI Chat can run in my original checkout while a managed task
+works in its separate worktree. I can edit my files and make commits.
+Linked worktrees share Git references. A branch change can invalidate a
+review. Check the checkout, branch and reviewed result again before acting.
+Leave my work in place and explain any hold. Never open a managed worktree
+as a personal terminal or silently change folders.
 
-Only one task can use the original folder. It starts when the project is
-idle. An additional task needs a separate workspace and my permission to
-run alongside other work. The app shows that choice on new eligible
-tasks. **Run alone** waits for other tasks to free their places in this
-project and keeps those places free while it runs. The app keeps choices I saved
-earlier. Two ways of opening a folder must never give two writers control.
-
-**Example.** A is editing my project. B is next in line for the original
-folder. C can start in a separate workspace if I allow parallel work and
-there is room. If I accept A while C is still running, B waits for C. The
-queue should name what B is waiting for. More parallel starts can delay B.
-Once the project is free, B should see A's accepted edits. If the folder
-changed unexpectedly, ask me to inspect it before continuing.
+**Run alone** waits for other managed tasks in the project and keeps
+their places free while it runs. If I allow parallel work, eligible tasks
+can share the project up to its limits, each in a separate worktree. The
+app tells me which task or limit is holding up a start.
 
 ## 4. Set limits and step away
 
@@ -202,6 +197,11 @@ One task owns each grid. Panes have equal heights and use one or two
 columns as space permits. I can keep a single column or restore automatic
 layout. I can expand a pane and restore the grid.
 I can tell a private note from a message that will reach an agent.
+I can review a supported permission request beside the terminal that
+raised it. I see which session owns the request, what it asks for and
+which answer I am about to send. If someone answers elsewhere or the
+session changes, my old confirmation can’t answer a different request.
+I can tell a saved decision from delivery and from the command’s result.
 I can scroll without sending input. Take keyboard lets me type in one eligible
 session. Finish typing or ⌘. gives the keyboard back. Closing the viewer
 leaves the job running. After a session change, input for the old session
@@ -213,21 +213,29 @@ over with a new draft. AgentPane checks that processes have stopped,
 keeps the history and leaves any pull request unchanged. Changes already
 made in the original folder stay there.
 
-**Chat** lets me send a message to Claude in a separate conversation.
-I choose the model and effort for each new conversation and see that
-choice in its history. I can choose a project, a folder or a general
-chat. Before I open it I see its limits and the folder warning. Claude handles sign-in. I can
-switch accounts in the CLI. AgentPane checks the
-conversation before sending. Only **Send** submits a message. I can
-pause recording, see the gap, save a copy or close a chat. Chats leave
-task places free and their text stays out of task context. I can limit
-open chats and storage. I get a warning before the oldest output rolls
-off. A full shared store stops recording. Deleting a whole recording
-requires my decision. After reconnecting, I can check the conversation
-before sending anything else. No uncertain message is replayed.
-A brief failure to check running processes pauses input and leaves my
-chat open. If I lose the reply to Close, I can check whether AgentPane
-recorded my request. My folder stays reserved until exit is verified.
+In **Chat → New chat**, I choose between three experiences. Each leaves
+task places free. Terminal text stays out of task context and project memory.
+
+- **Claude session** opens my installed CLI. I can use my sign-in, skills,
+  commands, tools and the CLI’s own prompts. I see which build, model and
+  effort are supported. I can ask Claude to continue the same conversation
+  in the same folder, with no fallback to a fresh conversation.
+- **Workspace terminal** starts my login shell. It needs no model.
+- **Text-only chat** lets me choose a supported model and effort. I review
+  each message before sending. I can pause, save or delete its recording.
+  I see gaps or storage limits before relying on a saved conversation.
+
+For a personal terminal, I review the starting folder, program, environment
+and account access before confirming. I can use my original checkout. My
+commands can affect other files and shared Git history. I take the keyboard
+to type and release it to use app controls. Program prompts belong to the
+CLI. They grant no task permission. The app keeps no recording of either
+personal terminal. Claude and my shell may keep their own history.
+
+I can reconnect to a running chat. Uncertain input is never replayed.
+If a Close reply is lost, I can check its status. My folder remains held
+while tracked work is still running or exit is uncertain. A normal exit
+needs no extra approval. Detached jobs may continue.
 
 In a project chat I can group requests I enter, choose prerequisites and
 save a plan for review. Approving one version records my decision.
@@ -246,13 +254,26 @@ reviewer fails, I decide whether to start a replacement on the same revision.
 I can start a fresh plan. A skipped or failed check stays visible. Waiving advice
 does not grant access to files or turn a failed check into a pass.
 
+### Share selected information with a local tool
+
+I match a request code and review one project in the Mac app. I can
+limit a local command or MCP client to the project name or include tasks.
+I can choose task attempts, tool decisions, agent sessions, workspaces
+and past check results separately. I can approve search or structured
+export independently. I can inspect each category and stop sharing.
+Access ends when the approved information changes, time runs out or the
+connection closes. My messages, project knowledge and reports stay private.
+
 ### Check in from my phone
 
 I can opt in on an awake Mac, pair one Android phone or iPhone on the
 same private network and see only selected projects. I can separately
 allow Manager guidance and one-time tool decisions. I can see when a
 request still needs the Mac, when an answer is uncertain and when it is
-safe to act. I can revoke the phone or turn off access from the Mac.
+safe to act. If the Mac saved my decision but delivery is unknown, the
+phone tells me both facts. A changed guidance message stays unresolved
+until I check it. Removing a reminder never resends an answer. I can
+revoke the phone or turn off access from the Mac.
 
 With the relevant grants I can catch up since my last review, opt into
 private alerts, use a widget and inspect saved work and agent output.
@@ -302,8 +323,7 @@ tell which changes predated the task. I can accept a specific result.
 Accepting records my decision. It never automatically commits, merges,
 pushes or publishes my work.
 
-Original-folder changes are already there. In a separate workspace, I
-can see the starting branch, the commit used to start the task, the task
+For a managed task I can see the starting branch, the commit used to start the task, the task
 branch and the local commit at each review. An unchanged retry keeps the
 same commit. Work stays local through review and verification.
 
@@ -355,8 +375,8 @@ out of notifications and shared diagnostics.
 - Availability depends on the installed provider, model, job and folder.
   A check in a separate workspace does not prove the original folder works.
   See [provider compatibility](docs/PROVIDER_COMPATIBILITY.md).
-- Original-folder work uses Automatic mode. Full access for this task is
-  limited to eligible separate workspaces. These are independent choices.
+- **Full access for this task** applies only to eligible task worktrees.
+  A personal terminal grants no permissions to a managed task.
 - A Mac that sleeps cannot keep local work moving. A provider can ask for
   input inside its terminal. The app cannot guarantee detection or a
   notification for every such prompt. Open **Watch** to inspect a quiet
@@ -372,9 +392,9 @@ folder, expected result and what you observed. Mark untried cases openly.
 | 1. Setup | Open a project with one signed-in agent and one unavailable agent. Repeat local checks. | See the reason for each unavailable feature. No paid work starts. The usable agent still works. |
 | 2. Drafts | Save an idea without a project. Paste three lines, uncheck one and save. Choose a project, try Single agent with no finish line, then switch to TRIP. | The saved list contains only the selected items. Unsent edits stay on this Mac. I can review the finish line. Nothing starts. |
 | 2. Start | Queue five eligible tasks in Manual. Select the sixth. Choose Start, withdraw while waiting and try again. | I see the choices and cost warning first. Only the selected task starts once. The project stays in Manual. |
-| 3. Original | Leave a staged change, an unsaved-to-Git edit and a new file. Ask for a change to a different file. Repeat for each supported workflow. | The requested edit appears in the chosen folder. Existing work survives. No hidden copy or automatic commit. |
-| 3. Parallel | Run A, B and C from the example above. Try Run alone, then allow C to run alongside A. Restart during the wait. | C needs explicit permission and capacity. Its copy excludes edits I did not select. B waits in order, names the blocker and starts only when eligible. |
-| 3. Unsupported | Change one role or install a version lacking original-folder support. | Preserve the selection, identify the problem and require my choice. No agent starts in another folder. |
+| 3. Managed work | Leave staged, unstaged and new files in my checkout. Start both workflows without selecting those changes. | Each managed task works in a separate worktree. My files and index stay unchanged. |
+| 3. Parallel | Allow two tasks to share a project. Queue a third with Run alone. Restart during the wait. | The first two need capacity and separate worktrees. The third identifies its blocker and waits for the project. |
+| 3. Personal terminal | Use my original checkout while a task works in a separate worktree. Move the target branch after reviewing a result. | Personal edits stay in place. The task must refresh stale evidence. A personal terminal cannot claim the task worktree. |
 | 4. Away | Leave a permission unanswered before launch and another during a session. Queue independent eligible work. Return after a pause. | Identify each wait, show what actually ran, allow independent progress and offer a safe next action. Record any invisible terminal wait as a gap. |
 | 4. Limits | Set a start limit, revoke task access and pause the queue. | Show which tasks can continue. Respect all limits without cancelling unrelated work. |
 | 4. Reuse | With Full access, request two ordinary builds with different tool options, then ask for more access. | Covered commands do not ask twice. Extra access needs a separate decision. Other tasks inherit nothing. |
