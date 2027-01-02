@@ -1996,6 +1996,11 @@ fn workspace_switch_detached_copy_requires_registration_and_never_adopts_the_ori
         assert!(retained.prepare(&home, &old, deadline)?);
         Ok(())
     };
+    let lock = Path::new(targets["items"][1]["path"].as_str().unwrap()).join("locked");
+    let reason = fs::read(&lock)?;
+    fs::write(&lock, b"personal\n")?;
+    check_retained(0)?;
+    fs::write(&lock, reason)?;
     fs::write(copy.join("foreign"), b"extra")?;
     check_retained(5)?;
     fs::remove_file(copy.join("foreign"))?;

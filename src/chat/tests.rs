@@ -1253,14 +1253,102 @@ fn chat_native_policy_guards_the_app_and_leaves_the_limited_policy_intact() -> R
     let home = Path::new("/synthetic-cli-home");
     let folder = home.join("project");
     let native = native::policy(&app, home, &folder)?;
-    let mode = protection::SessionMode::Terminal;
-    let limited = protection::policy(&app, home, &folder, None, mode)?;
-    let app_root = serde_json::to_string(&app.paths.root)?;
+    let app_root = app.paths.root.display();
+    let sockets = app.paths.socket_dir.display();
+    let program = std::env::current_exe()?.canonicalize()?;
+    let program = program.display();
+    let (owner, ..) = crate::service::owner_identity()?;
+    let owner = owner.display();
+    let repository = crate::workspace::RepositoryInfo {
+        root: folder.clone(),
+        common_directory: folder.join(".git"),
+        identity: "git:/synthetic-cli-home/project/.git".into(),
+        head: "base".into(),
+        branch: None,
+        dirty: false,
+    };
+    let terminal = format!(
+        r##"(version 1)
+(allow default)
+(deny network-outbound (remote unix-socket (regex #"/(control|role)[.]sock$")))
+(deny file-read* file-write* (regex #"^/(private/)?tmp/agentpane-[0-9a-f]+/")
+    (regex #"/(AgentPane[.]app|[.]agentpane|[.]trip|trip-explorer-workflow|Application Support/AgentPane|hooks/v1)(/|$)")
+    (regex #"/(state/agentpane[.]sqlite3|run/instance[.](json|lock)|agentpane[.]jsonl|database[.]sqlite3|transcripts/|artifacts/)"))
+(deny file-write* (regex #"/([.]git|AGENTS[.]md|CLAUDE[.]md)(/|$)"))
+(deny file-read* file-write* (subpath "{app_root}"))
+(deny file-read* file-write* (subpath "{sockets}"))
+(deny file-read* file-write* (subpath "{app_root}.backups"))
+(deny file-read* file-write* (subpath "{program}"))
+(deny file-read* file-write* (subpath "/Applications/AgentPane.app"))
+(deny file-read* file-write* (subpath "{owner}/Library/Application Support/AgentPane"))
+(deny file-read* file-write* (subpath "{owner}/Library/Caches/AgentPane"))
+(deny file-read* file-write* (subpath "{owner}/Library/Logs/AgentPane"))
+(deny file-read* file-write* (subpath "{owner}/Library/LaunchAgents"))
+(deny file-read* file-write* (subpath "{owner}/Applications/AgentPane.app"))
+(deny file-read* file-write* (subpath "{owner}/.ssh"))
+(deny file-read* file-write* (subpath "{owner}/.aws"))
+(deny file-read* file-write* (subpath "{owner}/.codex"))
+(deny file-read* file-write* (subpath "{owner}/.claude/skills/trip-explorer-workflow"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Application Support/AgentPane"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Caches/AgentPane"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Logs/AgentPane"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/LaunchAgents"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Applications/AgentPane.app"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.ssh"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.aws"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.codex"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.claude/skills/trip-explorer-workflow"))
+(deny file-write* (subpath "/synthetic-cli-home/project/.git"))
+"##
+    );
+    let print = format!(
+        r##"(version 1)
+(allow default)
+(deny network-outbound (remote unix-socket (regex #"/(control|role)[.]sock$")))
+(deny file-read* file-write* (regex #"^/(private/)?tmp/agentpane-[0-9a-f]+/")
+    (regex #"/(AgentPane[.]app|[.]agentpane|[.]trip|trip-explorer-workflow|Application Support/AgentPane|hooks/v1)(/|$)")
+    (regex #"/(state/agentpane[.]sqlite3|run/instance[.](json|lock)|agentpane[.]jsonl|database[.]sqlite3|transcripts/|artifacts/)"))
+(deny file-write* (regex #"/([.]git|AGENTS[.]md|CLAUDE[.]md)(/|$)"))
+(deny file-read* file-write* (subpath "{app_root}"))
+(deny file-read* file-write* (subpath "{sockets}"))
+(deny file-read* file-write* (subpath "{app_root}.backups"))
+(deny file-read* file-write* (subpath "{program}"))
+(deny file-read* file-write* (subpath "/Applications/AgentPane.app"))
+(deny file-read* file-write* (subpath "{owner}/Library/Keychains"))
+(deny file-read* file-write* (subpath "{owner}/Library/Application Support/AgentPane"))
+(deny file-read* file-write* (subpath "{owner}/Library/Caches/AgentPane"))
+(deny file-read* file-write* (subpath "{owner}/Library/Logs/AgentPane"))
+(deny file-read* file-write* (subpath "{owner}/Library/LaunchAgents"))
+(deny file-read* file-write* (subpath "{owner}/Applications/AgentPane.app"))
+(deny file-read* file-write* (subpath "{owner}/.ssh"))
+(deny file-read* file-write* (subpath "{owner}/.aws"))
+(deny file-read* file-write* (subpath "{owner}/.codex"))
+(deny file-read* file-write* (subpath "{owner}/.claude/skills/trip-explorer-workflow"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Keychains"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Application Support/AgentPane"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Caches/AgentPane"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/Logs/AgentPane"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Library/LaunchAgents"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/Applications/AgentPane.app"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.ssh"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.aws"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.codex"))
+(deny file-read* file-write* (subpath "/synthetic-cli-home/.claude/skills/trip-explorer-workflow"))
+(deny file-write* (subpath "/synthetic-cli-home/project/.git"))
+"##
+    );
+    for (mode, expected) in [
+        (protection::SessionMode::Terminal, &terminal),
+        (protection::SessionMode::Print, &print),
+    ] {
+        let limited = protection::policy(&app, home, &folder, Some(&repository), mode)?;
+        assert_eq!(&limited, expected);
+    }
     for rule in [
-        format!("(deny file-read* file-write* (subpath {app_root}))"),
+        format!(r#"(deny file-read* file-write* (subpath "{app_root}"))"#),
         r#"(remote unix-socket (regex #"/(control|role)[.]sock$"))"#.into(),
     ] {
-        assert!(native.contains(&rule) && limited.contains(&rule), "{rule}");
+        assert!(native.contains(&rule), "{rule}");
     }
     for rule in [
         "[.]trip|trip-explorer-workflow",
@@ -1268,7 +1356,7 @@ fn chat_native_policy_guards_the_app_and_leaves_the_limited_policy_intact() -> R
         "/synthetic-cli-home/.ssh",
         "/synthetic-cli-home/.claude/skills/trip-explorer-workflow",
     ] {
-        assert!(limited.contains(rule), "{rule}");
+        assert!(terminal.contains(rule), "{rule}");
         assert!(!native.contains(rule), "{rule}");
     }
     for refused in [app.paths.root.join("state"), home.join(".ssh/keys")] {
@@ -1281,6 +1369,111 @@ fn chat_native_policy_guards_the_app_and_leaves_the_limited_policy_intact() -> R
     assert!(super::native_command(&open));
     open["consent"]["allow_account_access"] = false.into();
     assert!(!super::valid_command(&open));
+    std::fs::remove_dir(&app.paths.socket_dir)?;
+    drop(app);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn chat_native_protects_managed_worktrees_from_git_prune() -> Result<()> {
+    use crate::workspace::{self, cleanup};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (root, app, ..) = crate::server::web_operation_tests::server_test_application();
+    let project = crate::server::web_operation_tests::server_test_repository(&root, 1);
+    let git = |arguments: &[&str]| -> Result<String> {
+        let output = workspace::workspace_git_command(&project.root)?
+            .args(arguments)
+            .output()?;
+        let text = String::from_utf8([output.stdout, output.stderr].concat())?;
+        assert!(output.status.success(), "{text}");
+        Ok(text)
+    };
+    let lock = |name: &str| {
+        project
+            .common_directory
+            .join("worktrees")
+            .join(name)
+            .join("locked")
+    };
+    let copies = app.paths.artifacts.join("worktrees");
+    app.store.lock()?.execute(
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+         VALUES('locks','Locks',?1,?2,?3,'now','now')",
+        params![project.root.to_str(), project.identity, project.head],
+    )?;
+    for name in ["managed", "personal"] {
+        let copy = copies.join(name);
+        let path = copy.to_str().unwrap();
+        workspace::create_detached_worktree(&project, &copy, &project.head)?;
+        assert_eq!(
+            std::fs::read_to_string(lock(name))?,
+            format!("AgentPane task copy {name}\n")
+        );
+        git(&["worktree", "unlock", path])?;
+        app.store.lock()?.execute_batch(&format!(
+            "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+               VALUES('{name}','locks','{name}','ready','now','now');
+             INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+               VALUES('{name}','{name}','{name}','ready','base',1,'running','now','now');
+             INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+               VALUES('{name}','{name}','{}','{path}','base','base',
+                 json_object('workspace_ownership','owned_worktree'),'ready','now','now');",
+            project.identity
+        ))?;
+    }
+    let personal = copies.join("personal");
+    git(&[
+        "worktree",
+        "lock",
+        "--reason",
+        "mine",
+        personal.to_str().unwrap(),
+    ])?;
+    let control = app.paths.root.join("control");
+    workspace::create_detached_worktree(&project, &control.join("unlocked"), &project.head)?;
+    assert!(!lock("unlocked").exists());
+
+    app.store.lock()?.execute(
+        "INSERT INTO workspace_cleanup VALUES('personal','cleanup_held','',1,NULL,'saved')",
+        [],
+    )?;
+    let refusal = cleanup::protect_registrations(&app).err().unwrap();
+    assert!(refusal.to_string().contains("personal"), "{refusal:#}");
+    assert!(!lock("managed").exists(), "a refused opening adds no lock");
+    app.store
+        .lock()?
+        .execute("DELETE FROM workspace_cleanup", [])?;
+
+    drop(cleanup::protect_registrations(&app)?);
+    assert_eq!(
+        std::fs::read_to_string(lock("managed"))?,
+        "AgentPane task copy managed\n"
+    );
+    assert_eq!(std::fs::read_to_string(lock("personal"))?, "mine\n");
+
+    let permit = |mode| -> Result<()> {
+        for folder in [&copies, &control] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    };
+    permit(0o000)?;
+    let pruned = git(&[
+        "worktree",
+        "prune",
+        "--dry-run",
+        "--verbose",
+        "--expire",
+        "now",
+    ]);
+    permit(0o700)?;
+    let pruned = pruned?;
+    assert!(pruned.contains("worktrees/unlocked"), "{pruned}");
+    assert!(!pruned.contains("worktrees/managed"), "{pruned}");
+    assert!(!pruned.contains("worktrees/personal"), "{pruned}");
+
     std::fs::remove_dir(&app.paths.socket_dir)?;
     drop(app);
     std::fs::remove_dir_all(root)?;

@@ -213,11 +213,22 @@ its startup files. Claude starts directly. Programs requiring another user
 identity or their own Mac sandbox may not work. The app does not save a
 terminal recording in either mode.
 
-One chat per repository can be open at a time. Tasks can continue in
-separate worktrees, including local review commits. The checkouts still
-share Git references. Review the branch again after changing it. Close the
-terminal first for setup that copies live files or runs commands, a target
-checkpoint, publication, merge, relinking or workspace cleanup.
+One chat per repository can be open at a time. **Selected checkout** lets
+managed tasks continue in separate worktrees, including local review commits.
+**Choose folder** pauses managed work for the project that owns the folder.
+A scratch folder has no project hold.
+
+The checkouts share Git references. Review the branch again after changing
+it. With either project option, close the terminal before setup that copies
+live files or runs commands, a target checkpoint, publication, merge,
+relinking or workspace cleanup.
+
+Argus Prime locks managed worktrees in Git so routine pruning keeps their
+registrations. Opening a native terminal also checks older task copies.
+Finish any interrupted cleanup and retry if a copy cannot be verified.
+A personal lock stays in place and prevents app cleanup. Use the app’s
+cleanup flow for managed copies. Manual removal requires unlocking the
+copy in Git first. Wait until all work using it has stopped.
 
 ### Text-only chat
 

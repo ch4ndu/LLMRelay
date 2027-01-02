@@ -37,7 +37,13 @@ struct PreviewSnapshot {
             "It can change files and branches, run Git hooks, make commits and start jobs that keep running.",
             "Claude uses your own sign-in, settings, skills, hooks and permission choices. Sending may incur charges.",
             "Claude keeps its own conversation history. AgentPane does not record this terminal.",
-            "Closing ends the terminal and its tracked work. Jobs you started in the background can continue."
+            "Selected checkout lets managed tasks continue in separate worktrees, including local review commits. They share Git history with this folder.",
+            "Choosing a project through Choose folder holds managed work in that project until this terminal closes.",
+            "With either choice, setup that copies live files or runs commands waits until this terminal closes. Target checkpoints, publication, merge, relinking and workspace cleanup wait too.",
+            "A repository can have one open chat at a time.",
+            "AgentPane data, backups and controls stay protected. Nothing typed here approves a task or an AgentPane request.",
+            "Programs that start their own macOS sandbox may not run here. Programs that run as another user cannot receive input.",
+            "Closing ends the terminal and its tracked work. Jobs you started in the background can continue. After 8,192 tracked processes the folder can stay held until the Mac restarts.",
         ]
     ]
 

@@ -1269,7 +1269,7 @@ private struct WatchPane: View {
     // The panel lies below the terminal, so only the page moves and the terminal keeps its size.
     private func showPanel() {
         guard model.terminalOwner.isEmpty, model.confirmation == nil else { return }
-        DispatchQueue.main.async(execute: reveal)
+        DispatchQueue.main.async { reveal() }
     }
 
     private func openPanel(_ request: J) {
@@ -1306,7 +1306,7 @@ private struct WatchPane: View {
             content.frame(height: height)
             if selection.shows(ids) || hidden > 0 {
                 WatchPermissionPanel(model: model, terminal: terminal, requests: requests, hiddenDeliveries: hidden,
-                                     selection: $selection, reveal: { DispatchQueue.main.async(execute: reveal) },
+                                     selection: $selection, reveal: { DispatchQueue.main.async { reveal() } },
                                      inspect: review)
                     .environment(\.studio, panelStyle).environment(\.colorScheme, .dark)
                     .id("permission-" + agent.id)

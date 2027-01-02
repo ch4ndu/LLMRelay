@@ -1,6 +1,6 @@
 use super::protocol::{Command, Limits, Profile, Target};
 use super::{native, protection, recording, sessions, Refused};
-use crate::{domain::OperationResult, operations::Application};
+use crate::{domain::OperationResult, operations::Application, workspace::cleanup};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde_json::{json, Value};
@@ -303,6 +303,18 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
         })
     } else {
         None
+    };
+    // Held through the commit so cleanup cannot start before this terminal is recorded.
+    let _registrations = if launch.as_ref().is_some_and(|plan| plan.native.is_some()) {
+        cleanup::protect_registrations(app).map_err(|error| {
+            let reason = error.downcast_ref::<cleanup::HeldRegistration>().map_or(
+                "Could not check the task copies. Try again before opening this terminal.",
+                |held| held.reason,
+            );
+            error.context(Refused(reason))
+        })?
+    } else {
+        Vec::new()
     };
     let _intake = app
         .intake_lock

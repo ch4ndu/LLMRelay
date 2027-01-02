@@ -327,10 +327,10 @@ final class NativeChatReview: ObservableObject {
         ["review_key": capability(shell: shell)["review_key"], "allow_account_access": .bool(allowed)]
     }
 
-    func terms(shell: Bool) -> [String] {
+    func terms(shell: Bool, location: J) -> [String] {
         [NativeChatText.access, "Program · " + capability(shell: shell)["executable"].text,
          shell ? NativeChatText.foreground : "Argus Prime sends no first message. Claude’s own prompts appear in the terminal.",
-         NativeChatText.holds] + evidence["review"]["disclosures"].items.map(\.text)
+         NativeChatText.holds(location)] + evidence["review"]["disclosures"].items.map(\.text)
     }
 }
 
@@ -338,7 +338,20 @@ private enum NativeChatText {
     static let access = "This is your own terminal with your normal Mac account access. The starting folder doesn’t limit what it can reach. Background jobs can keep running after you close it."
     static let consent = "Open with my normal Mac account access"
     static let foreground = "When another program comes to the front, Argus Prime releases the keyboard. Take it again to type into that program."
-    static let holds = "While this terminal is open, publication, merge and workspace cleanup for its repository wait. A repository can have one open chat at a time."
+
+    static func holds(_ location: J) -> String {
+        let waits = "Setup that copies live files or runs commands waits until this terminal closes. Target checkpoints, publication, merge, relinking and workspace cleanup wait too."
+        switch location["kind"].text {
+        case "checkout":
+            return "Selected checkout · Managed tasks can continue in separate worktrees, including local review commits. " + waits
+        case "folder":
+            return "Chosen folder · If it belongs to a project, managed work in that project waits until this terminal closes. " + waits
+        case "scratch":
+            return "Scratch folder · It belongs to no project, so it holds no project work."
+        default:
+            return "Choose a starting folder to see which project work waits."
+        }
+    }
 }
 
 @MainActor
@@ -429,7 +442,7 @@ struct NativeChatForm: View {
             } else {
                 Text("Runs your installed Claude Code with Opus 5.6 at Medium effort, the only verified choice. Its own skills, slash commands, tools and permission prompts appear in the terminal.")
             }
-            NativeChatTerms(review: review, shell: shell)
+            NativeChatTerms(review: review, shell: shell, location: location ?? .null)
             Text("Argus Prime can’t create a new worktree here. Create one with Git, then choose it in Inspect workspace.")
                 .font(studio.secondary).foregroundColor(studio.muted)
         }.task(id: origin) { await review.check(model, origin: origin) }
@@ -444,7 +457,7 @@ struct NativeChatForm: View {
         body["consent"] = review.consent(shell: shell, allowed: allowed)
         if !shell { body["profile"] = J.nativeChatProfile }
         let mode = shell ? "Workspace terminal · Your login shell" : "Claude session · " + J.nativeChatProfile.chatModelLabel
-        let detail = [name, mode, "Starting folder · " + placeLabel] + review.terms(shell: shell)
+        let detail = [name, mode, "Starting folder · " + placeLabel] + review.terms(shell: shell, location: location)
         model.submitChat(body, title: shell ? "Open workspace terminal" : "Open Claude session",
                          detail: detail.joined(separator: "\n\n"), preview: review.evidence)
     }
@@ -454,6 +467,7 @@ struct NativeChatForm: View {
 private struct NativeChatTerms: View {
     @ObservedObject var review: NativeChatReview
     let shell: Bool
+    let location: J
     @Environment(\.studio) private var studio
 
     var body: some View {
@@ -465,7 +479,7 @@ private struct NativeChatTerms: View {
                     Text(verbatim: reply["disclosures"].items[index].text)
                 }
                 if shell { Text(NativeChatText.foreground) }
-                Text(NativeChatText.holds)
+                Text(verbatim: NativeChatText.holds(location))
                 let program = review.capability(shell: shell)["executable"]
                 if program.present { Text(verbatim: "Program · " + program.text).textSelection(.enabled) }
                 StudioDisclosure("Terminal environment") {
@@ -528,7 +542,7 @@ private struct NativeChatContinuation: View {
                 Button("Check again") { request = UUID() }.disabled(review.checking)
             }
             if let issue { Text(verbatim: issue).foregroundColor(studio.colors.warning).fixedSize(horizontal: false, vertical: true) }
-            NativeChatTerms(review: review, shell: false)
+            NativeChatTerms(review: review, shell: false, location: row["native"]["location"])
         }.task(id: origin) { await review.check(model, origin: origin) }
             .onChange(of: review.capability(shell: false)["review_key"]) { _ in allowed = false }
     }
@@ -541,7 +555,7 @@ private struct NativeChatContinuation: View {
                        "consent": review.consent(shell: false, allowed: allowed)]
         let detail = [row["title"].text, row.chatModeLabel, "Starting folder · " + row["folder"].text,
                       "Claude is asked to resume this exact conversation. It may decline. Nothing you typed earlier is sent again."]
-            + review.terms(shell: false)
+            + review.terms(shell: false, location: row["native"]["location"])
         model.submitChat(body, title: "Continue conversation", detail: detail.joined(separator: "\n\n"), preview: review.evidence)
     }
 }
