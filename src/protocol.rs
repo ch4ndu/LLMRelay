@@ -15,6 +15,7 @@ pub const MULTI_WORKFLOW_FEATURE: &str = "multi_workflow_v1";
 pub const SINGLE_AGENT_PRESETS_FEATURE: &str = "single_agent_presets_v1";
 pub const NATIVE_COMPANION_FEATURE: &str = "native_companion_v1";
 pub(crate) const DESKTOP_FEATURE: &str = "native_desktop_v1";
+pub(crate) const NATIVE_CHAT_FEATURE: &str = "native_chat_v1";
 pub(crate) const WORKSPACE_SETUP_FEATURE: &str = "workspace_setup_v1";
 pub const DESKTOP_TARGET_FEATURE: &str = "desktop_target_v1";
 pub const SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE: &str = "schedule_occurrence_stop_intent_v1";
@@ -46,6 +47,7 @@ pub(crate) const DESKTOP_FEATURES: &[&str] = &[
     SCHEDULE_EXECUTION_AUTHORIZATION_FEATURE,
     SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE,
     crate::knowledge::TASK_KNOWLEDGE_FEATURE,
+    NATIVE_CHAT_FEATURE,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -129,8 +129,8 @@ progress, save results and stop or resume work.
 | Take keyboard | Gives you control of one live terminal. Choose **Finish typing** when finished. |
 | Approve a command | Allows the displayed action within its stated scope. A reusable rule covers matching actions. |
 | Approve a TRIP plan | Accepts the proposed approach. Implementation authorization is a separate step. |
-| Allow work in the original folder | Lets the selected writer work in your actual checkout, subject to protected paths. |
-| Accept a result | Records your decision. Edits in the original folder are already in place. |
+| Open a personal terminal | Starts the chosen CLI in the reviewed folder. It gives no access to a task or its tools. |
+| Accept a result | Records your decision for the reviewed worktree result. Publication and merge each need their own approval. |
 | Select unfinished edits | Shares exactly the versions you approve with the task. The input commit remains in the branch history. Review it again before sharing that history with a remote. |
 | Local review commits | AgentPane records each changed revision on the task branch. Approved checks and commit hooks can read selected setup files. |
 | Verify combined files | Runs the reviewed checks in an isolated copy of the combined files on this Mac. |
@@ -371,8 +371,19 @@ shared reads.
 | --- | --- |
 | Always included | The project name and a reference for use in these reads. |
 | Tasks | Titles, status, priority, references and dependencies between shared tasks. |
-| Search | Searches of the shared project name and, with Tasks, task titles. |
+| Task attempts | Phase, status and creation time. |
+| Tool decisions | Recorded user choice, revision and decision time. |
+| Agent sessions | Role, phase and last recorded status. |
+| Workspaces | Type of workspace and recorded state. |
+| Check results | Past outcomes and finish times. A past result gives no assurance about the current files. |
+| Search | Matches shared names, task titles and the types or status words of shared details. |
 | Structured export | The same fields in a labeled JSON format, one page at a time. |
+
+Each detail category needs **Tasks**. Its entries refer only to shared
+tasks, with a separate reference for each entry. Times can be unavailable.
+Commands, messages, project decisions from Memory, check names, output
+and workspace paths stay private. A recorded tool choice says nothing
+about whether the command ran.
 
 Each optional choice starts off. You can share less than the tool requested,
 never more. Search and export need separate approval and add no fields.
@@ -388,8 +399,10 @@ tool. Requests and approvals are not saved.
 
 Access ends when you choose **Stop sharing**, when it expires or when the
 connection closes. The service also checks the reviewed information before
-releasing each result. If the project or a shared task, status, priority or
-dependency changed, it refuses the read and ends access. Replacing the app or
+releasing each result. A change in the shared information ends access.
+For example, moving to a new phase ends an approval covering that attempt.
+A detail change outside the approved categories leaves a task-only approval
+in place if the shared task fields stay the same. Replacing the app or
 service also ends access.
 
 Ending access stops new results. It cannot recall text already released. The
@@ -460,26 +473,30 @@ Earlier implementer proofs without this restriction require fresh verification.
 
 ## Separate chat
 
-Only the authenticated desktop can open a chat or send text. The service
-checks the live CLI, conversation, folder, attachment, message sequence
-and current output. It rejects raw input, old consent and stale displays.
-Only one message can be in progress. A lost Send acknowledgement
-never causes a retry. Chat output cannot authorize task actions.
+Only the authenticated desktop can start a personal terminal or send Chat
+input. The host checks the selected folder, program, mode and consent.
+Terminal text grants no task access. Claude handles sign-in and account
+changes. The app does not read your credentials or attach the conversation
+to a particular account.
 
-After confirmation, the supported Claude CLI and its children can use
-the normal Mac sign-in. This mode permits access to the keychain folder
-under macOS protections. AgentPane does not read credentials, request
-account information or bind a chat to an account. It ignores account
-metadata in CLI output. Switching accounts alone has no effect on
-Chat. The CLI controls when a change takes effect. AgentPane disables
-tools, hooks, slash commands and provider session persistence for Chat.
+**Claude session** and **Workspace terminal** use your normal Mac account.
+They can edit files, run commands, reach other folders and change shared
+Git references. Trust the project, its hooks and your startup files before
+opening. Claude applies its settings, permissions and history. App controls
+and private data have separate protections. Do not rely on those protections
+to confine personal work, particularly jobs launched by other services.
 
-The tested Claude CLI and its children run with restrictions on access
-to AgentPane data and control sockets. Do not assume private access to
-the chosen folder. The protection warning covers possible access to
-task files and shared Git data. Original folder work and chat cannot
-share overlapping folders. Close a chat that holds the project before
-reviewing publication. An unverified exit keeps the reservation.
+The host binds terminal input to the current connection, terminal, visible
+output and foreground program. A stale binding or sequence cannot send
+input. Lost input is never retried. The app stores launch and close
+information for recovery, including the folder and Claude session reference.
+It keeps no personal terminal recording. The provider and shell can keep
+their own history. Close only accounts for tracked work. A detached job
+may continue. Uncertain ownership can keep the folder reserved.
+
+**Text-only chat** offers one confirmed message at a time. This mode
+disables tools, hooks, slash commands and provider session persistence.
+It has separate consent and cannot become a personal terminal.
 
 Only filtered replies and service messages go to the terminal recording.
 A reply can repeat private text. Missing output from a pause or quota
@@ -611,7 +628,7 @@ attachment is optional.
 | Request | Where to respond |
 | --- | --- |
 | Native CLI folder or hook trust, or an interactive question | The exact session in **Watch** after **Take keyboard** |
-| Supported native command/tool permission request | **Review permission** when offered, or **Watch → Needs you** |
+| Supported native command/tool permission request | The matching live pane, **Review permission** when offered, or **Sessions → Needs you** |
 | Plan approval, implementation authorization, team checks, or final acceptance | The corresponding AgentPane action |
 
 Check the session and folder before typing. Choose **Finish typing** when
@@ -620,6 +637,12 @@ approve a workflow step. Native Codex approvals already in effect can still
 apply as described below. Opening cmux grants no additional access.
 
 Agents should issue direct executable commands and use supported output capture instead of adding shell wrappers or redirection solely to save logs. This keeps eligible actions matchable against existing human-approved rules. Only the service and provider determine whether an approval applies; an agent cannot declare its own permission. A pending request holds the affected action, while independent eligible work may continue within repository locks, lane ownership, provider capacity, and the single build slot. A waiting process still occupies its actual resources; permission waits do not authorize bypassing those limits.
+
+Inline controls rely on the service’s current request and the attached
+terminal. A terminal message alone cannot create an approval. If the
+window, session, attachment or request changes before submission, review
+the current request again. A submitted decision keeps its original ID for
+recovery. A saved answer, delivery and the command result are separate.
 
 The **Needs you** tab identifies the project, task, role, native session, requested action, available access details, age, and status. **Allow once** applies to that single native request. **Allow matching commands in future…** opens a scope preview without submitting or saving anything. When the backend supplies a valid Project preview, **Project** is the recommended default and covers current and later verified engine-owned worktrees of that registered project; **Session** remains selectable for the exact native role session and worktree and is the fallback when only that preview is available. AgentPane asks for your confirmation before creating a reusable rule. **Deny** remains available, and no suggestion grants blanket agent access. Any provider- or app-originated permission suggestion must preserve these same choices.
 
@@ -754,6 +777,10 @@ batches retain observation, reconciliation, cancellation and settlement; their
 old evidence does not qualify a selected task checkout.
 
 ## Trusted task checkouts
+
+A new managed task always uses a separate Git worktree. The main-checkout
+checks below describe older task records. They do not authorize personal
+CLI sessions or allow new tasks to edit the original checkout.
 
 **Original folder** (Main checkout) requires a [compatible writer or team](PROVIDER_COMPATIBILITY.md#where-agents-can-work).
 The app binds a Single agent check to the approved writer and its current

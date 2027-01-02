@@ -167,6 +167,14 @@ final class PreviewExchange {
                 "scope": scope, "cursor": .null, "next_cursor": .null, "rows": []]
     }
 
+    private func sessionOutput(_ request: DesktopRequest, for model: DesktopModel) throws -> J {
+        guard request.isRead, let body = request.body, let sequence = body["after_sequence"].number else { throw DesktopError.invalid }
+        let session = snapshot.state.row("active_sessions", body["session_id"].text)
+        guard !model.readOnly, !session.isNull, session == model.state.row("active_sessions", session.id),
+              session["transcript_epoch"] == body["transcript_epoch"] else { throw DesktopError.stale }
+        return ["result": try PreviewSnapshot.watchPage(epoch: body["transcript_epoch"], after: sequence)]
+    }
+
     private func savedPlan(_ request: DesktopRequest, for model: DesktopModel) throws -> J {
         guard request.isRead, let body = request.body else { throw DesktopError.invalid }
         var saved = snapshot.savedPlan
@@ -334,6 +342,9 @@ final class PreviewExchange {
             page = try notes(request, for: model)
         case DesktopRequest.chatReviewPath:
             page = try chatReview(request, for: model)
+        case DesktopRequest.nativeReviewPath:
+            guard request.isRead, selection.page == .chat else { throw DesktopError.stale }
+            page = PreviewSnapshot.nativeReview
         case "/api/workspace/rounds":
             page = try details(model).rounds(request)
         case "/api/snapshot-diff":
@@ -350,8 +361,10 @@ final class PreviewExchange {
             throw Refusal.probe
         case "/api/chat-plan/status":
             page = try savedPlan(request, for: model)
-        case "/api/providers/agy/installation", "/api/providers/agy/models", "/api/delivery/preview":
+        case "/api/providers/agy/installation", "/api/providers/agy/models", "/api/delivery/preview", "/api/permission-coverage":
             throw Refusal.probe
+        case "/api/operation" where request.kind == "history_page":
+            page = try sessionOutput(request, for: model)
         case "/api/operation" where request.kind == "provider_validation_preview" || request.kind == "provider_validation_inspect":
             throw Refusal.probe
         case "/api/operation" where !request.isRead:

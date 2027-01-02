@@ -1,8 +1,8 @@
 use super::protocol::{Command, Limits, Profile, Target};
-use super::{protection, recording, sessions, Refused};
+use super::{native, protection, recording, sessions, Refused};
 use crate::{domain::OperationResult, operations::Application};
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -36,17 +36,22 @@ pub(crate) fn projection(db: &Connection, access: Option<Result<()>>) -> Result<
         let mut query = db.prepare(
             "WITH opened AS MATERIALIZED (
                 SELECT json_extract(result_json,'$.entity_id') AS chat_id,
-                       json_extract(result_json,'$.detail.profile') AS profile
+                       json_extract(result_json,'$.detail.profile') AS profile,
+                       json_extract(result_json,'$.detail.native') AS native
                 FROM operation_receipts WHERE actor_key='desktop_chat' AND operation_kind='chat_command'
                 AND json_extract(result_json,'$.state')='opening'
                 AND json_extract(result_json,'$.entity_kind')='chat'
             )
             SELECT id,title,project_id,folder,version,epoch,state,reason,paused,
-            used_bytes,dropped_bytes,gaps,attachment_revision,keyboard_requested,opened.profile
+            used_bytes,dropped_bytes,gaps,attachment_revision,keyboard_requested,opened.profile,opened.native
             FROM chats LEFT JOIN opened ON opened.chat_id=chats.id ORDER BY chats.rowid DESC",
         )?;
         let mut cursor = query.query([])?;
         while let Some(r) = cursor.next()? {
+            if let Some(raw) = r.get::<_, Option<String>>(15)? {
+                rows.push(native_row(db, r, &raw)?);
+                continue;
+            }
             let profile = r
                 .get::<_, Option<String>>(14)?
                 .map(|raw| serde_json::from_str::<Profile>(&raw))
@@ -98,6 +103,28 @@ pub(crate) fn projection(db: &Connection, access: Option<Result<()>>) -> Result<
     )
 }
 
+fn native_row(db: &Connection, row: &Row<'_>, raw: &str) -> Result<Value> {
+    let id: String = row.get(0)?;
+    let folder: String = row.get(3)?;
+    let state: String = row.get(6)?;
+    let (profile, native) = native::describe(db, &id, &folder, state == "closed", raw)?;
+    let keyboard_available =
+        state == "open" && row.get::<_, bool>(13)? && native["verified"] == true;
+    let keyboard_reason = match state.as_str() {
+        _ if keyboard_available => "Take the keyboard to type in this terminal.",
+        "opening" => "Waiting for the terminal to start.",
+        _ => "Typing is unavailable in this terminal.",
+    };
+    Ok(
+        json!({"id":id,"title":row.get::<_,String>(1)?,"project_id":row.get::<_,Option<String>>(2)?,
+        "folder":folder,"version":row.get::<_,i64>(4)?,"epoch":row.get::<_,String>(5)?,
+        "state":state,"reason":row.get::<_,String>(7)?,"profile":profile,"paused":true,
+        "used_bytes":0,"dropped_bytes":0,"gaps":row.get::<_,i64>(11)?,
+        "attachment_revision":row.get::<_,i64>(12)?,"limited":false,
+        "keyboard_available":keyboard_available,"keyboard_reason":keyboard_reason,"native":native}),
+    )
+}
+
 pub(super) fn update(db: &Connection, cmd: &Command, t: &Target) -> Result<&'static str> {
     let (state, paused): (String, bool) = db
         .query_row(
@@ -107,14 +134,24 @@ pub(super) fn update(db: &Connection, cmd: &Command, t: &Target) -> Result<&'sta
         )
         .optional()?
         .context(Refused("The chat changed. Refresh before continuing."))?;
+    let recorded = native::records_output(db, &t.chat_id);
+    ensure!(
+        recorded || !matches!(cmd, Command::Pause(_) | Command::Resume(_)),
+        Refused("AgentPane does not record this terminal.")
+    );
+    let closing = if recorded {
+        "Waiting for Claude and its children to exit."
+    } else {
+        "Waiting for the terminal and its tracked work to exit."
+    };
     let (result,sql)=match cmd {
         Command::Close(_) if matches!(state.as_str(),"opening"|"open"|"held")=>{
             // Keep the interruption notice so retrying Close counts the same lost tail once.
             let changed = db.execute(
                 "UPDATE chats SET state='closing',version=version+1,attachment_revision=attachment_revision+1,
-                 reason=CASE WHEN reason=?2 THEN reason ELSE 'Waiting for Claude and its children to exit.' END
+                 reason=CASE WHEN reason=?2 THEN reason ELSE ?3 END
                  WHERE id=?1",
-                params![t.chat_id, sessions::LOST],
+                params![t.chat_id, sessions::LOST, closing],
             )?;
             ensure!(changed == 1, Refused("The chat changed."));
             return Ok("closing");
@@ -200,9 +237,14 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
         .map_err(|_| Refused("Invalid chat request. Refresh and check the selection."))?;
     ensure!(
         cmd.valid_scope(),
-        Refused("Review the project, folder and text-only Chat warning before opening Claude.")
+        Refused(if cmd.native() {
+            "Review the location, program and account access before opening this terminal."
+        } else {
+            "Review the project, folder and text-only Chat warning before opening Claude."
+        })
     );
-    let _reservation = if matches!(cmd, Command::Open { .. } | Command::Limits { .. }) {
+    let opening = cmd.opening();
+    let _reservation = if opening.is_some() || matches!(cmd, Command::Limits { .. }) {
         Some(
             app.chats
                 .admission
@@ -214,14 +256,7 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
     };
     let id = Uuid::new_v4().to_string();
     let epoch = Uuid::new_v4().to_string();
-    let launch = if let Command::Open {
-        expected_version,
-        title,
-        project_id,
-        project_review,
-        ..
-    } = &cmd
-    {
+    let launch = if let Some((expected_version, title)) = opening {
         protection::validate_title(title)?;
         ensure!(
             app.dispatch_enabled() && !app.is_draining(),
@@ -229,7 +264,12 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
         );
         {
             let db = app.store.lock()?;
-            if let (Some(id), Some(review)) = (project_id, project_review) {
+            if let Command::Open {
+                project_id: Some(id),
+                project_review: Some(review),
+                ..
+            } = &cmd
+            {
                 review.require_current(&db, id)?;
             }
             ensure!(
@@ -238,7 +278,7 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
             );
             let limits = recording::settings(&db)?;
             ensure!(
-                limits.expected_version == *expected_version && active(&db)? < limits.open_limit,
+                limits.expected_version == expected_version && active(&db)? < limits.open_limit,
                 Refused("Refresh Chat and check the open chat limit.")
             );
         }
@@ -246,9 +286,21 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
             app.scheduler.folders.holds(&app.store)?.is_empty(),
             Refused("Open Inbox to recheck or close the chat with an unavailable folder.")
         );
-        Some(protection::prepare(app, &cmd, &id).context(Refused(
-            "Check the selected folder and the verified Claude installation before opening Chat.",
-        ))?)
+        Some(if cmd.native() {
+            native::prepare(app, &cmd, &id).map_err(|error| {
+                if error.is::<Refused>() {
+                    error
+                } else {
+                    error.context(Refused(
+                        "Check the selected folder and the verified program before opening this terminal.",
+                    ))
+                }
+            })?
+        } else {
+            protection::prepare(app, &cmd, &id).context(Refused(
+                "Check the selected folder and the verified Claude installation before opening Chat.",
+            ))?
+        })
     } else {
         None
     };
@@ -296,16 +348,14 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
         );
     }
     let (entity, subject, state, version) = match &cmd {
-        Command::Open {
-            expected_version,
-            title,
-            project_id,
-            text_only,
-            ..
-        } => {
+        Command::Open { .. }
+        | Command::OpenNativeClaude { .. }
+        | Command::OpenNativeShell { .. }
+        | Command::ContinueNativeClaude { .. } => {
+            let (expected_version, title) = opening.context("Missing opening request.")?;
             let limits = recording::settings(&tx)?;
             ensure!(
-                limits.expected_version == *expected_version,
+                limits.expected_version == expected_version,
                 Refused("Chat settings changed. Refresh before opening.")
             );
             ensure!(
@@ -316,9 +366,14 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
                 .as_ref()
                 .context("Missing protected chat reservation.")?;
             tx.execute("INSERT INTO chats(id,epoch,title,project_id,folder,folder_key,repository_identity,
-                boot,keyboard_requested,state,reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'opening','Checking the protected terminal.')",
-                params![id,epoch,title,project_id,plan.folder.to_string_lossy(),plan.key,plan.repository,plan.boot,text_only])?;
+                boot,keyboard_requested,paused,state,reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9,'opening','Checking the protected terminal.')",
+                params![id,epoch,title,plan.project_id(),plan.folder.to_string_lossy(),plan.key,plan.repository,plan.boot,plan.native.is_some()])?;
             plan.check_lease(&tx, &id)?;
+            if let Some(native) = &plan.native {
+                // Admission also waits for captures that an open terminal may outlast.
+                protection::check_lease(&tx, &id)?;
+                native.require_available(&tx)?;
+            }
             tx.execute(
                 "UPDATE chat_settings SET version=version+1 WHERE singleton=1",
                 [],
@@ -378,7 +433,10 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
         version: Some(version),
         state: state.into(),
         detail: match &launch {
-            Some(plan) => json!({"profile":plan.profile}),
+            Some(plan) => match &plan.native {
+                Some(native) => json!({"native":native.binding}),
+                None => json!({"profile":plan.profile}),
+            },
             None => json!({}),
         },
     };
@@ -395,7 +453,11 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
         Command::Close(target) | Command::Pause(target) | Command::Resume(target) => {
             sessions::notify_workers(app, Some(&target.chat_id));
         }
-        Command::Open { .. } | Command::DeleteRecording(_) => {}
+        Command::Open { .. }
+        | Command::OpenNativeClaude { .. }
+        | Command::OpenNativeShell { .. }
+        | Command::ContinueNativeClaude { .. }
+        | Command::DeleteRecording(_) => {}
     }
     // The committed receipt owns the reply. A supervision failure changes live state only.
     let follow_up = if let Some(plan) = launch {

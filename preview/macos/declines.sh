@@ -50,7 +50,7 @@ check_inputs() {
     [ "$digest" = "$1  -" ] || refuse "unreviewed pair"
     ! grep -Evq '^[0-9a-f]{64}  (\./[A-Za-z]+\.swift|(macos|scripts)/[A-Za-z0-9_./-]+)$' "$pins" || refuse "malformed row"
     names=$(cut -c 67- "$pins")
-    [ "$(printf '%s\n' "$names" | wc -l)" -eq 164 ] && printf '%s\n' "$names" | sort -uc || refuse "row inventory"
+    [ "$(printf '%s\n' "$names" | wc -l)" -eq 166 ] && printf '%s\n' "$names" | sort -uc || refuse "row inventory"
     repeated=$(printf '%s\n' "$names" | sed -n '/^macos\/.*\.swift$/s|.*/||p' | tr A-Z a-z | sort | uniq -d)
     [ -z "$repeated" ] || refuse "ambiguous Swift filename"
     # build.sh holds the pair digest, so pinning it here would be circular.
@@ -171,8 +171,8 @@ project ChangesWindow '668d
 1969d
 1972,1978d'
 
-project Chat '507,514d
-776i\
+project Chat '557,564d
+865i\
               terminal.currentRun, terminal.editorEnabled, window?.isKeyWindow == true,\
               window?.firstResponder === self, !isHiddenOrHasHiddenAncestor, !visibleRect.isEmpty, terminal.acceptsText(""),'
 project ChatPlans '557s/ else { leaving = true }//

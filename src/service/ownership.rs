@@ -373,6 +373,8 @@ fn desktop_forms(file: &Value, key: &str, generation: u32) -> bool {
 fn desktop_chat_command(generation: Option<u64>, body: &Value) -> bool {
     match generation {
         Some(4) if body["kind"] == "open" => {}
+        // Older journals predate native terminals.
+        Some(4..=5) if crate::chat::native_command(body) => return false,
         Some(4..=6) => return crate::chat::valid_command(body),
         _ => return false,
     }

@@ -966,6 +966,19 @@ struct MacFixtures {
 
         guard let run = WatchBinding(identity: identity, directory: root, session: session) else { preconditionFailure() }
         let view = WatchOutput.View(run: run, client: UUID(), display: UUID())
+        // A confirmation belongs to one run and its exact visible attachment.
+        var nextSession = session
+        nextSession["transcript_epoch"] = .string(UUID().uuidString)
+        guard let nextRun = WatchBinding(identity: identity, directory: root, session: nextSession) else { preconditionFailure() }
+        precondition(view != WatchOutput.View(run: nextRun, client: view.client, display: view.display))
+        precondition(view != WatchOutput.View(run: run, client: UUID(), display: view.display))
+        precondition(view != WatchOutput.View(run: run, client: view.client, display: UUID()))
+        var choice = PermissionSelection()
+        precondition(choice.follow(["first"], previous: []))
+        choice.expanded = false
+        precondition(!choice.follow(["second", "first"], previous: ["first"]))
+        precondition(choice.requestID == "first" && !choice.expanded)
+
         var display = WatchOutput.Presentation(view)
         var input = WatchOutput.InputQueue()
         func frame(_ n: Int64, _ value: String, gap: Bool = false) -> J {

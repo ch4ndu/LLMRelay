@@ -160,7 +160,7 @@ actions:
   edit: "{kind:edit, recipient:Recipient, guidance:Id, revision:long, text:string}"
   cancel: "{kind:cancel, recipient:Recipient, guidance:Id, revision:long}"
   decide: "{kind:decide, target:Tool, decision:ALLOW_ONCE | DENY}"
-  Receipt: "{key:Operation, state:State, guidance?:Id, reason?:Reason}"
+  Receipt: "{key:Operation, state:State, guidance?:Id, reason?:Reason, decisionRecorded?:true}"
   State: "QUEUED | WRITTEN | SUBMITTED | ACKNOWLEDGED | UNCERTAIN | CANCELLED | RECORDED | DELIVERED | REFUSED | UNKNOWN"
   Reason: "WATCH | ENDED | REPLACED | DISCONNECTED | HELD | UNKNOWN"
   restrictions: |
@@ -174,6 +174,11 @@ actions:
     compare canonical action hash including question. Conflict on mismatch.
     Status never writes. Unknown or missed receipt stays uncertain. Never
     replay under another boot or grant. Only acknowledged means acknowledged.
+    Send decisionRecorded only on a decide receipt whose state is UNKNOWN and
+    whose saved decision matches this grant, operation, project, task, attempt
+    and revision. It is display only. It never confirms delivery or execution
+    and never resolves the saved request. Its absence proves nothing. Older
+    clients ignore it.
     The structured Manager claims one answer between turns. Other queued
     guidance in the attempt prevents admission. Taking Mac keyboard control
     before claim cancels the answer with WATCH. If the bridge wakes but

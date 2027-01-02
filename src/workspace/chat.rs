@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const CHECKOUT_LIMIT: usize = 32;
 const BRANCH_LIMIT: usize = 256;
@@ -124,7 +124,7 @@ fn physical_folder(path: &Path) -> Result<(u64, u64)> {
 
 // Binds the physical folder to its Git registration without starting a process.
 // Git follows `.git` and then `commondir`, so both must still lead to `common`.
-fn checkout_evidence(root: &Path, common: &Path) -> Result<String> {
+pub(crate) fn checkout_evidence(root: &Path, common: &Path) -> Result<String> {
     physical_folder(root)?;
     let pointer = root.join(".git");
     let admin = if fs::symlink_metadata(&pointer)?.is_file() {
@@ -303,6 +303,81 @@ fn known(db: &Connection, sql: &str, parameters: [&str; 2]) -> Option<bool> {
     db.query_row(sql, parameters, |r| r.get(0)).ok()
 }
 
+fn checkout_id(
+    request: &Request,
+    project: &Project,
+    entry: &Registration,
+    evidence: &str,
+) -> Result<String> {
+    json_hash(&(
+        "chat-checkout-v1",
+        &request.project_id,
+        request.project_version,
+        &project.identity,
+        &entry.path,
+        evidence,
+        &entry.branch,
+        &entry.head,
+    ))
+}
+
+const MANAGED_CHECKOUT: &str =
+    "SELECT EXISTS(SELECT 1 FROM workspaces WHERE path=?1 AND repository_identity=?2
+     AND json_extract(policy_json,'$.workspace_mode')='isolated_worktree')";
+
+pub(crate) struct Checkout {
+    pub(crate) root: PathBuf,
+    pub(crate) common_directory: PathBuf,
+    pub(crate) identity: String,
+    pub(crate) evidence: String,
+}
+
+// Resolves exactly the reviewed checkout. It never falls back to another one.
+pub(crate) fn select(
+    store: &Store,
+    project_id: &str,
+    project_version: i64,
+    selected: &str,
+) -> Result<Checkout> {
+    let request = Request {
+        version: 1,
+        project_id: project_id.to_owned(),
+        project_version,
+        checkout_id: Some(selected.to_owned()),
+    };
+    ensure!(request.valid(), CHANGED);
+    let reader = store.independent_reader()?;
+    let project = Project::read(&*reader.lock()?, &request)?;
+    let inspection = Inspection::read(store, &project);
+    ensure!(inspection.checkouts.issue != Some(Issue::Changed), CHANGED);
+    let mut found = None;
+    for (entry, evidence) in inspection.checkouts.verified {
+        if checkout_id(&request, &project, &entry, &evidence)? == selected {
+            found = Some((entry, evidence));
+            break;
+        }
+    }
+    let (entry, evidence) = found.context(CHANGED)?;
+    let repo = inspect_for_registration(Path::new(&entry.path))?;
+    ensure!(
+        repo.identity == project.identity
+            && checkout_evidence(&repo.root, &repo.common_directory)? == evidence,
+        CHANGED
+    );
+    let db = reader.lock()?;
+    ensure!(
+        Project::read(&db, &request)? == project
+            && known(&db, MANAGED_CHECKOUT, [&entry.path, &project.identity]) == Some(false),
+        CHANGED
+    );
+    Ok(Checkout {
+        root: repo.root,
+        common_directory: repo.common_directory,
+        identity: repo.identity,
+        evidence,
+    })
+}
+
 pub(crate) fn review(store: &Store, request: Request) -> Result<Value> {
     let reader = store.independent_reader()?;
     let project = Project::read(&*reader.lock()?, &request)?;
@@ -316,23 +391,9 @@ pub(crate) fn review(store: &Store, request: Request) -> Result<Value> {
     let mut checkouts = Vec::new();
     let mut selected = request.checkout_id.is_none();
     for (entry, evidence) in &inspection.checkouts.verified {
-        let id = json_hash(&(
-            "chat-checkout-v1",
-            &request.project_id,
-            request.project_version,
-            &project.identity,
-            &entry.path,
-            evidence,
-            &entry.branch,
-            &entry.head,
-        ))?;
+        let id = checkout_id(&request, &project, entry, evidence)?;
         selected |= request.checkout_id.as_ref() == Some(&id);
-        let managed = known(
-            &settled,
-            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE path=?1 AND repository_identity=?2
-             AND json_extract(policy_json,'$.workspace_mode')='isolated_worktree')",
-            [&entry.path, &project.identity],
-        );
+        let managed = known(&settled, MANAGED_CHECKOUT, [&entry.path, &project.identity]);
         checkouts.push(json!({
             "id": id,
             "path": entry.path,

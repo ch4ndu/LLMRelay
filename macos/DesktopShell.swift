@@ -312,7 +312,9 @@ private struct StudioWorkspace: View {
         }
         .onChange(of: appearance) { _ in model.preferences.applyMode() }
         .onChange(of: studio.reading) { _ in model.preferences.applyMode() }
-        .sheet(item: Binding(get: { model.confirmation }, set: { if $0 == nil { model.cancelConfirmation() } })) { review in
+        // A Watch pane confirms its own request in place.
+        .sheet(item: Binding(get: { model.confirmation?.pane == nil ? model.confirmation : nil },
+                             set: { if $0 == nil, model.confirmation?.pane == nil { model.cancelConfirmation() } })) { review in
             if review.endsTask {
                 EndConfirmation(model: model, review: review).desktopDialog()
             } else {

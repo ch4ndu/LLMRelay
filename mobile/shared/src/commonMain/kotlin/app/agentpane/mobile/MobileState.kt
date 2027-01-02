@@ -94,8 +94,16 @@ internal fun Receipt.statusLabel(confirmed: Boolean): String = when {
         "Decision delivered · Command outcome unconfirmed"
     confirmed || state == Delivery.UNCERTAIN -> state.label(reason)
     key.kind == Kind.DECIDE && state == Delivery.RECORDED && guidance == null && reason == null -> state.label()
+    key.kind == Kind.DECIDE && state == Delivery.UNKNOWN && decisionRecorded == true && guidance == null && reason == null ->
+        "Decision saved on the Mac · Delivery unknown · Command outcome unconfirmed"
     else -> Delivery.UNKNOWN.label(reason)
 }
+
+internal fun Receipt.followUp(): String? =
+    if (key.kind != Kind.DECIDE && state == Delivery.UNCERTAIN && reason == Reason.REPLACED) {
+        "This message was later changed or replaced, so its delivery can’t be confirmed. " +
+            "Check its status again, or check the Mac and remove the reminder. Nothing will be sent again."
+    } else null
 
 internal fun nowMillis() = Clock.System.now().toEpochMilliseconds()
 
@@ -1027,7 +1035,10 @@ internal class MobileState(private val platform: MobilePlatform) {
         val reconciled = phone?.reconciled(item, receipt)
         val status = receipt.statusLabel(confirmed = reconciled != null)
         // A later edit keeps the guidance ID. Only the operation receipt describes this submission.
-        notice = "Last request check · ${item.key.kind.label()} · $status · Task ${item.key.task.value}"
+        notice = listOfNotNull(
+            "Last request check · ${item.key.kind.label()} · $status · Task ${item.key.task.value}",
+            receipt.followUp(),
+        ).joinToString("\n")
         if (reconciled != null) save(reconciled)
     }
 

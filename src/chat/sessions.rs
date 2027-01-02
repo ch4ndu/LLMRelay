@@ -3,7 +3,7 @@ use super::{
     protection::Launch,
     protocol::{Conversation, STOPPED},
     recording,
-    terminal::Live,
+    terminal::{Live, Screen},
 };
 use crate::{
     domain::{same_process_start, PeerProcessIdentity, ProcessGenerationAnchor},
@@ -31,7 +31,44 @@ mod observation;
 use observation::{Observer, Tick, CLOSE_WAIT};
 
 pub(super) const LOST:&str="Terminal ownership was interrupted. No input was replayed. Restart the computer to verify that all children stopped.";
-const WAIT:&str="Claude or a child may still be running. Check the process and retry Close. The folder stays reserved.";
+pub(super) const WAIT:&str="Claude or a child may still be running. Check the process and retry Close. The folder stays reserved.";
+
+struct Wording {
+    exited: &'static str,
+    failed: &'static str,
+    waiting: &'static str,
+    changed: &'static str,
+    stopping: &'static str,
+    not_started: &'static str,
+}
+
+static LIMITED: Wording = Wording {
+    exited: "Claude exited. The recording contains output only.",
+    failed: STOPPED,
+    waiting: WAIT,
+    changed: "Chat protection changed. Claude was stopped.",
+    stopping: "Chat protection changed. Stopping Claude.",
+    not_started: "Claude did not start. Check the version, folder and sandbox.",
+};
+
+static NATIVE: Wording = Wording {
+    exited: "The terminal exited. No tracked work remains. Background work you started can continue.",
+    failed: "The terminal could not continue. No input was resent.",
+    waiting: "The terminal or its tracked work may still be running. Check it and retry Close. The folder stays reserved.",
+    changed: "The folder, program or protections changed. The terminal was stopped.",
+    stopping: "The folder, program or protections changed. Stopping the terminal.",
+    not_started: "The terminal did not start. Review the program and folder, then open a new one.",
+};
+
+impl Launch {
+    fn wording(&self) -> &'static Wording {
+        if self.native.is_some() {
+            &NATIVE
+        } else {
+            &LIMITED
+        }
+    }
+}
 
 // Checks must start within 100 ms of each other even when the scheduler wakes this thread late.
 const CHILD_CHECK: Duration = Duration::from_millis(25);
@@ -312,12 +349,13 @@ pub(super) fn hold_for_exit(
     id: &str,
     epoch: &str,
     version: i64,
+    waiting: &str,
 ) -> rusqlite::Result<usize> {
     db.execute(
         "UPDATE chats SET state='held',reason=?3,version=version+1,
          attachment_revision=attachment_revision+1
          WHERE id=?1 AND epoch=?2 AND state='closing' AND version=?4",
-        params![id, epoch, WAIT, version],
+        params![id, epoch, waiting, version],
     )
 }
 
@@ -397,7 +435,7 @@ pub(super) fn start(app: &Application, id: String, epoch: String, plan: Launch) 
                     &service.store,
                     &chat,
                     &worker_epoch,
-                    "Claude did not start. Check the version, folder and sandbox.",
+                    plan.wording().not_started,
                 )
                 .is_err()
                 {
@@ -488,6 +526,13 @@ impl Members {
             .iter()
             .map(|(pid, marker, _)| (*pid, marker))
             .collect()
+    }
+
+    fn contains(&self, row: &ProcessInfo) -> bool {
+        self.committed
+            .iter()
+            .chain(&self.pending)
+            .any(|(pid, marker, _)| *pid == row.pid && same_process_start(marker, &row.start))
     }
 
     fn extend_snapshot(
@@ -709,6 +754,39 @@ fn initialize(
     Ok(())
 }
 
+// Native output never reaches the recording, so opening has its own transition.
+fn open_native(
+    app: &Application,
+    id: &str,
+    live: &Live,
+    observer: &mut Observer<'_>,
+    subscription: &mut Subscription<'_>,
+) -> Result<()> {
+    live.plan.revalidate(app)?;
+    let mut db = observer.worker_db(Some(subscription))?;
+    ensure!(
+        live.foreground() && live.current_process().is_ok() && !observer.child_exited()?,
+        STOPPED
+    );
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    live.plan.check_lease(&tx, id)?;
+    ensure!(
+        app.dispatch_enabled()
+            && !app.is_draining()
+            && !crate::workflow::start::restore_held(&tx)?
+            && tx.execute(
+                "UPDATE chats SET state='open',reason='This terminal is running. Its output is not recorded.',
+                 version=version+1 WHERE id=?1 AND epoch=?2 AND state='opening' AND keyboard_requested=1",
+                params![id, live.epoch],
+            )? == 1,
+        STOPPED
+    );
+    tx.commit()?;
+    drop(db);
+    live.close.notify();
+    Ok(())
+}
+
 // Returns whether the commit changed rows that other owners may be caching.
 fn publish(
     app: &Application,
@@ -810,6 +888,7 @@ fn observe(
         native_start_marker: marker,
         boot_identity: plan.boot.clone(),
     };
+    let screen = Screen::new(plan.native.is_some());
     let live = Arc::new(Live {
         plan,
         epoch,
@@ -818,7 +897,7 @@ fn observe(
         anchor,
         birth,
         master,
-        terminal: Default::default(),
+        terminal: screen.into(),
     });
     let mut observer = Observer::new(&app.store, id, &live, members)?;
     let reader = observer.subscribe(&app.chats)?;
@@ -867,8 +946,10 @@ fn own_terminal(
         live.wakes
             .wait(None, limit.min(ready_by.saturating_duration_since(now)))?;
     }
-    let mut outcome = "Claude exited. The recording contains output only.";
-    if initialize(app, id, live, stdin, observer, &mut reader).is_err() {
+    let native = live.plan.native.is_some();
+    let wording = live.plan.wording();
+    let mut outcome = wording.exited;
+    if !native && initialize(app, id, live, stdin, observer, &mut reader).is_err() {
         outcome = STOPPED;
         observer.close_active(Some(&mut reader), outcome)?;
     }
@@ -878,6 +959,10 @@ fn own_terminal(
         .lock()
         .map_err(|_| anyhow::anyhow!("Chat inventory unavailable."))?
         .insert(id.into(), live.clone());
+    if native && open_native(app, id, live, observer, &mut reader).is_err() {
+        outcome = wording.failed;
+        observer.close_active(Some(&mut reader), outcome)?;
+    }
     let mut bytes = vec![0; recording::FRAME];
     let mut offset = 0;
     let mut reaped = false;
@@ -921,7 +1006,7 @@ fn own_terminal(
         if !eof {
             let mut reader = &live.master;
             let mut screen = live.terminal.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
-            failed |= screen.conversation.stopped();
+            failed |= screen.stopped();
             match reader.read(&mut bytes) {
                 Ok(0) => eof = true,
                 Ok(n) if active && !failed => match screen.receive(&bytes[..n]) {
@@ -939,7 +1024,7 @@ fn own_terminal(
                 }
             }
             if active && (failed || reaped || eof) {
-                failed |= !screen.conversation.ready();
+                failed |= !screen.can_end();
                 screen.retire();
             }
             if reaped && eof && state != Tick::Held {
@@ -977,10 +1062,10 @@ fn own_terminal(
         }
         if active && (failed || reaped || eof) {
             if failed {
-                outcome = STOPPED;
+                outcome = wording.failed;
             }
             let reason = if failed {
-                STOPPED
+                wording.failed
             } else {
                 "Checking remaining processes and output."
             };
@@ -993,6 +1078,12 @@ fn own_terminal(
             let current = live.foreground();
             observer.check_binding(foreground && !current)?;
             foreground = current;
+            if native && active {
+                live.terminal
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!(STOPPED))?
+                    .check_job(live);
+            }
             if !reaped && state == Tick::Open && verified.elapsed() > Duration::from_secs(5) {
                 verified = Instant::now();
                 if live.current_process().is_err() || live.plan.revalidate(app).is_err() {
@@ -1000,11 +1091,8 @@ fn own_terminal(
                         // An ordinary exit also fails the identity check.
                         continue;
                     }
-                    outcome = "Chat protection changed. Claude was stopped.";
-                    observer.close_active(
-                        subscription.as_mut(),
-                        "Chat protection changed. Stopping Claude.",
-                    )?;
+                    outcome = wording.changed;
+                    observer.close_active(subscription.as_mut(), wording.stopping)?;
                     continue;
                 }
             }

@@ -1,15 +1,24 @@
 import SwiftUI
 
-struct ReadAccess: Codable, Equatable {
+struct ReadAccess: Equatable {
     var tasks = false
     var search = false
     var export = false
+    var details: Set<ReadCategory> = []
 
-    var payload: J { ["tasks": .bool(tasks), "search": .bool(search), "export": .bool(export)] }
+    var payload: J {
+        var value: J = ["tasks": .bool(tasks), "search": .bool(search), "export": .bool(export)]
+        if !details.isEmpty { value["details"] = .array(orderedDetails.map { .string($0.rawValue) }) }
+        return value
+    }
+
+    var orderedDetails: [ReadCategory] { ReadCategory.details.filter(details.contains) }
+    var categories: [ReadCategory] { tasks ? [.project, .tasks] + orderedDetails : [.project] }
 
     var summary: String {
         var parts = ["Project name"]
         if tasks { parts.append(Self.taskFields) }
+        parts += orderedDetails.map(\.fields)
         if search { parts.append("Search") }
         if export { parts.append("Structured export") }
         return parts.joined(separator: " · ")
@@ -18,14 +27,62 @@ struct ReadAccess: Codable, Equatable {
     static let taskFields = "Task titles, status, priority and shared dependencies"
 
     func includes(_ other: ReadAccess) -> Bool {
-        (tasks || !other.tasks) && (search || !other.search) && (export || !other.export)
+        (tasks || !other.tasks) && (search || !other.search) && (export || !other.export) &&
+            other.details.isSubset(of: details)
     }
 }
 
-enum ReadCategory: String, Codable {
-    case project, tasks
+extension ReadAccess: Decodable {
+    private enum CodingKeys: String, CodingKey { case tasks, search, export, details }
 
-    var title: String { self == .project ? "Project" : "Tasks" }
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        tasks = try fields.decode(Bool.self, forKey: .tasks)
+        search = try fields.decode(Bool.self, forKey: .search)
+        export = try fields.decode(Bool.self, forKey: .export)
+        guard fields.contains(.details) else { return }
+        let listed = try fields.decode([ReadCategory].self, forKey: .details)
+        details = Set(listed)
+        guard tasks, !listed.isEmpty, listed == orderedDetails else { throw DesktopError.invalid }
+    }
+}
+
+enum ReadCategory: String, Decodable {
+    case project, tasks, attempts, decisions, activity, workspaces, checks
+
+    static let details: [ReadCategory] = [.attempts, .decisions, .activity, .workspaces, .checks]
+
+    var title: String {
+        switch self {
+        case .project: return "Project"
+        case .tasks: return "Tasks"
+        case .attempts: return "Task attempts"
+        case .decisions: return "Tool decisions"
+        case .activity: return "Agent sessions"
+        case .workspaces: return "Workspaces"
+        case .checks: return "Check results"
+        }
+    }
+
+    var fields: String {
+        switch self {
+        case .project: return "Project name"
+        case .tasks: return ReadAccess.taskFields
+        case .attempts: return "Task attempts with phase, status and creation time"
+        case .decisions: return "Your tool decisions with choice, revision and time, without the command"
+        case .activity: return "Agent sessions with role, phase and last recorded status"
+        case .workspaces: return "Workspace type and recorded state, without its location"
+        case .checks: return "Past check outcomes and finish times, without names or output"
+        }
+    }
+
+    var limit: Int {
+        switch self {
+        case .project: return 1
+        case .tasks: return 512
+        case .attempts, .decisions, .activity, .workspaces, .checks: return 256
+        }
+    }
 }
 
 enum ReadQuery: Equatable {
@@ -131,31 +188,157 @@ struct ReadRequestRow: Decodable, Equatable, Identifiable {
     }
 }
 
-struct ReadItem: Decodable, Equatable, Identifiable {
+/// The closed set of facts a detail row can carry.
+enum ReadFact: Equatable {
+    case attempt(phase: String, status: String, created: String?)
+    case decision(choice: String, revision: Int64, decided: String?)
+    case session(role: String, phase: String, status: String)
+    case workspace(kind: String, state: String)
+    case check(outcome: String, finished: String?)
+
+    fileprivate init?(_ type: String, _ fields: KeyedDecodingContainer<ReadItem.CodingKeys>) throws {
+        func text(_ key: ReadItem.CodingKeys) throws -> String { try fields.decode(String.self, forKey: key) }
+        func time(_ key: ReadItem.CodingKeys) throws -> String? { try fields.decode(String?.self, forKey: key) }
+        switch type {
+        case "task_attempt":
+            self = .attempt(phase: try text(.phase), status: try text(.status), created: try time(.createdAt))
+        case "tool_decision":
+            self = .decision(choice: try text(.choice), revision: try fields.decode(Int64.self, forKey: .revision),
+                             decided: try time(.decidedAt))
+        case "agent_session":
+            self = .session(role: try text(.role), phase: try text(.phase), status: try text(.status))
+        case "workspace": self = .workspace(kind: try text(.kind), state: try text(.state))
+        case "verification_run": self = .check(outcome: try text(.outcome), finished: try time(.finishedAt))
+        default: return nil
+        }
+    }
+
+    fileprivate var category: ReadCategory {
+        switch self {
+        case .attempt: return .attempts
+        case .decision: return .decisions
+        case .session: return .activity
+        case .workspace: return .workspaces
+        case .check: return .checks
+        }
+    }
+
+    fileprivate var valid: Bool {
+        func words(_ values: String...) -> Bool {
+            values.allSatisfy { value in
+                (1...64).contains(value.utf8.count) && value.utf8.allSatisfy { $0 == 95 || (97...122).contains($0) }
+            }
+        }
+        func known(_ time: String?) -> Bool { time.map { $0.utf8.count == 20 && Self.date($0) != nil } ?? true }
+        switch self {
+        case .attempt(let phase, let status, let created): return words(phase, status) && known(created)
+        case .decision(let choice, let revision, let decided): return words(choice) && revision > 0 && known(decided)
+        case .session(let role, let phase, let status): return words(role, phase, status)
+        case .workspace(let kind, let state): return words(kind, state)
+        case .check(let outcome, let finished): return words(outcome) && known(finished)
+        }
+    }
+
+    fileprivate var projection: J {
+        func time(_ value: String?) -> J { value.map { J.string($0) } ?? .null }
+        switch self {
+        case .attempt(let phase, let status, let created):
+            return ["type": "task_attempt", "phase": .string(phase), "status": .string(status), "created_at": time(created)]
+        case .decision(let choice, let revision, let decided):
+            return ["type": "tool_decision", "choice": .string(choice), "revision": .int(revision), "decided_at": time(decided)]
+        case .session(let role, let phase, let status):
+            return ["type": "agent_session", "role": .string(role), "phase": .string(phase), "status": .string(status)]
+        case .workspace(let kind, let state):
+            return ["type": "workspace", "kind": .string(kind), "state": .string(state)]
+        case .check(let outcome, let finished):
+            return ["type": "verification_run", "outcome": .string(outcome), "finished_at": time(finished)]
+        }
+    }
+
+    fileprivate var label: String {
+        switch self {
+        case .attempt(let phase, let status, _): return "Attempt · \(readable(phase)) · \(readable(status))"
+        case .decision(let choice, _, _): return "Tool decision · \(readable(choice))"
+        case .session(let role, let phase, let status):
+            return "\(readable(role)) · \(readable(phase)) · \(readable(status))"
+        case .workspace(let kind, let state): return "\(readable(kind)) · \(readable(state))"
+        case .check(let outcome, _): return "Check · \(readable(outcome))"
+        }
+    }
+
+    fileprivate var note: String {
+        switch self {
+        case .attempt(_, _, let created): return "Created " + Self.shown(created)
+        case .decision(_, let revision, let decided): return "Revision \(revision) · Decided " + Self.shown(decided)
+        case .session: return "Last recorded status. The session may have changed since."
+        case .workspace: return "Recorded state. The folder wasn’t checked."
+        case .check(_, let finished):
+            let time = finished == nil ? "No finish time recorded" : "Finished " + Self.shown(finished)
+            return time + ". This doesn’t verify the current work."
+        }
+    }
+
+    private static func date(_ time: String) -> Date? { ISO8601DateFormatter().date(from: time) }
+    private static func shown(_ time: String?) -> String {
+        time.flatMap(date)?.formatted(date: .abbreviated, time: .shortened) ?? "at an unknown time"
+    }
+}
+
+struct ReadItem: Equatable, Identifiable {
     let reference: String
     let name, title, lifecycle: String?
     let priority: Int64?
     let dependsOn: [String]?
+    let task: String?
+    let fact: ReadFact?
 
     var id: String { reference }
-    var label: String { title ?? name ?? "" }
+    var label: String { title ?? name ?? fact?.label ?? "" }
 
     fileprivate func valid(in category: ReadCategory) -> Bool {
-        let task = title != nil && lifecycle != nil && priority != nil && dependsOn != nil && name == nil
-        let project = name != nil && title == nil && lifecycle == nil && priority == nil && dependsOn == nil
-        return displayable(reference, 64) && label.utf8.count <= 1024
+        let taskFields = title != nil && lifecycle != nil && priority != nil && dependsOn != nil
+        let noTaskFields = title == nil && lifecycle == nil && priority == nil && dependsOn == nil
+        let shaped: Bool
+        switch category {
+        case .project: shaped = name != nil && noTaskFields && task == nil && fact == nil
+        case .tasks: shaped = taskFields && name == nil && task == nil && fact == nil
+        case .attempts, .decisions, .activity, .workspaces, .checks:
+            shaped = name == nil && noTaskFields && task.map { displayable($0, 64) } == true &&
+                fact?.category == category && fact?.valid == true
+        }
+        return shaped && displayable(reference, 64) && label.utf8.count <= 1024
             && label.unicodeScalars.allSatisfy { $0.properties.generalCategory != .control }
-            && (category == .tasks ? task : project)
     }
 
     fileprivate var projection: J {
-        var value: J = ["reference": .string(reference)]
+        var value: J = fact?.projection ?? [:]
+        value["reference"] = .string(reference)
+        if let task { value["task"] = .string(task) }
         if let name { value["name"] = .string(name) }
         if let title { value["title"] = .string(title) }
         if let lifecycle { value["lifecycle"] = .string(lifecycle) }
         if let priority { value["priority"] = .int(priority) }
         if let dependsOn { value["depends_on"] = .array(dependsOn.map { .string($0) }) }
         return value
+    }
+}
+
+extension ReadItem: Decodable {
+    fileprivate enum CodingKeys: String, CodingKey {
+        case reference, name, title, lifecycle, priority, dependsOn, task, type
+        case phase, status, createdAt, choice, revision, decidedAt, role, kind, state, outcome, finishedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        reference = try fields.decode(String.self, forKey: .reference)
+        name = try fields.decodeIfPresent(String.self, forKey: .name)
+        title = try fields.decodeIfPresent(String.self, forKey: .title)
+        lifecycle = try fields.decodeIfPresent(String.self, forKey: .lifecycle)
+        priority = try fields.decodeIfPresent(Int64.self, forKey: .priority)
+        dependsOn = try fields.decodeIfPresent([String].self, forKey: .dependsOn)
+        task = try fields.decodeIfPresent(String.self, forKey: .task)
+        fact = try fields.decodeIfPresent(String.self, forKey: .type).flatMap { try ReadFact($0, fields) }
     }
 }
 
@@ -184,7 +367,7 @@ struct ReadPage: Decodable, Equatable {
         guard operation == query.operation, category == query.category, displayable(revision, 64),
               format == (exporting ? "agentpane-application-read-v1" : nil),
               nextCursor.map({ displayable($0, 128) }) ?? true else { return false }
-        if exporting && category == .tasks {
+        if exporting && category != .project {
             guard let project, project.valid(in: .project) else { return false }
         } else if project != nil { return false }
         return rows.count <= 25 && Set(rows.map(\.reference)).count == rows.count
@@ -193,7 +376,7 @@ struct ReadPage: Decodable, Equatable {
 
     fileprivate func fits(at start: Int) -> Bool {
         let end = start + rows.count
-        return total <= (category == .tasks ? 512 : 1) && end <= total && (end == total) == (nextCursor == nil)
+        return total <= category.limit && end <= total && (end == total) == (nextCursor == nil)
     }
 
     fileprivate func structuredText() throws -> String {
@@ -280,6 +463,11 @@ struct ApplicationReadRefusal: LocalizedError {
 
 private func displayable(_ text: String, _ limit: Int) -> Bool {
     !text.isEmpty && text.utf8.count <= limit && text.rangeOfCharacter(from: .controlCharacters) == nil
+}
+
+private func readable(_ value: String) -> String {
+    let words = value.replacingOccurrences(of: "_", with: " ")
+    return words.prefix(1).uppercased() + words.dropFirst()
 }
 
 extension NativeClient {
@@ -399,6 +587,8 @@ private struct ApplicationReadsPanel: View {
     @State private var operation: Task<Void, Never>?
     @State private var unresolved = UnresolvedReadDecisions()
     @State private var sending: String?
+
+    private static let detailChanges = "Access ends when a shared detail changes, such as an agent starting or stopping, a task moving to its next phase or an update to a tool decision, including its delivery. For steadier access, turn off the details and share just tasks."
 
     private var busy: Bool { operation.map { !$0.isCancelled } ?? false }
     // The window behind this sheet disables it when the service stops, sometimes before the client is gone.
@@ -537,9 +727,26 @@ private struct ApplicationReadsPanel: View {
         VStack(alignment: .leading, spacing: studio.rowGap) {
             Text("Choose what to share").font(.headline).accessibilityAddTraits(.isHeader)
             Text("The project name is always included.").foregroundColor(studio.muted)
-            if row.requested.tasks { Toggle(ReadAccess.taskFields, isOn: $choice.tasks) }
-            if row.requested.search { Toggle("Search shared names and titles", isOn: $choice.search) }
+            if row.requested.tasks {
+                Toggle(ReadAccess.taskFields, isOn: Binding(get: { choice.tasks }, set: {
+                    choice.tasks = $0
+                    if !$0 { choice.details = [] }
+                }))
+            }
+            ForEach(row.requested.orderedDetails, id: \.self) { detail in
+                Toggle(detail.fields, isOn: Binding(get: { choice.details.contains(detail) }, set: {
+                    if $0 { choice.details.insert(detail) } else { choice.details.remove(detail) }
+                })).disabled(!choice.tasks)
+            }
+            if !row.requested.details.isEmpty {
+                Text("Task details need tasks. Each category can have up to 256 entries. If one is over the limit, leave it out or share just tasks.")
+                    .font(studio.secondary).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
+                Text(Self.detailChanges).font(studio.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if row.requested.search { Toggle("Search the shared information", isOn: $choice.search) }
             if row.requested.export { Toggle("Structured export", isOn: $choice.export) }
+            Text("Project knowledge, memory, reports, messages, commands and file locations are never shared.")
+                .font(studio.secondary).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
         }.studioCard().disabled(busy)
         HStack {
             Button("Review information") { review(row) }.desktopAction(.primary)
@@ -557,6 +764,9 @@ private struct ApplicationReadsPanel: View {
                 Text(verbatim: "Includes: \(share.access.summary)")
                 Text("Archived tasks and dependencies outside this list are left out. Access lasts 10 minutes and ends sooner if this information changes or the command closes. The tool can keep anything it has already read, and may send it to its AI provider.")
                     .font(studio.secondary).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
+                if !share.access.details.isEmpty {
+                    Text(Self.detailChanges).font(studio.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }.studioCard()
             categoryPicker(row, share)
             pageView(row)
@@ -587,7 +797,7 @@ private struct ApplicationReadsPanel: View {
             }.disabled(busy)
             if share.access.search {
                 HStack {
-                    TextField(category == .tasks ? "Search shared task titles" : "Search the shared project name", text: $searchText)
+                    TextField(searchPrompt, text: $searchText)
                         .onSubmit { search(row) }
                     Button("Search") { search(row) }.desktopAction(.secondary)
                         .disabled(busy || !validSearch)
@@ -602,8 +812,16 @@ private struct ApplicationReadsPanel: View {
     @ViewBuilder private func categoryPicker(_ row: ReadRequestRow, _ share: ReadShare) -> some View {
         if share.access.tasks {
             Picker("Shared information", selection: Binding(get: { category }, set: { show($0, of: row) })) {
-                ForEach([ReadCategory.project, .tasks], id: \.self) { Text(verbatim: $0.title).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Shared information").disabled(busy)
+                ForEach(share.access.categories, id: \.self) { Text(verbatim: $0.title).tag($0) }
+            }.pickerStyle(.menu).fixedSize().disabled(busy)
+        }
+    }
+
+    private var searchPrompt: String {
+        switch category {
+        case .project: return "Search the shared project name"
+        case .tasks: return "Search shared task titles"
+        case .attempts, .decisions, .activity, .workspaces, .checks: return "Search by type, status or task reference"
         }
     }
 
@@ -616,8 +834,8 @@ private struct ApplicationReadsPanel: View {
                         .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityLabel("Structured export").accessibilityValue(Text(verbatim: structured))
                 } else if shown.page.rows.isEmpty {
-                    Text(shown.query.operation == "search" ? "No matches." : "There are no tasks to share.")
-                        .foregroundColor(studio.muted)
+                    Text(verbatim: shown.query.operation == "search" ? "No matches." :
+                        "Nothing to share in \(shown.page.category.title).").foregroundColor(studio.muted)
                 } else {
                     ForEach(shown.page.rows) { item in itemView(row, item, category: shown.page.category) }
                 }
@@ -656,6 +874,10 @@ private struct ApplicationReadsPanel: View {
                     (count == 0 ? "No shared dependencies" : count == 1 ? "1 shared dependency" : "\(count) shared dependencies"))
                     .font(studio.secondary).foregroundColor(studio.muted)
             }
+            if let fact = item.fact, let task = item.task {
+                Text(verbatim: fact.note).font(studio.secondary).foregroundColor(studio.muted)
+                Text(verbatim: "For \(task)").font(studio.secondary).foregroundColor(studio.muted).textSelection(.enabled)
+            }
             if let detail, detail.reference == item.reference {
                 Text(verbatim: "Shared as \(detail.reference)").font(studio.secondary).textSelection(.enabled)
                 ForEach(detail.dependsOn ?? [], id: \.self) { dependency in
@@ -683,11 +905,6 @@ private struct ApplicationReadsPanel: View {
 
     private func tone(_ state: ReadRequestRow.State) -> StudioBadge.Tone {
         state == .allowed ? .success : state == .pending ? .pending : .neutral
-    }
-
-    private func readable(_ lifecycle: String) -> String {
-        let words = lifecycle.replacingOccurrences(of: "_", with: " ")
-        return words.prefix(1).uppercased() + words.dropFirst()
     }
 
     private func clearSelection() {

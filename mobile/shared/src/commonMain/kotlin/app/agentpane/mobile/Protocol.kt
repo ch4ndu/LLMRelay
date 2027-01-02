@@ -510,6 +510,7 @@ internal data class Receipt(
     val state: Delivery = Delivery.UNKNOWN,
     val guidance: GuidanceId? = null,
     @SerialName("reason") private val reasonName: String? = null,
+    val decisionRecorded: Boolean? = null,
 ) {
     val reason: Reason? get() = reasonName?.let { name -> Reason.entries.find { it.name == name } ?: Reason.UNKNOWN }
 }

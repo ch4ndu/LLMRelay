@@ -232,6 +232,7 @@ fn plan(app: &Application) -> Result<(Folder, protection::Launch)> {
         folder: folder.path.clone(),
         repository: None,
         boot: supervisor::system_boot_identity()?,
+        native: None,
     };
     Ok((folder, plan))
 }
@@ -618,6 +619,7 @@ fn next_turn_reuses_only_a_closed_conversation_without_old_members() -> Result<(
         repository: None,
         policy: String::new(),
         boot: "fixture".into(),
+        native: None,
     };
     reserve(&db, &launch, "conversation", true)?;
     assert!(reserve(&db, &launch, "conversation", false).is_err());

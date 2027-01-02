@@ -491,7 +491,12 @@ class MobileStateTest {
         assertFalse(state.canAct)
 
         val pending = Receipt(decision.key, Delivery.RECORDED)
+        val saved = Receipt(decision.key, decisionRecorded = true)
         for ((receipt, label) in listOf(
+            saved to "Decision saved on the Mac · Delivery unknown · Command outcome unconfirmed",
+            saved.copy(decisionRecorded = null) to "Status unknown",
+            saved.copy(guidance = message.guidance) to "Status unknown",
+            saved.copy(reasonName = "REPLACED") to "Status unknown · Request replaced",
             pending to "Recorded · delivery pending",
             pending.copy(reasonName = "REPLACED") to "Status unknown · Request replaced",
             pending.copy(reasonName = "UNKNOWN") to "Status unknown · Check the Mac",
@@ -541,6 +546,8 @@ class MobileStateTest {
         val superseded = phone.reconciled(guidance, uncertain)
         assertEquals("Delivery uncertain · Request replaced", uncertain.statusLabel(superseded != null))
         assertNull(superseded)
+        assertTrue(checkNotNull(uncertain.followUp()).endsWith("Nothing will be sent again."))
+        assertNull(cancelled.followUp())
         assertNull(phone.reconciled(guidance, cancelled.copy(state = Delivery.ACKNOWLEDGED)))
         assertNull(phone.reconciled(guidance, refused))
         assertNull(phone.reconciled(decision, refused.copy(state = Delivery.CANCELLED)))

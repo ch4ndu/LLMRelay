@@ -301,6 +301,10 @@ impl Snapshot {
         &self.rows
     }
 
+    pub(crate) fn captured_at(&self) -> SystemTime {
+        self.started.wall
+    }
+
     pub(crate) fn process(&self, pid: u32) -> Option<&ProcessInfo> {
         let index = self
             .by_pid

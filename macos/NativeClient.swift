@@ -546,7 +546,7 @@ struct DesktopRequest: Codable, Equatable {
             return body["kind"].oneOf("active", "completed") && body["task_id"].boundedIdentifier
                 && body["attempt_id"].boundedIdentifier
         }
-        if path == "/api/chat/read" { return body.validChatRead }
+        if let valid = validChatQuery { return valid }
         if path == "/api/chat-plan/status" { return body.validPlanQuery }
         if path == Self.chatCloseReceiptPath { return kind == "close" && body.validChatCommand }
         if path == "/api/delivery/repositories" { return body.fields.count == 1 && body["project_id"].deliveryIdentifier }
@@ -1543,7 +1543,7 @@ struct NativeClient: Sendable {
             throw DesktopError.refused(terminal: terminal)
         }
         if request.path == "/api/delivery/target" || request.path == BoardBaseline.path || request.isTargetReview ||
-            request.path == DesktopRequest.chatReviewPath {
+            [DesktopRequest.chatReviewPath, DesktopRequest.nativeReviewPath].contains(request.path) {
             guard envelope.fields.count == 4, DesktopRequest.targetReviewIntegers(data) else {
                 throw request.isRead ? DesktopError.invalid : DesktopError.uncertain
             }
@@ -1801,7 +1801,7 @@ private extension DesktopRequest {
         if path == "/api/workspace/rounds", let body { return isRead && value.matchesRounds(body) }
         if path == "/api/workspace/cleanup-preview", let body { return isRead && value.matchesCleanupPreview(body) }
         if path == "/api/workspace/preview", let body { return value.matchesWorkspacePreview(body) }
-        if path == "/api/chat/read", let body { return value.chatChunk(for: body) != nil }
+        if let valid = matchesChatQuery(value) { return valid }
         if path == "/api/chat-plan/status", let body { return value.matchesPlanRead(body) }
         if path == Self.chatCloseReceiptPath { return matchesChatCloseLookup(value) }
         if path == "/api/chat/limits" { return value.validChatPreview }
@@ -4669,7 +4669,7 @@ struct DesktopConfirmation: Identifiable {
     fileprivate var delivery: DeliveryReview?
     fileprivate var targetOffer: Data?
     fileprivate var replacementRemoteRetry: J?
-
+    fileprivate(set) var pane: PermissionPane?
     var approvesWorkspace: Bool { workspacePreview != nil }
     var reviewsStartingBranch: Bool {
         switch action {
@@ -4680,11 +4680,11 @@ struct DesktopConfirmation: Identifiable {
     }
     var requiresExplicitConfirmation: Bool {
         if case .remove(let saved) = action, saved.request?.cleansWorkspace == true || saved.planThread != nil { return true }
-        if authorizesReviewerReplacement || chatDestructive || forceStop || approvesWorkspace || replacementRemoteRetry != nil ||
+        if pane != nil || authorizesReviewerReplacement || chatDestructive || forceStop || approvesWorkspace || replacementRemoteRetry != nil ||
             cleanupPreview != nil || commitPreview != nil || reviewsStartingBranch || reviewsDelivery || authorizesTaskAccess { return true }
         switch action {
         case .send(let request, let saved, _, _, _):
-            return saved.planThread != nil || request.setsCapacity || request.setsRepository || request.kind == "make_ready" ||
+            return request.opensNativeChat || saved.planThread != nil || request.setsCapacity || request.setsRepository || request.kind == "make_ready" ||
                 request.kind == "set_queue_paused"
         case .recover(let saved):
             return saved.planThread != nil || saved.request?.startAction == .start || saved.request?.queuesTask == true ||
@@ -7680,7 +7680,7 @@ final class DesktopModel: ObservableObject {
 
     func submit(_ path: String, body: J, confirm: String, detail: String,
                 technicalDetail: String = "", feedbackFor target: ChangeTarget? = nil,
-                chatPreview: J? = nil,
+                chatPreview: J? = nil, pane: PermissionPane? = nil,
                 validate: ((J) -> Bool)? = nil, onSuccess: ((J) -> Void)? = nil) {
         var form: DesktopForm?
         if let target {
@@ -7694,7 +7694,7 @@ final class DesktopModel: ObservableObject {
             form = current
         }
         stage(path, body: body, confirm: confirm, detail: detail, technicalDetail: technicalDetail,
-              form: form, validate: validate, chatPreview: chatPreview, onSuccess: onSuccess)
+              form: form, validate: validate, chatPreview: chatPreview, pane: pane, onSuccess: onSuccess)
     }
 
     func submitForm(_ form: DesktopForm, path: String, body: J, confirm: String, detail: String,
@@ -7818,7 +7818,7 @@ final class DesktopModel: ObservableObject {
                        chatPreview: J? = nil, workspacePreview: J? = nil, commitPreview: J? = nil, delivery: DeliveryReview? = nil,
                        cleanupPreview: J? = nil, reviewedStatus: J? = nil, targetOffer: Data? = nil,
                        preparationRun: TaskPreparation? = nil, approvedStep: Bool = false, writerControl: WriterControl? = nil,
-                       onSuccess: ((J) -> Void)?) {
+                       pane: PermissionPane? = nil, onSuccess: ((J) -> Void)?) {
         guard let identity, !state.isNull, !readOnly, !busy, confirmation == nil else { return }
         guard storageAvailable else { showError(DesktopError.storage.localizedDescription); return }
         guard pending == nil else { showError(DesktopError.pending.localizedDescription); return }
@@ -7835,7 +7835,8 @@ final class DesktopModel: ObservableObject {
                 return
             }
         }
-        guard request.isDelivery == (delivery != nil),
+        guard pane == nil || request.isPermissionDecision,
+              request.isDelivery == (delivery != nil),
               request.isTargetReview == (targetOffer != nil),
               !(request.isDelivery || request.isTargetReview || request.setsRepository) || (!approvedStep && form == nil && preparationRun == nil)
         else { showError(DesktopError.unsupported.localizedDescription); return }
@@ -7884,7 +7885,7 @@ final class DesktopModel: ObservableObject {
                 guard form == nil, let preparationRun, preparationRun === preparation,
                       preparationRun.current(self) else { throw DesktopError.stale }
             }
-            try validateSelection(request)
+            try validateSelection(request, pane: pane)
             var owner = preparationRun?.projectID ?? projectID
             if request.setsCapacity {
                 guard form == nil, !approvedStep, preparationRun == nil else { throw DesktopError.unsupported }
@@ -7932,6 +7933,7 @@ final class DesktopModel: ObservableObject {
             review.cleanupPreview = cleanupPreview
             review.delivery = delivery
             review.targetOffer = targetOffer
+            review.pane = pane
             if approvedStep && (form != nil || request.startAction != nil || request.ideaCommand != nil || request.planCommand != nil ||
                                 request.savesTaskChoices || (preparationRun != nil && preparationRun === preparation)) {
                 performReview(review, preparationRun: preparationRun)
@@ -8122,10 +8124,11 @@ final class DesktopModel: ObservableObject {
                                      tab: sessionTab)
     }
 
-    private func validatePermissionDecision(_ request: DesktopRequest, in snapshot: J) throws {
+    private func validatePermissionDecision(_ request: DesktopRequest, in snapshot: J, pane: PermissionPane?) throws {
         guard request.isPermissionDecision, let body = request.body else { return }
         let original = state.row("permission_requests", body["request_id"].text)
         let latest = snapshot.row("permission_requests", original.id)
+        if let pane, !pane.admits(original, in: state) || !pane.admits(latest, in: snapshot) { throw DesktopError.stale }
         guard !readOnly, terminalOwner.isEmpty, snapshot["incarnation"].text == identity?.incarnation,
               snapshot["incarnation"] == state["incarnation"], original == latest,
               latest["id"].matchesIdentifier(body["request_id"]), latest["revision"] == body["expected_revision"],
@@ -8146,7 +8149,7 @@ final class DesktopModel: ObservableObject {
             guard snapshot["revision"] == state["revision"], owner.session == previous.session,
                   scope.setupDecision(original, decision: body["decision"].text) else { throw DesktopError.stale }
         } else {
-            guard page == .sessions, scope.current, scope.includes(project: owner.project.id, task: owner.ownerTaskID),
+            guard page == .sessions || pane != nil, scope.current, scope.includes(project: owner.project.id, task: owner.ownerTaskID),
                   sessionID.isEmpty || sessionID == owner.id else { throw DesktopError.stale }
         }
     }
@@ -8160,7 +8163,7 @@ final class DesktopModel: ObservableObject {
         return snapshot.stopRecovery(matching: command, target: target)
     }
 
-    private func validateSelection(_ request: DesktopRequest) throws {
+    private func validateSelection(_ request: DesktopRequest, pane: PermissionPane? = nil) throws {
         if request.setsCapacity {
             guard let owner = request.body?["project_id"], capacityBlock == nil,
                   (page == .overview && settingsSection == .capacity) ||
@@ -8189,7 +8192,7 @@ final class DesktopModel: ObservableObject {
            !request.stopsExactProcess { throw DesktopError.stale }
         if request.chatCommand && !chatContextMatches(request) { throw DesktopError.stale }
         if request.conflictsWithEnd(in: state) { throw DesktopError.stale }
-        try validatePermissionDecision(request, in: state)
+        try validatePermissionDecision(request, in: state, pane: pane)
         guard let body = request.body else { throw DesktopError.invalid }
         if request.endsTask || request.redirectsDependency {
             guard page == .inbox || page == .tickets || page == .decisions,
@@ -8681,6 +8684,7 @@ final class DesktopModel: ObservableObject {
         if review.requiresExplicitConfirmation || review.endsTask || review.changesDependency,
            let event = NSApp?.currentEvent,
            event.type == .keyDown || event.type == .keyUp, event.keyCode == 36 || event.keyCode == 76 { return }
+        if review.pane != nil && !PermissionPane.deliberateActivation { return }
         confirmation = nil
         if case .stopTarget(let saved, let command) = review.action {
             guard binding == review.binding, pending == saved, canStopTargetReview else {
@@ -8845,7 +8849,7 @@ final class DesktopModel: ObservableObject {
                           review.setupPermission == self.setupPermissionReview(request, in: current) else {
                         throw DesktopError.stale
                     }
-                    try self.validatePermissionDecision(request, in: current)
+                    try self.validatePermissionDecision(request, in: current, pane: review.pane)
                     if request.isPermissionDecision {
                         guard saved.identity == client.identity, saved.permissionInspection?.matches(request, in: current) == true
                         else { throw DesktopError.stale }
@@ -8875,6 +8879,11 @@ final class DesktopModel: ObservableObject {
                             guard preview == review.chatPreview, preview.chatPreviewMatches(current["chat"], limits: command),
                                   preview.matches(command, "trim_key"),
                                   self.binding == review.binding, self.chatContextMatches(request) else { throw DesktopError.stale }
+                        }
+                        if request.opensNativeChat {
+                            try await client.recheckNativeChat(request, reviewed: review.chatPreview)
+                            guard self.binding == review.binding, self.identity == saved.identity,
+                                  self.chatContextMatches(request) else { throw DesktopError.stale }
                         }
                     }
                     if let thread = saved.planThread {
@@ -9022,7 +9031,7 @@ final class DesktopModel: ObservableObject {
                                   review.stopRecovery == nil || self.reviewedStop(request, in: self.state) == review.stopRecovery,
                                   review.setupPermission == self.setupPermissionReview(request, in: self.state)
                             else { throw DesktopError.stale }
-                            try self.validatePermissionDecision(request, in: self.state)
+                            try self.validatePermissionDecision(request, in: self.state, pane: review.pane)
                         } catch {
                             self.pending = saved
                             try await self.release(saved, resolution: .refused)
@@ -9495,7 +9504,7 @@ final class DesktopModel: ObservableObject {
             let refreshed = binding
             try await release(saved, resolution: .confirmed)
             guard binding == refreshed, identity == saved.identity else { return nil }
-            if request.kind == "open" {
+            if request.opensChat {
                 let row = latest["chat"].row("rows", result["entity_id"].text)
                 projectID = row["project_id"].text
                 chatTarget = ChatTarget(row)

@@ -69,8 +69,7 @@ restored to its original contents can still appear here. Return to
 the full result.
 
 Choose **Accept result** when the work meets your request.
-Acceptance records your decision. An **Original folder** task already changed
-the checkout. For a **Separate workspace** task, open **View accepted
+Acceptance records your decision. To publish a managed task, open **View accepted
 changes** and choose **Review pull request…**. Review reads the destination
 on GitHub. You can leave the work on this Mac, approve creating a PR or
 inspect an existing PR. See [publication and recovery](TASKDECK_LEDGER_DELIVERY.md#delivering-a-result)
@@ -179,7 +178,50 @@ Check **Settings → Chat and recordings** for availability. **Chat**
 appears for a supported CLI or when you have saved chats. Each chat
 uses its own process and leaves all task places free.
 
-1. Choose **Chat → New chat** and select **Model and effort**. Opus 5.6
+### Personal Claude sessions and workspace terminals
+
+1. Choose **Chat → New chat**, enter a title and select **Claude session**
+   or **Workspace terminal**. The Claude option requires the supported
+   Apple silicon build of Claude Code 2.1.358 and offers Opus 5.6 Medium.
+   The terminal uses your Mac login shell, either zsh or bash.
+2. For a project, open **Inspect workspace** and choose the original
+   checkout or an eligible linked checkout. Return to **New chat** and
+   check **Selected checkout**. You can also **Choose folder…** or use a
+   **Scratch folder**. The app will not create a branch for a personal
+   terminal or substitute another folder.
+3. Check the program, starting folder, access and environment. Your
+   personal terminal can edit files outside this folder. Git hooks and
+   startup files can run. Claude can use your account and charge for usage.
+   Select **Open with my normal Mac account access**, choose the matching
+   Open button and confirm. If the result is uncertain, inspect the list
+   before opening another terminal.
+4. Choose **Take keyboard** (⌘Return) to type or paste. Check which
+   program has focus first. Escape goes to the terminal. Use
+   **Release keyboard** (⌘.) to return control to the app. If a program
+   change or disconnection releases the keyboard, review the screen
+   before taking it again. Input is never replayed.
+5. Exit the program or release the keyboard and choose **Close terminal…**.
+   Known background work may hold the folder. Check its status and use
+   **Retry close…** when appropriate. Detached jobs may keep running.
+   For an eligible closed Claude session, **Continue conversation…** asks
+   Claude to resume that exact session in the same folder. The CLI may
+   decline. **Remove from Chat…** removes the app entry. It leaves
+   provider and shell history alone.
+
+The host supplies the environment shown before opening. A login shell reads
+its startup files. Claude starts directly. Programs requiring another user
+identity or their own Mac sandbox may not work. The app does not save a
+terminal recording in either mode.
+
+One chat per repository can be open at a time. Tasks can continue in
+separate worktrees, including local review commits. The checkouts still
+share Git references. Review the branch again after changing it. Close the
+terminal first for setup that copies live files or runs commands, a target
+checkpoint, publication, merge, relinking or workspace cleanup.
+
+### Text-only chat
+
+1. Choose **Chat → New chat → Text-only chat** and select **Model and effort**. Opus 5.6
    offers Medium or High. Opus 5.5 offers High. The default and earlier
    recordings use Opus 5.6 High. Open a new conversation to switch settings.
    Give it a title and select a project, a folder or **General folder**. Review both consent
@@ -202,12 +244,15 @@ uses its own process and leaves all task places free.
    could not be verified, the folder stays reserved. Check the reason
    and choose **Retry close…** when safe.
 
+### Connection and recovery
+
 If process monitoring fails, AgentPane keeps an open chat running while
 it retries for up to five seconds. Input pauses. After monitoring resumes,
-review the latest output and choose **Connect terminal** again. If checks
+review the latest output and choose **Take keyboard** or **Connect terminal** again. If checks
 keep failing, the service ends the connection and keeps the folder reserved.
 
-If you lose the reply to **Close chat…**, choose **Check request status**.
+If you lose the reply to **Close chat…** or **Close terminal…**, choose
+**Check request status**.
 AgentPane looks up the saved Close request without sending it again.
 A recorded Close can still be waiting for processes to exit. If the
 request remains unconfirmed, inspect the chat before deciding what to do.
@@ -564,6 +609,23 @@ their files or reservations can remain even when final publication fails. Follow
 the recovery action offered for that state. An unknown result is not permission
 to repeat a provider launch or discard a reservation.
 
+### Review a request beside a live terminal
+
+In **Queue** or **Sessions**, open the live terminal for the agent that
+needs a decision. Check the project, task, session and requested action
+below its output. If you are typing, choose **Finish typing** first.
+Review one request and confirm the answer. When offered, preview the
+scope before choosing a reusable rule. Setup requests are one-time only.
+
+If a request changes, expires or gets an answer from your phone, check its
+current status. A saved decision can still be awaiting delivery. Delivery
+alone cannot tell you whether a command succeeded. Use **Needs you** to
+resolve an uncertain request before considering another action.
+
+A prompt inside the CLI, such as a folder trust question, belongs to that
+program. Use **Take keyboard** for it. Plan and publication approvals stay
+with their own review controls.
+
 The **Needs you** tab in Sessions keeps the original request for an unresolved action, including
 across closing and reopening the view. A refused retry retains that request until
 its original outcome is resolved. If saving or reading AgentPane’s approval
@@ -589,7 +651,7 @@ to verify the installation and handle service actions. Refresh and
 reconcile any uncertain action before deciding whether to submit it again.
 
 Open a card on the board to review its task, attempt and recovery options.
-Choose **Watch → Needs you** for permission requests. When the
+Check the live terminal or **Sessions → Needs you** for permission requests. When the
 destination changes or disappears, AgentPane explains the failure and
 refreshes once. Opening an item never executes its action. A
 selected recovery record that resolves stays non-actionable instead of silently
@@ -700,6 +762,20 @@ other than the usual one. A copied command, a different build or a foreground
    {"kind":"read","query":{"operation":"export","category":"project"}}
    ```
 
+For more detail, add `--details attempts,checks` alongside `--tasks` when
+starting the request. The five optional categories are `attempts`,
+`decisions` (recorded tool choices), `activity` (agent sessions),
+`workspaces` and `checks` (past results). In **Read access**, select
+**Tasks** and the categories to share. Review each category before allowing
+access. Clearing **Tasks** clears the details. See
+[shared fields](SECURITY.md#shared-read-authority).
+
+For example, after approval for check results, enter
+
+```json
+{"kind":"read","query":{"operation":"list","category":"checks"}}
+```
+
 Use `detail` with a returned `reference` for one item. Pages hold up to 25
 rows. To continue, repeat the same query with `next_cursor` as its `cursor`.
 
@@ -715,7 +791,10 @@ For an MCP client that starts local servers over standard input and output,
 set the command to the same bundled `agentpane` path with the argument `mcp`.
 The client calls `request_access` and shows you the code. After you approve,
 it can use `read_shared`. `access_status` shows the decision and time left.
-Each server process can make one request. Restart the server to ask again.
+To ask for details, include `"tasks":true` and a `details` array in
+`request_access`. Use the same category names as the command. Search and
+export require separate choices. Each server process can make one request.
+Restart the server to ask again.
 
 A request waits up to 5 minutes. Approved access lasts up to 10 minutes and
 cannot be extended. Up to four requests can be open at once. Choose
@@ -730,7 +809,7 @@ leaves it on.
 | The command, MCP server or service stopped | Start it again and make a new request. Earlier approval does not carry over. |
 | The Mac app could not confirm your decision | Check the status it shows, or choose **Refresh**. Sharing may be on. Choose **Stop sharing** if you don't want it. AgentPane does not resend the decision. |
 | The Mac app disconnects while **Read access** is open | You can still choose **Close**, but sharing may stay on. After the app reconnects, choose **Refresh** and check the request code. If the window closed, open **Read access** again from **Project settings**. |
-| The information could not be read | The project may exceed the limit of 512 tasks. Request the project name without tasks. |
+| The information could not be read | Share fewer categories. The limits are 512 tasks, 256 entries per detail category and 1 MiB across the selection. For larger projects, share just the name. |
 
 ## Saved drafts
 
@@ -2011,6 +2090,9 @@ This change performs no live migration and does not attest network, process or
 outside-protected-root write confinement; see [Security](SECURITY.md#claude-terminal-permissions).
 
 ## Main checkout verification recovery
+
+These instructions cover earlier records only. New managed work starts in
+a separate worktree. Opening personal Chat gives no task permission.
 
 Open the task to review the **Original folder** path and permissions. For
 TRIP, **Check team access…** can continue an interrupted sequence. Review the

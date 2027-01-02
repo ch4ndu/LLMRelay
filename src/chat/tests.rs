@@ -1,4 +1,6 @@
-use super::{launch, protection, protocol::*, recording, sessions, store, terminal::Screen};
+use super::{
+    launch, native, protection, protocol::*, recording, sessions, store, terminal::Screen,
+};
 use crate::{domain::PeerProcessIdentity, store::Store};
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -403,6 +405,7 @@ fn chat_terminal_takeover_refuses_old_peer_binding_and_replay() -> Result<()> {
         sequence: 0,
         expected_attachment_revision: Some(0),
         expected_output: Some(0),
+        expected_job: None,
         data: None,
         rows: None,
         columns: None,
@@ -1241,6 +1244,108 @@ fn chat_linked_checkouts_preserve_identity_and_admit_only_separate_claims() -> R
         .to_string()
         .contains("moved or changed identity"));
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn chat_native_policy_guards_the_app_and_leaves_the_limited_policy_intact() -> Result<()> {
+    let (root, app, ..) = crate::server::web_operation_tests::server_test_application();
+    let home = Path::new("/synthetic-cli-home");
+    let folder = home.join("project");
+    let native = native::policy(&app, home, &folder)?;
+    let mode = protection::SessionMode::Terminal;
+    let limited = protection::policy(&app, home, &folder, None, mode)?;
+    let app_root = serde_json::to_string(&app.paths.root)?;
+    for rule in [
+        format!("(deny file-read* file-write* (subpath {app_root}))"),
+        r#"(remote unix-socket (regex #"/(control|role)[.]sock$"))"#.into(),
+    ] {
+        assert!(native.contains(&rule) && limited.contains(&rule), "{rule}");
+    }
+    for rule in [
+        "[.]trip|trip-explorer-workflow",
+        "AGENTS[.]md",
+        "/synthetic-cli-home/.ssh",
+        "/synthetic-cli-home/.claude/skills/trip-explorer-workflow",
+    ] {
+        assert!(limited.contains(rule), "{rule}");
+        assert!(!native.contains(rule), "{rule}");
+    }
+    for refused in [app.paths.root.join("state"), home.join(".ssh/keys")] {
+        assert!(native::policy(&app, home, &refused).is_err());
+    }
+
+    let mut open = json!({"kind":"open_native_shell","operation_id":uuid::Uuid::new_v4(),
+        "expected_version":1,"title":"Shell","location":{"kind":"scratch"},
+        "consent":{"review_key":"a".repeat(64),"allow_account_access":true}});
+    assert!(super::native_command(&open));
+    open["consent"]["allow_account_access"] = false.into();
+    assert!(!super::valid_command(&open));
+    std::fs::remove_dir(&app.paths.socket_dir)?;
+    drop(app);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn chat_native_checkout_coexists_only_with_a_separate_task_workspace() -> Result<()> {
+    let store = Store::open(Path::new(":memory:"))?;
+    let mut db = store.lock()?;
+    db.execute_batch("INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+        VALUES('p','Project','/repo','git:/repo/.git','base','now','now');
+        INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at) VALUES('t','p','Task','ready','now','now');
+        INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+        VALUES('a','t','context','ready','base',1,'running','now','now');")?;
+    let open_terminal = |db: &rusqlite::Connection, folder: &str, recorded: &str| -> Result<()> {
+        db.execute(
+            "INSERT INTO chats(id,epoch,title,project_id,folder,folder_key,repository_identity,boot,keyboard_requested,state,reason)
+             VALUES('c','c','Personal','p',?1,'1:2','git:/repo/.git',?2,1,'open','')",
+            params![folder, BOOT],
+        )?;
+        let receipt = json!({"entity_id":"c","entity_kind":"chat","state":"opening",
+            "detail":{"native":{"version":1,"location":{"kind":"checkout","path":recorded,
+                "folder_key":"1:2","project":{"id":"p","version":1},
+                "repository":{"identity":"git:/repo/.git"}}}}});
+        db.execute(
+            "INSERT INTO operation_receipts VALUES('open','desktop_chat','chat_command','hash',?1,'now')",
+            [receipt.to_string()],
+        )?;
+        Ok(())
+    };
+    let start_task = |db: &rusqlite::Connection| {
+        db.execute_batch("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+            VALUES('w','a','git:/repo/.git','/worktree','base','base','{\"workspace_mode\":\"isolated_worktree\",\"workspace_ownership\":\"owned_worktree\"}','reserved','now','now');
+            INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+            VALUES('claim','t','a','git:/repo/.git','reserved','now','now');")
+    };
+    let held = |db: &rusqlite::Connection| {
+        let hold = super::project_hold("'p'");
+        db.query_row(&format!("SELECT {hold}"), [], |r| r.get::<_, bool>(0))
+    };
+
+    for terminal_first in [true, false] {
+        let order = db.transaction()?;
+        if terminal_first {
+            open_terminal(&order, "/repo", "/repo")?;
+            start_task(&order)?;
+        } else {
+            start_task(&order)?;
+            open_terminal(&order, "/repo", "/repo")?;
+        }
+        protection::check_lease(&order, "c")?;
+        assert!(!held(&order)?);
+        order.execute("UPDATE chats SET state='held'", [])?;
+        assert!(held(&order)?, "a lost terminal keeps the whole project");
+    }
+    {
+        let unproven = db.transaction()?;
+        open_terminal(&unproven, "/repo", "/elsewhere")?;
+        assert!(held(&unproven)?);
+    }
+    let overlap = db.transaction()?;
+    start_task(&overlap)?;
+    open_terminal(&overlap, "/worktree", "/worktree")?;
+    assert!(protection::check_lease(&overlap, "c").is_err());
     Ok(())
 }
 

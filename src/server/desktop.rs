@@ -194,6 +194,15 @@ pub(crate) fn authenticated(
         if request.method != "POST" || !request.body.is_object() {
             return invalid_request();
         }
+        let native = request.path == "/api/chat/native-review"
+            || (request.path == "/api/chat/command" && crate::chat::native_command(&request.body))
+            || (request.path == "/api/chat/terminal"
+                && (request.body["kind"] == "input" || !request.body["expected_job"].is_null()));
+        if native {
+            if let Err(response) = require_feature(features, protocol::NATIVE_CHAT_FEATURE) {
+                return response;
+            }
+        }
         let operation_id = if request.path == "/api/chat/command" {
             let Some(id) = request.body["operation_id"]
                 .as_str()

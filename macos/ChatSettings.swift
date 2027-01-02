@@ -65,8 +65,10 @@ struct ChatSettings: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(verbatim: row["title"].text).fontWeight(.semibold)
                             Text(verbatim: row["folder"].text).lineLimit(1).truncationMode(.middle)
-                            Text("\(row.chatStatus) · \(chatBytes(row["used_bytes"])) of \(chatBytes(chat["per_chat_bytes"]))")
-                            if row["gaps"] != 0 || row["dropped_bytes"] != 0 { Text("Some output is missing.") }
+                            Text(row.nativeChat == nil ?
+                                "\(row.chatStatus) · \(chatBytes(row["used_bytes"])) of \(chatBytes(chat["per_chat_bytes"]))" :
+                                "\(row.chatStatus) · Not recorded")
+                            if row.nativeChat == nil && (row["gaps"] != 0 || row["dropped_bytes"] != 0) { Text("Some output is missing.") }
                         }
                         Spacer()
                         Button("View chat") { model.showChats(project: "", target: ChatTarget(row)) }

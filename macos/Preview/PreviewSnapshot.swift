@@ -23,6 +23,24 @@ struct PreviewSnapshot {
     let compatibility: J = ["sequence": .null, "expires_at": .null, "updated_at": .null, "last_checked_at": .null,
                             "automatic": false, "local_checks": false, "expired": false, "problem": .null]
 
+    static let nativeReview: J = [
+        "version": 1,
+        "claude": ["available": true, "reason": "", "review_key": .string(desktopDigest("preview claude")),
+                   "executable": "/Preview-Only/bin/claude", "profiles": [J.nativeChatProfile]],
+        "shell": ["available": true, "reason": "", "review_key": .string(desktopDigest("preview shell")),
+                  "executable": "/Preview-Only/bin/zsh"],
+        "environment": [["name": "HOME", "value": "/Preview-Only", "origin": "AgentPane service"],
+                        ["name": "TERM", "value": "xterm-256color", "origin": "AgentPane terminal"]],
+        "environment_note": "These sample values don’t come from this Mac.",
+        "disclosures": [
+            "This is your own terminal with your normal Mac account access. It can reach ordinary files outside the starting folder.",
+            "It can change files and branches, run Git hooks, make commits and start jobs that keep running.",
+            "Claude uses your own sign-in, settings, skills, hooks and permission choices. Sending may incur charges.",
+            "Claude keeps its own conversation history. AgentPane does not record this terminal.",
+            "Closing ends the terminal and its tracked work. Jobs you started in the background can continue."
+        ]
+    ]
+
     func initialCursor(for target: ChatTarget) -> Int64? {
         chatOutput[target].map { Int64($0.count) }
     }
@@ -131,11 +149,28 @@ struct PreviewSnapshot {
         let planRequest = Self.request(&consent, date: approvedPlan["updated_at"], title: "Plan ready for your approval",
                                        reason: boarding["feedback"])
         let requests = [resultRequest, planRequest]
+        let writer = Self.liveSession(Self.liveWriter, task: running, decisions: 2, deliveries: 1, started: ago(8))
+        let manager = Self.liveSession(Self.liveManager, task: running, decisions: 1, deliveries: 0, started: ago(9))
+        sessions += [writer, manager]
+        var sent = Self.permission("preview-sent", session: writer, task: running, command: "git diff --stat",
+                                   reason: "Check which files changed.", asked: ago(6), deadline: ago(-480))
+        for (key, value) in ["revision": 2, "state": "approved_once", "actionable": false, "delivery_state": "reserved",
+                             "decision_kind": "approve_once", "decision_actor": "authenticated_human", "decided_at": ago(5),
+                             "reserved_behavior": "allow", "delivery_reserved_at": ago(5)] as [String: J] { sent[key] = value }
+        var reusable = Self.permission("preview-tests", session: writer, task: running, command: "./gradlew test --tests ServiceDayTest",
+                                       reason: "Run the focused tests for this change.", asked: ago(4), deadline: ago(-480))
+        reusable["family_preview"] = Self.permissionRules(writer, project: quay, command: "./gradlew test")
+        let sensitive = Self.permission("preview-sensitive", session: writer, task: running,
+                                        command: "./publish-sample --token not-a-real-value",
+                                        reason: "Publish the sample report.", asked: ago(3), deadline: ago(-480))
+        let expiring = Self.permission("preview-expiring", session: manager, task: running, command: "git log --oneline -5",
+                                       reason: "Review the latest commits before the next step.", asked: ago(2), deadline: ago(-10))
+        let permissions = [sent, reusable, sensitive, expiring]
         running["progress"] = ["reason_code": "workflow.candidate_freeze_available", "responsible": "agentpane",
                                "responsible_role": .null, "waiting_reason": "Preparing the first set of changes for review.",
                                "waiting_since": .null, "next_operation": .null, "next_target": .null,
                                "last_meaningful_event": "report_handoff_ready", "last_meaningful_at": ago(2),
-                               "last_agent_activity_at": .null, "activity": "no_live_agent"]
+                               "last_agent_activity_at": .null, "activity": .null]
         queued["dependencies"] = [["task_id": running["id"], "integration_ref": .null, "verified_at": .null,
                                    "acceptance_outcome": .null]]
         let dependency = Self.dependency(queued, project: quay, parent: running, message: seed["waiting"]["blocker"])
@@ -164,7 +199,7 @@ struct PreviewSnapshot {
             "trip_task_verification": .array(selections),
             "capacity": Self.capacity(harbor: harbor, quay: quay, parked: result),
             "chat": chat.projection, "chat_plan_origins": [], "ideas": [idea], "permission_rules": [],
-            "permission_requests": [], "trip_setups": [], "runtime_admissions": [], "trip_explorer": [],
+            "permission_requests": .array(permissions), "trip_setups": [], "runtime_admissions": [], "trip_explorer": [],
             "trip_lanes": [], "recovery": [], "profile_sets": [], "task_recipes": [], "recipe_schedules": [],
             "production_role_restrictions": [], "capabilities": [], "controls": [], "guidance": [],
             "check_suites": [], "switches": [], "history": [], "restart_candidates": [], "workflow_execution": [],
@@ -176,7 +211,8 @@ struct PreviewSnapshot {
                          "state": "local", "reason": "", "preview": .null, "action": .null, "progress": [], "files": []]
         guard state.chatProject(harbor.id) == harbor, state.chatProject(quay.id) == quay,
               state.validWorkspacePlans, state.validCapacity, state.validCleanupSummaries, state.validDeliveries,
-              state.validTargetNotices, state.validPlanOrigins, requests.allSatisfy({ state.resolves($0["target"]) }),
+              state.validTargetNotices, state.validPlanOrigins,
+              permissions.allSatisfy({ state.permissionOwner($0, inspecting: true) != nil }), requests.allSatisfy({ state.resolves($0["target"]) }),
               rounds.matchesRounds(result.roundsQuery), rounds.matchesRoundPlan(workspacePlan),
               first["snapshot_id"] != second["snapshot_id"], ![first["snapshot_id"], second["snapshot_id"]].contains(copyID),
               DesktopForm.Scope.review(identity: identity, project: harbor, task: result) != nil else { throw DesktopError.invalid }
@@ -227,6 +263,15 @@ extension PreviewSnapshot {
                 "provider": document["provider"], "created_at": document["created_at"]]
     }
 
+    static func watchPage(epoch: J, after sequence: Int64) throws -> J {
+        guard let sample = [liveWriter, liveManager].first(where: { $0.epoch == epoch.text }), (0...1).contains(sequence)
+        else { throw DesktopError.invalid }
+        let output = Data(sample.output.utf8).base64EncodedString()
+        let frame: J = ["epoch": epoch, "sequence": 1, "encoding": "base64", "data": .string(output),
+                        "captured_at": "2026-01-01T00:00:00Z", "gap": false]
+        return ["frames": .array(sequence == 0 ? [frame] : []), "next_epoch": epoch, "next_sequence": 1, "has_more": false]
+    }
+
     static func planBytes(_ input: J) throws -> J { .int(Int64(try encoded(input).utf8.count)) }
 
     // A plan records a 40-character Git commit. Every other sample revision is a SHA-256 digest.
@@ -234,6 +279,59 @@ extension PreviewSnapshot {
 }
 
 private extension PreviewSnapshot {
+    struct LiveSample {
+        let role, session, generation, epoch, output: String
+    }
+
+    static let liveWriter = LiveSample(
+        role: "implementer", session: "7a1f0c52-3d84-4b0e-9a57-1c2d3e4f5a61",
+        generation: "7a1f0c52-3d84-4b0e-9a57-1c2d3e4f5a62", epoch: "7a1f0c52-3d84-4b0e-9a57-1c2d3e4f5a63",
+        output: "Sample implementer output. No agent is running.\r\n\r\nUpdated ServiceDay.kt\r\nUpdated ServiceDayTest.kt\r\n"
+            + "\r\nWaiting for permission to run the focused tests.\r\n")
+    static let liveManager = LiveSample(
+        role: "manager", session: "7a1f0c52-3d84-4b0e-9a57-1c2d3e4f5a71",
+        generation: "7a1f0c52-3d84-4b0e-9a57-1c2d3e4f5a72", epoch: "7a1f0c52-3d84-4b0e-9a57-1c2d3e4f5a73",
+        output: "Sample manager output. No agent is running.\r\n\r\nChecking the latest commits before review.\r\n")
+
+    static func liveSession(_ sample: LiveSample, task: J, decisions: Int64, deliveries: Int64, started: J) -> J {
+        var launch = task.setting(sample.role)["config"]
+        let provider = launch["provider"]
+        launch["cwd"] = .string("/Preview-Only/Workspaces/" + task.id)
+        return ["id": .string(sample.session), "project_id": task["project_id"], "task_id": task["id"],
+                "attempt_id": task["active_attempt"]["id"], "role_generation_id": .string(sample.generation),
+                "generation": 1, "has_newer_generation": false, "role": .string(sample.role), "provider": provider,
+                "launch": launch, "status": "running", "generation_status": "running", "updated_at": started,
+                "transcript_epoch": .string(sample.epoch), "native_session_id": .string("preview-native-" + sample.role),
+                "setup_operation_id": .null, "capture_state": "capturing", "terminal_input_supported": false,
+                "input_control": .null, "native_prompt": .null, "resume_count": 0,
+                "process_identity": ["pid": 999999999, "process_group_id": 999999999, "native_start_marker": "preview",
+                                     "observed_started_at": started],
+                "permission_coverage": ["transcript_epoch": .string(sample.epoch), "actionable_count": .int(decisions),
+                                        "pending_delivery_count": .int(deliveries), "unverified_ids": []]]
+    }
+
+    static func permission(_ id: String, session: J, task: J, command: String, reason: String, asked: J, deadline: J) -> J {
+        ["id": .string(id), "revision": 1, "session_id": session["id"], "task_id": task["id"], "project_id": task["project_id"],
+         "attempt_id": session["attempt_id"], "role_generation_id": session["role_generation_id"],
+         "native_session_id": session["native_session_id"], "actor": session["role"], "provider": session["provider"],
+         "tool_name": "Shell", "input": ["command": .string(command), "cwd": session["launch"]["cwd"]],
+         "command_display": .string(command), "requested_access": "Run this command in the task folder",
+         "reason": .string(reason), "created_at": asked, "deadline_at": deadline, "state": "pending", "actionable": true,
+         "native_resolution": .null, "native_correlation_available": true, "delivery_state": "not_reserved",
+         "family_preview": .null, "family_unavailable_reason": .null]
+    }
+
+    static func permissionRules(_ session: J, project: J, command: J) -> J {
+        func preview(_ lifetime: J) -> J {
+            ["lifetime": lifetime, "arguments": "all", "role": session["role"], "provider": session["provider"],
+             "command_family": command, "coverage": "Any arguments, flags and targets",
+             "configuration_binding": "Same provider settings", "warning": "Sample only. No rule can be saved in Preview.",
+             "registered_root": project["repository_path"], "native_session": session["native_session_id"],
+             "worktree": session["launch"]["cwd"]]
+        }
+        return ["session": preview("session"), "project": preview("project")]
+    }
+
     static func inspection(_ roles: J) throws -> ([J], J) {
         var choices: [J] = []
         guard Set(roles.fields.keys) == Set(RunRole.tripOrder) else { throw DesktopError.invalid }
@@ -615,11 +713,38 @@ private extension PreviewSnapshot {
         let signs = try thread(source["signs"], project: quay, profile: medium, open: true)
         let recording = try thread(source["recording"], project: harbor, profile: earlier, open: false)
         let used = output.values.reduce(Int64(0)) { $0 + Int64($1.count) }
+        func terminal(_ name: String, title: J, folder: J, project: J = .null, mode: J, place: J, open: Bool, text: String) -> J {
+            let claude = mode == "claude"
+            let reason: J = open ? (claude ? "Close this terminal before continuing its conversation." :
+                "A workspace terminal cannot be continued. Open a new one.") : ""
+            let native: J = ["verified": true, "mode": mode, "location": ["kind": place, "linked": false],
+                             "continued_from": .null, "can_continue": .bool(!open), "continue_reason": reason]
+            let row: J = [
+                "id": .string("preview-" + name), "epoch": .string("preview-epoch-" + name), "title": title,
+                "profile": claude ? medium : .null, "project_id": project, "folder": folder, "folder_unverified": false,
+                "state": open ? "open" : "closed", "version": open ? 2 : 4, "reason": "", "keyboard_available": .bool(open),
+                "keyboard_reason": open ? "Take the keyboard to type in this terminal." : "Typing is unavailable in this terminal.",
+                "limited": false, "paused": true, "attachment_revision": 0, "used_bytes": 0, "dropped_bytes": 0, "gaps": 0,
+                "native": native
+            ]
+            output[ChatTarget(row)] = Data(text.utf8)
+            return row
+        }
+        // Chat selects its first other open row, so these stay after the recorded samples.
+        let terminals = [
+            terminal("claude-session", title: "Draft the winter notice", folder: "/Preview-Only/Notices", mode: "claude",
+                     place: "folder", open: true, text: "Sample Claude session. Nothing here contacts Claude.\r\n\r\n❯ "),
+            terminal("workspace-shell", title: "Check the tide tables", folder: "/Preview-Only/Scratch/tides", mode: "shell",
+                     place: "scratch", open: true, text: "Sample terminal. No command runs on this Mac.\r\ntides % "),
+            terminal("closed-claude", title: "Plan the ferry labels", folder: harbor["repository_path"], project: harbor["id"],
+                     mode: "claude", place: "checkout", open: false, text: "")
+        ]
         let chat: J = ["available": true, "reason": "", "full": false, "provider": "claude",
                        "model": primary["model"], "effort": primary["effort"], "profiles": [primary, medium, earlier],
-                       "version": 4, "open_limit": 4, "per_chat_bytes": .int(8 * J.chatMiB),
-                       "total_bytes": .int(32 * J.chatMiB), "used_bytes": .int(used), "rows": [sailing, signs, recording]]
-        guard chat.validChatProjection, Set(chat["rows"].items.map { $0["epoch"].text }).count == 3
+                       "version": 4, "open_limit": 6, "per_chat_bytes": .int(8 * J.chatMiB),
+                       "total_bytes": .int(32 * J.chatMiB), "used_bytes": .int(used),
+                       "rows": .array([sailing, signs, recording] + terminals)]
+        guard chat.validChatProjection, Set(chat["rows"].items.map { $0["epoch"].text }).count == 6
         else { throw DesktopError.invalid }
         return (chat, ChatTarget(sailing), output)
     }
